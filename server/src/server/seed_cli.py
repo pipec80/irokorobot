@@ -40,7 +40,7 @@ from server.memory.commissioning import (
     SectionStatus,
     get_open_commissioning,
 )
-from server.memory.document_extract import DocumentRefusedError, extract_text
+from server.memory.document_extract import DocumentRefusedError, extract_text, progress_printer
 from server.memory.document_secrets import flags_secret
 from server.memory.document_sections import SECTION_MAX_CHARS, cut_sections
 from server.memory.document_store import source_id_of
@@ -194,10 +194,13 @@ def _warn_about_the_place(path: Path, write_text: WriteText) -> None:
         )
 
 
-def _alta_document(index: int, entry: ManifestDocument) -> AltaDocument:
-    """Extract, guard and cut one manifest document; a problem refuses the whole load."""
+def _alta_document(index: int, entry: ManifestDocument, write_text: WriteText) -> AltaDocument:
+    """Extract, guard and cut one manifest document; a problem refuses the whole load.
+
+    A long reading (a scanned PDF, a recording) prints its pages or minutes as it goes.
+    """
     try:
-        text = extract_text(entry.path)
+        text = extract_text(entry.path, progress=progress_printer(entry.path, write_text))
         sections = cut_sections(text, max_chars=SECTION_MAX_CHARS)
     except DocumentRefusedError as exc:
         raise SeedFileError((f"document[{index}]: refused ({exc.reason})",)) from exc
@@ -212,10 +215,10 @@ def _alta_document(index: int, entry: ManifestDocument) -> AltaDocument:
     )
 
 
-def _alta_documents(seed_path: Path) -> tuple[AltaDocument, ...]:
+def _alta_documents(seed_path: Path, write_text: WriteText) -> tuple[AltaDocument, ...]:
     """The documents of ``documents/manifest.toml`` beside the seed file (Plan 0088 D-16)."""
     entries = load_document_manifest(seed_path)
-    documents = tuple(_alta_document(i, entry) for i, entry in enumerate(entries))
+    documents = tuple(_alta_document(i, entry, write_text) for i, entry in enumerate(entries))
     if len({d.file_sha256 for d in documents}) < len(documents):
         raise SeedFileError(("documents: same_file_twice",))
     return documents
@@ -363,7 +366,7 @@ async def run_seed_command(
             raise _RefusedError("No existe la base de datos: créala con `just setup-personal`.")
         _warn_about_the_place(path, write_text)
         loaded = load_seed_file(path)
-        documents = _alta_documents(path)
+        documents = _alta_documents(path, write_text)
         await _check_schema(database)
         await db.open_db()
         try:

@@ -11,6 +11,7 @@ Parsers are imported inside the functions that use them: only the child imports 
 
 from __future__ import annotations
 
+from contextlib import closing
 import csv
 import datetime as dt
 import io
@@ -214,7 +215,10 @@ def xlsx_pages(path: Path) -> tuple[str, ...]:
         workbook = openpyxl.load_workbook(path, read_only=True, data_only=True, keep_links=False)
         try:
             for sheet in workbook.worksheets:
-                lines = _records(sheet.iter_rows(values_only=True))
+                # Closed at once even when a sheet is refused mid-read: a read-only sheet keeps
+                # its stream (and the file) open until its row generator ends.
+                with closing(sheet.iter_rows(values_only=True)) as rows:
+                    lines = _records(rows)
                 if lines:
                     pages.append("\n".join([f"## {sheet.title}", *lines]))
         finally:

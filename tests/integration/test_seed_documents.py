@@ -255,3 +255,30 @@ async def test_the_alta_loads_a_word_file_and_a_photo(
 
     assert "Garantía zzcanaria: docx, normal," in terminal.text
     assert "Boleta zzcanaria: image, normal," in terminal.text
+
+
+async def test_the_alta_shows_a_long_reading_as_it_goes(
+    prepared: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Final review I3: a 750-page scan in the alta's folder must not sit silent for an hour."""
+    seed = _alta(
+        tmp_path,
+        '[[document]]\nfile = "escaneado.pdf"\ntitle = "Escaneado zzcanario"\n',
+        {"escaneado.pdf": "%PDF-1.7 zz"},
+    )
+    script = (
+        "import sys, json\nT = sys.argv[1]\n"
+        "for done in range(3):\n"
+        "    sys.stderr.write(f'{T} progress {done} 2\\n'); sys.stderr.flush()\n"
+        "sys.stdout.write(json.dumps(['zzpagina uno', 'zzpagina dos']))\n"
+    )
+
+    def child(_path: Path, _stored: str, token: str) -> Sequence[str]:
+        return [sys.executable, "-c", script, token]
+
+    monkeypatch.setattr(document_extract, "_child_command", child)
+    terminal = _Terminal()
+
+    assert await _command(seed, terminal) == 0
+
+    assert "Leyendo… página 2 de 2" in terminal.text

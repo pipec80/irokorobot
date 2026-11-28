@@ -161,6 +161,22 @@ async def test_migration_024_keeps_every_row_index_trigger_and_cascade(
         assert await _scalar("SELECT COUNT(*) FROM document_sections") == 0
 
 
+async def test_migration_024_never_reuses_the_id_of_a_removed_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Final review M2: an audit row names a source by id; a removed top id stays retired."""
+    async with _built_at(23, tmp_path / "v23.db", monkeypatch) as every_migration:
+        owner = await upsert_entity(name="Canary Owner", type="person")
+        await _source(owner, sha="1" * 64)
+        removed = await _source(owner, sha="2" * 64)
+        await db.get_conn().execute("DELETE FROM document_sources WHERE id = ?", (removed,))
+        await db.get_conn().commit()
+        monkeypatch.setattr(db, "_MIGRATIONS", every_migration)
+        await db.run_migrations()
+
+        assert await _source(owner, sha="3" * 64) == removed + 1
+
+
 @pytest.mark.parametrize(
     "column, value",
     [

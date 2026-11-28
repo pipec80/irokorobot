@@ -26,7 +26,12 @@ from server.memory.admin_audit import (
     record_admin_operation,
 )
 from server.memory.deletion_register import Deletion, DeletionKind, forget
-from server.memory.document_extract import DocumentRefusedError, ExtractedText, extract_text
+from server.memory.document_extract import (
+    DocumentRefusedError,
+    ExtractedText,
+    extract_text,
+    progress_printer,
+)
 from server.memory.document_gate import (
     HEIC,
     NO_SOUND,
@@ -35,8 +40,6 @@ from server.memory.document_gate import (
     NO_TEXT_IN_IMAGE,
     OLD_OR_MACRO_OFFICE,
     UNKNOWN_FORMAT,
-    Progress,
-    rule_for,
 )
 from server.memory.document_index import backfill_sections, fit_sections
 from server.memory.document_secrets import flags_secret
@@ -47,6 +50,7 @@ from server.memory.document_store import (
     NewSection,
     NewSource,
     insert_source,
+    source_id_of,
     sources_of,
 )
 
@@ -85,8 +89,7 @@ _REASONS: Final = {
     NO_SPEECH: "no_text",
     NO_SOUND: "no_text",
 }
-# A long reading counts minutes for a recording and pages for the rest.
-_MINUTES: Final = frozenset({"audio", "video"})
+_HASH_CHUNK: Final = 1_048_576
 
 
 @dataclass(frozen=True)
@@ -158,18 +161,19 @@ async def _refuse(
     return 1
 
 
-def _progress_printer(path: Path, write_text: WriteText) -> Progress:
-    """Prints «Leyendo… página 3 de 750» (or «minuto») as a long reading goes."""
+def _file_sha256(path: Path) -> str | None:
+    """The file's SHA-256, read in chunks (a scan may be 300 MB); ``None`` if it cannot be read.
+
+    An unreadable file is refused right after by the extraction, with its own reason.
+    """
+    digest = hashlib.sha256()
     try:
-        unit = "minuto" if rule_for(path).stored in _MINUTES else "página"
-    except DocumentRefusedError:
-        unit = "página"  # the extraction refuses it with its own reason right after
-
-    def show(done: int, total: int) -> None:
-        if done > 0:
-            write_text(f"Leyendo… {unit} {done} de {total}")
-
-    return show
+        with path.open("rb") as handle:
+            while chunk := handle.read(_HASH_CHUNK):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
 
 
 async def _readable(
@@ -177,7 +181,7 @@ async def _readable(
 ) -> tuple[ExtractedText, list[NewSection]] | None:
     """The file's text and sections, or ``None`` once a refusal was audited and printed."""
     try:
-        text = extract_text(path, progress=_progress_printer(path, write_text))
+        text = extract_text(path, progress=progress_printer(path, write_text))
         sections = cut_sections(text, max_chars=SECTION_MAX_CHARS)
     except DocumentRefusedError as exc:
         await _refuse(request, now, write_text, _REASONS.get(exc.reason, "file"), exc.reason)
@@ -213,6 +217,12 @@ async def _add(  # noqa: PLR0911 - one audited refusal per closed reason
     if path is None:
         write_text("docs add necesita el archivo.")
         return 1
+    file_sha256 = _file_sha256(path)
+    # Before the reading, which can take minutes: the same file is never stored twice.
+    if file_sha256 is not None and await source_id_of(
+        owner_entity_id=owner, file_sha256=file_sha256
+    ):
+        return await _refuse(request, now, write_text, "exists", _EXISTS)
     readable = await _readable(request, path, now, write_text)
     if readable is None:
         return 1
@@ -230,7 +240,7 @@ async def _add(  # noqa: PLR0911 - one audited refusal per closed reason
     source = NewSource(
         owner_entity_id=owner,
         title=_title(request, path),
-        file_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        file_sha256=file_sha256 or hashlib.sha256(path.read_bytes()).hexdigest(),
         format=text.format,
         level=level,
         channel="admin_local",

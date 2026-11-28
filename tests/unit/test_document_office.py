@@ -206,6 +206,38 @@ def test_xlsx_past_the_row_limit_is_refused(tmp_path: Path) -> None:
     assert _reason(xlsx_pages, path) == document_gate.TOO_MANY_ROWS
 
 
+def test_a_refused_xlsx_closes_its_sheet_stream_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`just gate` saw a ResourceWarning: a sheet refused mid-read kept its stream open."""
+    import openpyxl  # noqa: PLC0415 - heavy import, only the test that builds a file
+    from openpyxl.worksheet import _read_only  # noqa: PLC0415
+
+    path = tmp_path / "grande.xlsx"
+    workbook = openpyxl.Workbook(write_only=True)
+    sheet = workbook.create_sheet("Datos")
+    sheet.append(["N"])
+    for number in range(_ROWS_LIMIT + 1):
+        sheet.append([number])
+    workbook.save(str(path))
+    opened: list[io.IOBase] = []
+    real = getattr(_read_only.ReadOnlyWorksheet, "_get_source")  # noqa: B009 - untyped private
+
+    def spy(self: object) -> io.IOBase:
+        source: io.IOBase = real(self)
+        opened.append(source)
+        return source
+
+    monkeypatch.setattr(_read_only.ReadOnlyWorksheet, "_get_source", spy)
+
+    with pytest.raises(DocumentRefusedError) as raised:  # the traceback stays alive here
+        xlsx_pages(path)
+
+    assert raised.value.reason == document_gate.TOO_MANY_ROWS
+    assert opened
+    assert all(source.closed for source in opened)
+
+
 def test_xlsx_with_no_values_is_empty(tmp_path: Path) -> None:
     import openpyxl  # noqa: PLC0415 - heavy import, only the test that builds a file
 

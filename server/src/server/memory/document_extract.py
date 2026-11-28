@@ -61,6 +61,7 @@ __all__ = [
     "ExtractedText",
     "Extractor",
     "extract_text",
+    "progress_printer",
 ]
 
 #: The largest Markdown or text file read.
@@ -84,6 +85,8 @@ _REFUSED: Final = "refused"
 _MAX_CHILD_OUTPUT: Final = 64_000_000
 _MAX_LINE: Final = 4096
 _TOKEN_BYTES: Final = 16
+# A long reading counts minutes for a recording and pages for the rest.
+_MINUTES: Final = frozenset({"audio", "video"})
 _READ_CHUNK: Final = 65_536
 
 
@@ -286,6 +289,25 @@ EXTRACTORS: Final[Mapping[str, Extractor]] = {
         _in_child,
     ),
 }
+
+
+def progress_printer(path: Path, write_text: Callable[[str], None]) -> Progress:
+    """A ``Progress`` that prints «Leyendo… página 3 de 750» (or «minuto») as a reading goes.
+
+    Args:
+        path: The file being read; a recording counts minutes, every other format pages.
+        write_text: Prints one line (the terminal of `iroko-admin` or of the alta).
+    """
+    try:
+        unit = "minuto" if rule_for(path).stored in _MINUTES else "página"
+    except DocumentRefusedError:
+        unit = "página"  # the extraction refuses it with its own reason right after
+
+    def show(done: int, total: int) -> None:
+        if done > 0:
+            write_text(f"Leyendo… {unit} {done} de {total}")
+
+    return show
 
 
 def extract_text(path: Path, *, progress: Progress | None = None) -> ExtractedText:

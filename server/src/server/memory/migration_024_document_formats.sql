@@ -1,7 +1,9 @@
 -- Migration 24 — the stored formats of R2b (Plan 0091 Task 2, ADR 0042 decision 2).
 -- `document_sources.format` has a closed CHECK, so the table is rebuilt as migration 022 rebuilt
 -- `admin_audit`, adding `docx`, `xlsx`, `csv`, `image`, `audio` and `video`. Every row and id is
--- kept (the AUTOINCREMENT counter follows the copied ids), its index and its trigger are created
+-- kept, and so is the AUTOINCREMENT counter itself, carried across as migration 020 did: an audit
+-- row names a source by id, so the id of a removed source is never given again (copying the rows
+-- alone would bring the counter down to the highest id left). Its index and its trigger are created
 -- again, and `document_sections` keeps its foreign key by the table's name, so a section still
 -- cascades with its source. The runner turns foreign keys off for the rebuild and proves nothing
 -- dangles. No transaction statements: the runner wraps this file.
@@ -37,8 +39,19 @@ SELECT
     loaded_by_entity_id, sections, characters
 FROM document_sources;
 
+CREATE TEMP TABLE _document_sources_counter AS
+SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'document_sources'), 0) AS seq;
+
 DROP TABLE document_sources;
 ALTER TABLE document_sources_new RENAME TO document_sources;
+
+DELETE FROM sqlite_sequence WHERE name = 'document_sources';
+INSERT INTO sqlite_sequence (name, seq)
+SELECT 'document_sources', max(
+    (SELECT seq FROM _document_sources_counter),
+    coalesce((SELECT max(id) FROM document_sources), 0)
+);
+DROP TABLE _document_sources_counter;
 
 CREATE INDEX document_sources_loaded_by_idx ON document_sources (loaded_by_entity_id);
 

@@ -307,7 +307,29 @@ async def test_add_of_a_word_file_shows_its_lines_and_stores_its_format(
     assert code == 0
     assert any(line.startswith("Formato: docx;") for line in lines)
     assert any("Garantía qqlavaqq" in line for line in lines)
-    assert [s.format for s in await _sources(owner)] == ["docx"]
+    (source,) = await _sources(owner)
+    assert source.format == "docx"
+    assert source.sections >= 1  # final review C1: never stored empty
+
+
+async def test_the_same_file_again_is_refused_before_it_is_read(
+    owner: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Final review M1: a 750-page scan loaded twice must not be read for 40 minutes first."""
+    path = _docx(tmp_path / "garantia.docx")
+    assert (await _run(_add(path), "SI"))[0] == 0
+
+    def never(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("read again")
+
+    monkeypatch.setattr(admin_docs, "extract_text", never)
+    code, lines = await _run(_add(path), "SI")
+
+    assert code == 1
+    assert "Ese archivo ya está guardado como documento." in lines
+    audit = await _audit()
+    assert len(audit) == 2
+    assert ("add", "document", None, "refused", "exists") in audit
 
 
 def _progressing(

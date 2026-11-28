@@ -15,6 +15,7 @@ from dataclasses import dataclass
 import re
 from typing import TYPE_CHECKING, Final, Literal
 import zipfile
+import zlib
 
 from server.exceptions import BrainMemoryError
 
@@ -275,11 +276,24 @@ def _check_office(path: Path, check: _Check) -> None:
         with zipfile.ZipFile(path) as archive:
             members = archive.infolist()
             _check_members(members)
-            types = next((m for m in members if m.filename == _CONTENT_TYPES), None)
-            if types is None or types.file_size > _MAX_CONTENT_TYPES:
+            # By name, as the parsers look it up: with a duplicated name both read the last.
+            try:
+                types = archive.getinfo(_CONTENT_TYPES)
+            except KeyError as exc:
+                raise DocumentRefusedError(NOT_WHAT_IT_SAYS) from exc
+            if types.file_size > _MAX_CONTENT_TYPES:
                 raise DocumentRefusedError(NOT_WHAT_IT_SAYS)
             declared = archive.read(types)
-    except (zipfile.BadZipFile, zipfile.LargeZipFile, NotImplementedError, EOFError) as exc:
+    # An encrypted member (RuntimeError) or a broken deflate stream (zlib.error) is a damaged
+    # file, never a traceback.
+    except (
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        NotImplementedError,
+        EOFError,
+        RuntimeError,
+        zlib.error,
+    ) as exc:
         raise DocumentRefusedError(NOT_WHAT_IT_SAYS) from exc
     except OSError as exc:
         raise DocumentRefusedError(UNREADABLE) from exc

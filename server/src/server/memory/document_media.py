@@ -102,6 +102,13 @@ def _pcm_chunks(container: InputContainer, stream: AudioStream) -> Iterator[byte
 def _windows(chunks: Iterator[bytes], max_seconds: int) -> Iterator[bytes]:
     """Cut PCM chunks into consecutive 60-second windows; refuse past *max_seconds*.
 
+    Args:
+        chunks: Raw PCM samples — 16 kHz, mono, int16 (no WAV header).
+        max_seconds: The longest recording read.
+
+    Yields:
+        Windows of raw PCM in the same format: 16 kHz, mono, int16.
+
     Raises:
         DocumentRefusedError: ``TOO_LONG_RECORDING`` as soon as the decoded audio passes the cap
             (the only guard for a file that declares no duration).
@@ -124,7 +131,14 @@ def _windows(chunks: Iterator[bytes], max_seconds: int) -> Iterator[bytes]:
 
 
 def _transcribe(windows: Iterator[bytes], total: int, progress: Progress) -> _Heard:
-    """Whisper each window, keep the lines that are speech, and report the minutes done."""
+    """Whisper each window, keep the lines that are speech, and report the minutes done.
+
+    Args:
+        windows: Raw PCM windows — 16 kHz, mono, int16; each is wrapped as WAV (16 kHz, mono,
+            int16) before Whisper sees it.
+        total: The recording's minutes.
+        progress: Told ``(minutes done, total)`` after each window.
+    """
     from server import stt  # noqa: PLC0415 - heavy; only the child transcribes
     from server.settings import settings  # noqa: PLC0415
 

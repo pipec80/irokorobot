@@ -30,6 +30,38 @@ zzlimpieza.
 """
 
 
+def test_a_word_file_keeps_its_headings_as_section_headings() -> None:
+    """Final review C1: a new format must give sections, or it is stored empty."""
+    page = "# Garantía qqlavaqq\n\nzzfiltro cada seis meses.\n\n## Piezas\n\nPieza: filtro"
+
+    sections = cut_sections(ExtractedText(format="docx", pages=(page,)), max_chars=1200)
+
+    assert [(s.heading, s.body) for s in sections] == [
+        ("Garantía qqlavaqq", "zzfiltro cada seis meses."),
+        ("Garantía qqlavaqq > Piezas", "Pieza: filtro"),
+    ]
+
+
+def test_each_sheet_of_an_excel_file_is_its_own_heading() -> None:
+    pages = ("## Gastos\nAño: 2026; Monto: 9990", "## Ingresos\nMes: enero; Monto: 10")
+
+    sections = cut_sections(ExtractedText(format="xlsx", pages=pages), max_chars=1200)
+
+    assert [(s.heading, s.body) for s in sections] == [
+        ("Gastos", "Año: 2026; Monto: 9990"),
+        ("Ingresos", "Mes: enero; Monto: 10"),
+    ]
+
+
+@pytest.mark.parametrize("stored", ["csv", "image", "audio", "video"])
+def test_a_csv_a_photo_and_a_recording_are_cut_by_page(stored: str) -> None:
+    pages = ("zzuno qqlavaqq", "zzdos qqlavaqq")
+
+    sections = cut_sections(ExtractedText(format=stored, pages=pages), max_chars=1200)  # type: ignore[arg-type]  # the parametrized literal
+
+    assert [s.body for s in sections] == list(pages)
+
+
 def test_markdown_keeps_its_heading_path() -> None:
     sections = cut_sections(ExtractedText(format="md", pages=(_MD,)), max_chars=SECTION_MAX_CHARS)
 

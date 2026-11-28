@@ -112,7 +112,11 @@ def _blocks(text: ExtractedText) -> Iterator[tuple[str, str]]:
         case "txt":
             for paragraph in _BLANK_LINES.split(text.pages[0]):
                 yield "", paragraph
-        case "pdf":
+        case "docx" | "xlsx":
+            # A Word body keeps its headings as Markdown; each sheet starts with `## <title>`.
+            for page in text.pages:
+                yield from _markdown_blocks(page)
+        case "pdf" | "csv" | "image" | "audio" | "video":
             for page in text.pages:
                 yield "", page
 

@@ -169,6 +169,46 @@ def test_a_member_that_declares_200_mb_is_refused_without_extracting(tmp_path: P
     assert raised.value.reason == document_gate.OFFICE_NOT_SAFE
 
 
+def _damaged(path: Path, damage: str) -> Path:
+    """A Word ZIP whose `[Content_Types].xml` claims encryption or carries a broken stream."""
+    _office(path, _WORD)
+    data = bytearray(path.read_bytes())
+    local = data.find(b"PK\x03\x04")  # the content types are the first member
+    if damage == "encrypted":
+        data[local + 6] |= 0x01
+        central = data.find(b"PK\x01\x02")
+        data[central + 8] |= 0x01
+    else:
+        name_length = int.from_bytes(data[local + 26 : local + 28], "little")
+        extra_length = int.from_bytes(data[local + 28 : local + 30], "little")
+        start = local + 30 + name_length + extra_length
+        data[start : start + 8] = b"\xff" * 8
+    path.write_bytes(bytes(data))
+    return path
+
+
+@pytest.mark.parametrize("damage", ["encrypted", "broken_stream"])
+def test_a_damaged_office_zip_is_refused_with_a_closed_reason(tmp_path: Path, damage: str) -> None:
+    """Final review I1: a damaged download must never crash `docs add` with a traceback."""
+    with pytest.raises(DocumentRefusedError) as raised:
+        _checked(_damaged(tmp_path / "carta.docx", damage))
+    assert raised.value.reason == _NOT_WHAT_IT_SAYS
+
+
+def test_the_gate_reads_the_same_content_types_entry_as_the_parser(tmp_path: Path) -> None:
+    """Final review M6: with a duplicated name, zipfile's lookup (the parsers') takes the last."""
+    path = tmp_path / "cuentas.xlsx"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("[Content_Types].xml", f'<Types ContentType="{_EXCEL}"/>')
+        archive.writestr("xl/workbook.xml", b"<workbook/>")
+    with pytest.warns(UserWarning, match="Duplicate name"), zipfile.ZipFile(path, "a") as archive:
+        archive.writestr("[Content_Types].xml", f'<Types ContentType="{_WORD}"/>')
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        _checked(path)
+    assert raised.value.reason == _NOT_WHAT_IT_SAYS
+
+
 def test_a_corrupt_zip_is_not_what_it_says(tmp_path: Path) -> None:
     path = tmp_path / "carta.docx"
     path.write_bytes(b"PK\x03\x04" + b"\x00" * 64)
