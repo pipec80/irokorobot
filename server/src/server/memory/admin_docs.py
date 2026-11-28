@@ -27,6 +27,17 @@ from server.memory.admin_audit import (
 )
 from server.memory.deletion_register import Deletion, DeletionKind, forget
 from server.memory.document_extract import DocumentRefusedError, ExtractedText, extract_text
+from server.memory.document_gate import (
+    HEIC,
+    NO_SOUND,
+    NO_SPEECH,
+    NO_TEXT,
+    NO_TEXT_IN_IMAGE,
+    OLD_OR_MACRO_OFFICE,
+    UNKNOWN_FORMAT,
+    Progress,
+    rule_for,
+)
 from server.memory.document_index import backfill_sections, fit_sections
 from server.memory.document_secrets import flags_secret
 from server.memory.document_sections import MAX_SECTIONS, SECTION_MAX_CHARS, cut_sections
@@ -63,11 +74,19 @@ _UNKNOWN: Final = "No hay un documento con ese id."
 _BAD_LEVEL: Final = "El nivel es normal o sensitive."
 _EXISTS: Final = "Ese archivo ya está guardado como documento."
 _TOO_LONG: Final = "Ese documento es demasiado largo; no lo guardo."
-# The closed refusal reason of each extraction message, for the audit row (never the message).
+# The closed refusal reason of each extraction message, for the audit row (never the message);
+# any other is `file`.
 _REASONS: Final = {
-    "Ese formato todavía no lo leo.": "format",
-    "Este PDF no tiene texto que pueda leer.": "no_text",
+    UNKNOWN_FORMAT: "format",
+    HEIC: "format",
+    OLD_OR_MACRO_OFFICE: "format",
+    NO_TEXT: "no_text",
+    NO_TEXT_IN_IMAGE: "no_text",
+    NO_SPEECH: "no_text",
+    NO_SOUND: "no_text",
 }
+# A long reading counts minutes for a recording and pages for the rest.
+_MINUTES: Final = frozenset({"audio", "video"})
 
 
 @dataclass(frozen=True)
@@ -139,12 +158,26 @@ async def _refuse(
     return 1
 
 
+def _progress_printer(path: Path, write_text: WriteText) -> Progress:
+    """Prints «Leyendo… página 3 de 750» (or «minuto») as a long reading goes."""
+    try:
+        unit = "minuto" if rule_for(path).stored in _MINUTES else "página"
+    except DocumentRefusedError:
+        unit = "página"  # the extraction refuses it with its own reason right after
+
+    def show(done: int, total: int) -> None:
+        if done > 0:
+            write_text(f"Leyendo… {unit} {done} de {total}")
+
+    return show
+
+
 async def _readable(
     request: DocsRequest, path: Path, now: str, write_text: WriteText
 ) -> tuple[ExtractedText, list[NewSection]] | None:
     """The file's text and sections, or ``None`` once a refusal was audited and printed."""
     try:
-        text = extract_text(path)
+        text = extract_text(path, progress=_progress_printer(path, write_text))
         sections = cut_sections(text, max_chars=SECTION_MAX_CHARS)
     except DocumentRefusedError as exc:
         await _refuse(request, now, write_text, _REASONS.get(exc.reason, "file"), exc.reason)

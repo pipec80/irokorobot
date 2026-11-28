@@ -15,7 +15,13 @@ import httpx
 import pytest
 from server.admin_cli import AdminRequest, run_admin_command
 from server.cognition.pin_credentials import hash_pin
-from server.memory import conversation_jobs, deletion_register, document_store
+from server.memory import (
+    admin_docs,
+    conversation_jobs,
+    deletion_register,
+    document_extract,
+    document_store,
+)
 from server.memory.admin_audit import list_admin_operations
 from server.memory.declarative import upsert_entity
 from server.memory.household_authorization import bootstrap_initial_owner
@@ -278,3 +284,110 @@ async def test_a_title_s_control_characters_are_not_stored(owner: int, manual: P
 
     (source,) = await _sources(owner)
     assert "\x1b" not in source.title
+
+
+# --- the formats of R2b (Plan 0091 Task 8) ----------------------------------------------------
+
+
+def _docx(path: Path) -> Path:
+    import docx  # noqa: PLC0415 - only the tests that build a canary need it
+
+    document = docx.Document()
+    document.add_heading("Garantía qqlavaqq", level=1)
+    document.add_paragraph("zzfiltro cada seis meses.")
+    document.save(str(path))
+    return path
+
+
+async def test_add_of_a_word_file_shows_its_lines_and_stores_its_format(
+    owner: int, tmp_path: Path
+) -> None:
+    code, lines = await _run(_add(_docx(tmp_path / "garantia.docx")), "SI")
+
+    assert code == 0
+    assert any(line.startswith("Formato: docx;") for line in lines)
+    assert any("Garantía qqlavaqq" in line for line in lines)
+    assert [s.format for s in await _sources(owner)] == ["docx"]
+
+
+def _progressing(
+    monkeypatch: pytest.MonkeyPatch, stored: document_extract.DocumentFileFormat, total: int
+) -> None:
+    """``extract_text`` replaced by one that reports *total* steps, then gives one page."""
+
+    def extract(_path: Path, *, progress: Callable[[int, int], None] | None = None) -> object:
+        assert progress is not None
+        for done in range(total + 1):
+            progress(done, total)
+        return document_extract.ExtractedText(format=stored, pages=("zzleidozz canario",))
+
+    monkeypatch.setattr(admin_docs, "extract_text", extract)
+
+
+async def test_a_long_reading_prints_its_pages_as_it_goes(
+    owner: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _progressing(monkeypatch, "pdf", 3)
+    path = tmp_path / "escaneado.pdf"
+    path.write_bytes(b"%PDF-1.7 zz")
+
+    code, lines = await _run(_add(path), "SI")
+
+    assert code == 0
+    assert [line for line in lines if line.startswith("Leyendo")] == [
+        "Leyendo… página 1 de 3",
+        "Leyendo… página 2 de 3",
+        "Leyendo… página 3 de 3",
+    ]
+
+
+async def test_a_recording_prints_its_minutes_as_it_goes(
+    owner: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _progressing(monkeypatch, "audio", 2)
+    path = tmp_path / "nota.opus"
+    path.write_bytes(b"OggS zz")
+
+    code, lines = await _run(_add(path), "SI")
+
+    assert code == 0
+    assert "Leyendo… minuto 2 de 2" in lines
+    assert [s.format for s in await _sources(owner)] == ["audio"]
+
+
+@pytest.mark.parametrize(
+    "name, content, reason, code",
+    [
+        (
+            "foto.heic",
+            b"zz",
+            "Esa foto está en HEIC; guárdala como JPG y vuelve a intentarlo.",
+            "format",
+        ),
+        (
+            "carta.docm",
+            b"PK\x03\x04",
+            "Ese archivo es de un Office antiguo o con macros; guárdalo como .docx o .xlsx y "
+            "vuelve a intentarlo.",
+            "format",
+        ),
+        (
+            "carta.docx",
+            b"\x89PNG\r\n\x1a\n\x00\x00",
+            "Ese archivo no es lo que dice su extensión; no lo abro.",
+            "file",
+        ),
+    ],
+)
+async def test_each_new_refusal_prints_its_reason_and_one_audit_row_without_content(
+    owner: int, tmp_path: Path, name: str, content: bytes, reason: str, code: str
+) -> None:
+    path = tmp_path / name
+    path.write_bytes(content)
+
+    exit_code, lines = await _run(_add(path), "SI")
+
+    assert exit_code == 1
+    assert reason in lines
+    assert await _audit() == [("add", "document", None, "refused", code)]
+    assert await _sources(owner) == []

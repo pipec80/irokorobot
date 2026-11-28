@@ -3,14 +3,16 @@
 ``EXTRACTORS`` is a closed table from a file extension to its extractor. Every file passes the
 gate first (``document_gate``: its extension, its cap, its bytes). Markdown and text are then
 read as UTF-8 (a BOM is accepted) here; every other format is parsed in a child process
-(``python -I -m server.memory.document_extract --format <stored> FILE``) killed at its
-format's time limit, so a file built to hang, crash or bloat a parser stores nothing and never
-touches the server's process. Every refusal carries a closed Spanish reason for the person at
-the terminal; nothing here logs a text.
+(``python -I -m server.memory.document_extract --format <stored> --token <token> FILE``) killed
+at its format's time limit, so a file built to hang, crash or bloat a parser stores nothing and
+never touches the server's process. Every refusal carries a closed Spanish reason for the person
+at the terminal; nothing here logs a text.
 
-The child's protocol: the pages' text as JSON on stdout; on stderr, ``progress <done> <total>``
-lines as it goes (pages, or minutes of a recording) and, on a refusal, ``refused <reason>``
-and the exit code ``_EXIT_REFUSED``. Any other stderr line is ignored.
+The child's protocol: the pages' text as JSON on stdout; on stderr, ``<token> progress <done>
+<total>`` lines as it goes (pages, or minutes of a recording) and, on a refusal, ``<token>
+refused <reason>`` and the exit code ``_EXIT_REFUSED``. The token is random for each run, so a
+line a parser library prints (which may carry a file's words) can never pass for the protocol
+and buy the child more time; any other stderr line is ignored.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from itertools import islice
 import json
 from pathlib import Path
 import queue
+import secrets
 import subprocess
 import sys
 import threading
@@ -80,6 +83,7 @@ _REFUSED: Final = "refused"
 # The child's output read at most: far above a 1,000-page text, far below the laptop's memory.
 _MAX_CHILD_OUTPUT: Final = 64_000_000
 _MAX_LINE: Final = 4096
+_TOKEN_BYTES: Final = 16
 _READ_CHUNK: Final = 65_536
 
 
@@ -138,7 +142,7 @@ def _utf8_text(path: Path, rule: FormatRule, _progress: Progress | None) -> Extr
     return ExtractedText(format=rule.stored, pages=(_read_utf8(path),))
 
 
-def _child_command(path: Path, stored: str) -> Sequence[str]:
+def _child_command(path: Path, stored: str, token: str) -> Sequence[str]:
     """The child that parses a file: this interpreter, isolated, running this module."""
     return [
         sys.executable,
@@ -147,6 +151,8 @@ def _child_command(path: Path, stored: str) -> Sequence[str]:
         "server.memory.document_extract",
         "--format",
         stored,
+        "--token",
+        token,
         str(path),
     ]
 
@@ -182,9 +188,12 @@ class _ChildRun:
 
 
 def _follow(
-    child: subprocess.Popen[bytes], rule: FormatRule, progress: Progress | None
+    child: subprocess.Popen[bytes], rule: FormatRule, token: str, progress: Progress | None
 ) -> _ChildRun:
-    """Follow the child's stderr until it ends; kill it at its time limit."""
+    """Follow the child's stderr until it ends; kill it at its time limit.
+
+    Only a line that starts with the run's *token* is read as the protocol.
+    """
     assert child.stderr is not None  # noqa: S101 - Popen was given stderr=PIPE
     events: queue.Queue[str | None] = queue.Queue()
     threading.Thread(target=_lines, args=(child.stderr, events), daemon=True).start()
@@ -201,6 +210,9 @@ def _follow(
             continue
         if line is None:
             break
+        if not line.startswith(f"{token} "):
+            continue
+        line = line.removeprefix(f"{token} ")
         if (reported := _parse_progress(line)) is not None:
             run.total = reported[1]
             if progress is not None:
@@ -229,14 +241,15 @@ def _pages_of(output: bytes) -> list[str]:
 def _in_child(path: Path, rule: FormatRule, progress: Progress | None) -> ExtractedText:
     """Parse *path* in the child; the parent reads only its JSON and its closed lines."""
     output = bytearray()
+    token = secrets.token_hex(_TOKEN_BYTES)
     with subprocess.Popen(  # noqa: S603 - a fixed command; the path is an argument, never a shell
-        _child_command(path, rule.stored), stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        _child_command(path, rule.stored, token), stdout=subprocess.PIPE, stderr=subprocess.PIPE
     ) as child:
         assert child.stdout is not None  # noqa: S101 - Popen was given stdout=PIPE
         reader = threading.Thread(target=_drain, args=(child.stdout, output), daemon=True)
         reader.start()
         try:
-            run = _follow(child, rule, progress)
+            run = _follow(child, rule, token, progress)
         finally:
             if child.poll() is None:
                 child.kill()
@@ -253,7 +266,25 @@ def _in_child(path: Path, rule: FormatRule, progress: Progress | None) -> Extrac
 EXTRACTORS: Final[Mapping[str, Extractor]] = {
     ".md": _utf8_text,
     ".txt": _utf8_text,
-    ".pdf": _in_child,
+    **dict.fromkeys(
+        (
+            ".csv",
+            ".docx",
+            ".xlsx",
+            ".pdf",
+            ".jpg",
+            ".jpeg",
+            ".png",
+            ".mp3",
+            ".m4a",
+            ".ogg",
+            ".opus",
+            ".wav",
+            ".mp4",
+            ".mov",
+        ),
+        _in_child,
+    ),
 }
 
 
@@ -283,9 +314,13 @@ def extract_text(path: Path, *, progress: Progress | None = None) -> ExtractedTe
 # --- the child ------------------------------------------------------------------------------------
 
 
+# The run's token, given by the parent on the command line (``_child``).
+_token = ""
+
+
 def _tell_parent(line: str) -> None:
-    """Write one protocol line to stderr in UTF-8, whatever the console's encoding."""
-    sys.stderr.buffer.write(f"{line}\n".encode())
+    """Write one protocol line, with the run's token, to stderr in UTF-8 whatever the console."""
+    sys.stderr.buffer.write(f"{_token} {line}\n".encode())
     sys.stderr.buffer.flush()
 
 
@@ -330,18 +365,55 @@ def _pdf_pages(path: Path, progress: Progress) -> Sequence[str]:
     return [(page.extract_text() or "").strip() for page in reader.pages]
 
 
+def _office_pages(path: Path, _progress: Progress) -> Sequence[str]:
+    from server.memory import document_office  # noqa: PLC0415 - only the child parses
+
+    match path.suffix.lower():
+        case ".docx":
+            return document_office.docx_pages(path)
+        case ".xlsx":
+            return document_office.xlsx_pages(path)
+        case _:
+            return document_office.csv_pages(path)
+
+
+def _image_pages(path: Path, _progress: Progress) -> Sequence[str]:
+    from server.memory.document_image import image_pages  # noqa: PLC0415 - loads the OCR
+
+    return image_pages(path)
+
+
+def _media_pages(path: Path, progress: Progress) -> Sequence[str]:
+    from server.memory.document_media import media_pages  # noqa: PLC0415 - loads Whisper
+
+    return media_pages(path, progress=progress)
+
+
 type _ChildReader = Callable[[Path, Progress], Sequence[str]]
 
 #: What the child runs for each stored format.
-_CHILD_READERS: Final[Mapping[str, _ChildReader]] = {"pdf": _pdf_pages}
+_CHILD_READERS: Final[Mapping[str, _ChildReader]] = {
+    "pdf": _pdf_pages,
+    "docx": _office_pages,
+    "xlsx": _office_pages,
+    "csv": _office_pages,
+    "image": _image_pages,
+    "audio": _media_pages,
+    "video": _media_pages,
+}
 
 
 def _child(argv: Sequence[str]) -> int:
-    """Read ``--format <stored> FILE``; write its pages as JSON and return the exit code."""
-    if len(argv) != 3 or argv[0] != "--format" or argv[1] not in _CHILD_READERS:  # noqa: PLR2004
-        return 2
+    """Read ``--format <stored> --token <token> FILE``; write its pages as JSON; the exit code."""
+    match argv:
+        case ["--format", stored, "--token", token, file] if stored in _CHILD_READERS and token:
+            pass
+        case _:
+            return 2
+    global _token  # noqa: PLW0603 - the child's one run; set once, before any line is told
+    _token = token
     try:
-        pages = _CHILD_READERS[argv[1]](Path(argv[2]), _report)
+        pages = _CHILD_READERS[stored](Path(file), _report)
     except DocumentRefusedError as exc:
         _tell_parent(f"{_REFUSED} {exc.reason}")
         return _EXIT_REFUSED
