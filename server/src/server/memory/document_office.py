@@ -1,0 +1,285 @@
+"""Word, Excel and CSV readers, run in the child process (Plan 0091 Task 4, ADR 0042).
+
+Each reader turns one loaded file into the text of its pages. Nothing of the file is followed,
+executed or opened: no hyperlink target, no embedded object, no image, no formula (only the value
+a spreadsheet cached when it was saved). A table row reads ``Header: value; Header: value`` so a
+section cut from it still says what each figure is. Every refusal is one of the closed Spanish
+reasons of ``document_gate``; nothing here logs a text.
+
+Parsers are imported inside the functions that use them: only the child imports them.
+"""
+
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import io
+import re
+from typing import TYPE_CHECKING, Final, Protocol
+import zipfile
+
+from server.memory.document_gate import (
+    EMPTY,
+    NOT_WHAT_IT_SAYS,
+    TOO_MANY_ROWS,
+    UNREADABLE,
+    DocumentRefusedError,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Sequence
+    from pathlib import Path
+
+__all__ = ["csv_pages", "docx_pages", "xlsx_pages"]
+
+#: The most data rows a sheet or a CSV may have (ADR 0042 table).
+MAX_ROWS: Final = 20_000
+_DELIMITERS: Final = ";,"
+_SNIFF_CHARS: Final = 65_536
+_HEADING: Final = re.compile(r"Heading (\d)")
+_SEPARATOR: Final = "; "
+_YES: Final = "Sí"
+_NO: Final = "No"
+# A float this large or small is no longer whole in a double; print it with 15 digits instead.
+_WHOLE_FLOAT_BELOW: Final = 1e15
+
+
+def _number_text(value: float) -> str:
+    """A float without ``.0`` when it is whole."""
+    if value.is_integer() and abs(value) < _WHOLE_FLOAT_BELOW:
+        return str(int(value))
+    return f"{value:.15g}"
+
+
+def _moment_text(value: dt.date | dt.time) -> str:
+    """A date as ISO; a date-time as ISO date alone at midnight, else with its time."""
+    if isinstance(value, dt.datetime):
+        if value.time() == dt.time():
+            return value.date().isoformat()
+        return value.isoformat(sep=" ", timespec="seconds")
+    return value.isoformat()
+
+
+def _cell_text(value: object) -> str:
+    """One cell as plain text: whole numbers without ``.0``, dates as ISO, white space folded."""
+    match value:
+        case None:
+            return ""
+        case bool():
+            return _YES if value else _NO
+        case int():
+            return str(value)
+        case float():
+            return _number_text(value)
+        case dt.date() | dt.time():
+            return _moment_text(value)
+        case _:
+            return " ".join(str(value).split())
+
+
+def _record(headers: Sequence[str], cells: Sequence[str]) -> str:
+    """``Header: value`` for each non-empty cell; a cell with no header reads as its value."""
+    parts: list[str] = []
+    for index, cell in enumerate(cells):
+        if not cell:
+            continue
+        header = headers[index] if index < len(headers) else ""
+        parts.append(f"{header}: {cell}" if header else cell)
+    return _SEPARATOR.join(parts)
+
+
+def _records(rows: Iterable[Sequence[object]]) -> list[str]:
+    """The lines of a table: its first non-empty row names the columns, each later row is a line.
+
+    A table with a header row only keeps that row as one plain line (it may be a note).
+
+    Raises:
+        DocumentRefusedError: ``TOO_MANY_ROWS`` past ``MAX_ROWS`` data rows (empty ones count,
+            so a file of empty rows cannot keep the reader busy).
+    """
+    headers: list[str] | None = None
+    lines: list[str] = []
+    for count, row in enumerate(rows, start=1):
+        if count > MAX_ROWS + 1:
+            raise DocumentRefusedError(TOO_MANY_ROWS)
+        cells = [_cell_text(value) for value in row]
+        if not any(cells):
+            continue
+        if headers is None:
+            headers = cells
+        else:
+            lines.append(_record(headers, cells))
+    if headers is not None and not lines:
+        return [_SEPARATOR.join(cell for cell in headers if cell)]
+    return lines
+
+
+def _heading_level(style_name: str) -> int:
+    """The Markdown level of a Word style: ``Title`` is 1, ``Heading N`` is N, else 0."""
+    if style_name == "Title":
+        return 1
+    found = _HEADING.fullmatch(style_name)
+    return int(found.group(1)) if found else 0
+
+
+def docx_pages(path: Path) -> tuple[str, ...]:
+    """The text of a Word file as one page, in document order.
+
+    Paragraphs and tables are interleaved as the body has them. A ``Title`` or ``Heading N``
+    paragraph becomes a Markdown heading; each table row after the first reads
+    ``Header: value; Header: value``. No hyperlink target, embedded object or image is read.
+
+    Args:
+        path: A ``.docx`` that passed the gate.
+
+    Returns:
+        A tuple with the one page.
+
+    Raises:
+        DocumentRefusedError: ``UNREADABLE`` for a malformed file, ``EMPTY`` with no text.
+    """
+    from docx import Document  # noqa: PLC0415 - only the child parses
+    from docx.opc.exceptions import PackageNotFoundError  # noqa: PLC0415 - only the child parses
+    from docx.table import Table  # noqa: PLC0415 - only the child parses
+
+    try:
+        document = Document(str(path))
+        blocks: list[str] = []
+        for block in document.iter_inner_content():
+            if isinstance(block, Table):
+                blocks.append("\n".join(_records([_row_texts(row.cells) for row in block.rows])))
+                continue
+            text = block.text.strip()
+            if not text:
+                continue
+            style = block.style
+            level = _heading_level((style.name if style is not None else None) or "")
+            blocks.append(f"{'#' * level} {text}" if level else text)
+    except (
+        PackageNotFoundError,
+        zipfile.BadZipFile,
+        KeyError,
+        ValueError,
+        OSError,
+        SyntaxError,
+    ) as exc:
+        raise DocumentRefusedError(UNREADABLE) from exc
+    page = "\n\n".join(block for block in blocks if block).strip()
+    if not page:
+        raise DocumentRefusedError(EMPTY)
+    return (page,)
+
+
+class _HasText(Protocol):
+    """What a Word table cell offers here (python-docx's ``_Cell`` is private)."""
+
+    @property
+    def text(self) -> str:
+        """The cell's text."""
+        ...
+
+
+def _row_texts(cells: Sequence[_HasText]) -> list[str]:
+    """A Word row's cell texts; a merged cell is read once (python-docx repeats its object)."""
+    texts: list[str] = []
+    previous: _HasText | None = None
+    for cell in cells:
+        texts.append("" if cell is previous else " ".join(cell.text.split()))
+        previous = cell
+    return texts
+
+
+def xlsx_pages(path: Path) -> tuple[str, ...]:
+    """The text of an Excel file: one page per sheet, each starting with ``## <sheet title>``.
+
+    Only the values the file cached are read (``data_only``): a formula is never evaluated and
+    never shown, and external links are not kept. A sheet's first non-empty row names its
+    columns; each later row reads ``Header: value; Header: value`` without its empty cells.
+
+    Args:
+        path: An ``.xlsx`` that passed the gate.
+
+    Returns:
+        One page per sheet that holds values.
+
+    Raises:
+        DocumentRefusedError: ``UNREADABLE`` for a malformed file, ``TOO_MANY_ROWS`` for a sheet
+            past ``MAX_ROWS`` data rows, ``EMPTY`` when no sheet holds a value.
+    """
+    import openpyxl  # noqa: PLC0415 - only the child parses
+    from openpyxl.utils.exceptions import InvalidFileException  # noqa: PLC0415
+
+    pages: list[str] = []
+    try:
+        workbook = openpyxl.load_workbook(path, read_only=True, data_only=True, keep_links=False)
+        try:
+            for sheet in workbook.worksheets:
+                lines = _records(sheet.iter_rows(values_only=True))
+                if lines:
+                    pages.append("\n".join([f"## {sheet.title}", *lines]))
+        finally:
+            workbook.close()
+    except (
+        InvalidFileException,
+        zipfile.BadZipFile,
+        KeyError,
+        ValueError,
+        OSError,
+        SyntaxError,
+    ) as exc:
+        raise DocumentRefusedError(UNREADABLE) from exc
+    if not pages:
+        raise DocumentRefusedError(EMPTY)
+    return tuple(pages)
+
+
+def _decode_csv(raw: bytes) -> str:
+    """UTF-8 (a BOM is accepted), else Windows-1252, Excel's Spanish export."""
+    if b"\x00" in raw:
+        raise DocumentRefusedError(NOT_WHAT_IT_SAYS)
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw.decode("cp1252")
+    except UnicodeDecodeError as exc:
+        raise DocumentRefusedError(NOT_WHAT_IT_SAYS) from exc
+
+
+def _delimiter(text: str) -> str:
+    """``;`` or ``,``: what the sniffer finds, else whichever is more frequent in the first line."""
+    try:
+        return csv.Sniffer().sniff(text[:_SNIFF_CHARS], delimiters=_DELIMITERS).delimiter
+    except csv.Error:
+        first = text.partition("\n")[0]
+        return ";" if first.count(";") > first.count(",") else ","
+
+
+def csv_pages(path: Path) -> tuple[str, ...]:
+    """The text of a CSV as one page: its first row names the columns, each later row a line.
+
+    Args:
+        path: A ``.csv`` that passed the gate.
+
+    Returns:
+        A tuple with the one page.
+
+    Raises:
+        DocumentRefusedError: ``UNREADABLE`` for a file that cannot be read, ``NOT_WHAT_IT_SAYS``
+            for binary bytes, ``TOO_MANY_ROWS`` past ``MAX_ROWS`` data rows, ``EMPTY`` with no
+            value.
+    """
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise DocumentRefusedError(UNREADABLE) from exc
+    text = _decode_csv(raw)
+    try:
+        reader = csv.reader(io.StringIO(text, newline=""), delimiter=_delimiter(text))
+        lines = _records(reader)
+    except csv.Error as exc:
+        raise DocumentRefusedError(UNREADABLE) from exc
+    if not lines:
+        raise DocumentRefusedError(EMPTY)
+    return ("\n".join(lines),)

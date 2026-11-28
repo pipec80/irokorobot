@@ -57,6 +57,12 @@ refusal is a closed Spanish reason for the person at the terminal; nothing logs 
 
 The table is closed: a format outside it is «Ese formato todavía no lo leo.».
 
+*Note (Plan 0091 Task 1, 2026-11-27): the readers added, licences read before `uv add`:*
+`python-docx` 1.2.0 (MIT, with `lxml` 6.2.0, BSD-3-Clause), `openpyxl` 3.1.5 (MIT, with
+`et-xmlfile` 2.0.0, MIT) and `pypdfium2` 5.15.2 (Apache-2.0 or BSD-3-Clause; its bundled PDFium
+159.0.8149.0 is BSD-3-Clause, FreeType under its FTL, and no AGPL, GPL or non-commercial term
+binds the Windows wheel). `av` and `rapidocr` were already installed.
+
 ### 3. A code in a photograph or a scanned page is never decoded, and does not refuse the file
 
 A photograph or a scanned page is read by the OCR, which reads printed characters only: a QR code

@@ -281,6 +281,7 @@ exclude = [
 [[tool.mypy.overrides]]
 module = [
     "faster_whisper.*",
+    "openpyxl.*",
     "sounddevice.*",
     "piper.*",
     "sqlite_vec.*",
