@@ -26,7 +26,7 @@ from server.request_context import run_in_executor_with_context
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["decode_frame", "ocr_read_text"]
+__all__ = ["decode_frame", "ocr_lines", "ocr_read_text"]
 
 # The multilingual model can return characters of another script (CJK, Hangul, kana) on a smudge;
 # Piper would read them as noise.
@@ -67,9 +67,21 @@ def _read_lines(frame: np.ndarray) -> list[str]:
     return [str(text) for text in (result.txts or ())]
 
 
-def _clean(lines: list[str]) -> str:
-    kept = (" ".join(_OTHER_SCRIPT.sub("", line).split()) for line in lines)
-    return "\n".join(line for line in kept if line)
+def ocr_lines(frame: np.ndarray) -> list[str]:
+    """Read *frame* with the OCR, synchronously; each line cleaned, empty lines dropped.
+
+    Blocking and CPU-bound: the camera route calls it inside its executor, and the document
+    readers (which run in their own child process) call it directly. The frame is read in memory
+    and never stored or logged.
+
+    Args:
+        frame: A BGR frame (``decode_frame`` or ``cv2.imdecode``), read unchanged.
+
+    Returns:
+        The lines in reading order, without characters of another script, whitespace collapsed.
+    """
+    kept = (" ".join(_OTHER_SCRIPT.sub("", line).split()) for line in _read_lines(frame))
+    return [line for line in kept if line]
 
 
 async def ocr_read_text(image: bytes) -> str:
@@ -87,7 +99,7 @@ async def ocr_read_text(image: bytes) -> str:
     frame = decode_frame(image)
     start = time.perf_counter()
     try:
-        lines = await run_in_executor_with_context(_executor, lambda: _read_lines(frame))
+        lines = await run_in_executor_with_context(_executor, lambda: ocr_lines(frame))
     except Exception as exc:  # the engine's boundary: any failure is a failed reading
         logger.warning(
             "OCR reading failed (%s)",
@@ -95,7 +107,7 @@ async def ocr_read_text(image: bytes) -> str:
             extra={"event": "vision.ocr_failed", "cause": type(exc).__name__},
         )
         raise VisionError(f"OCR reading failed ({type(exc).__name__})") from exc
-    text = _clean(lines)
+    text = "\n".join(lines)
     elapsed_ms = int((time.perf_counter() - start) * 1000)
     logger.info(
         "Text read by the OCR (%d lines, %d chars, %d ms)",

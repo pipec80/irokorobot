@@ -108,6 +108,23 @@ async def test_an_undecodable_frame_is_a_vision_error(engine: _FakeEngine) -> No
     assert engine.seen == []
 
 
+def test_ocr_lines_is_the_public_sync_reading_with_each_line_cleaned(
+    engine: _FakeEngine,
+) -> None:
+    engine.lines = ["CANARIO单车", "  ", "PAN,   TÉ", "单车", "  FÓSFOROS  "]
+
+    frame = np.full((48, 96, 3), 180, dtype=np.uint8)
+    assert ocr_reader.ocr_lines(frame) == ["CANARIO", "PAN, TÉ", "FÓSFOROS"]
+    assert engine.seen == [frame]
+    assert "ocr_lines" in ocr_reader.__all__
+
+
+def test_ocr_lines_of_a_blank_frame_is_empty(engine: _FakeEngine) -> None:
+    engine.lines = []
+
+    assert ocr_reader.ocr_lines(np.zeros((8, 8, 3), dtype=np.uint8)) == []
+
+
 async def test_a_reading_logs_counts_never_the_text(
     engine: _FakeEngine, caplog: pytest.LogCaptureFixture
 ) -> None:
