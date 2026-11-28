@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from itertools import islice
 import json
 from pathlib import Path
 import queue
@@ -293,27 +294,40 @@ def _report(done: int, total: int) -> None:
     _tell_parent(f"{_PROGRESS} {done} {total}")
 
 
-def _pdf_pages(path: Path, _progress: Progress) -> Sequence[str]:
-    """A text-layer PDF's pages, refused when encrypted, too long, active or holding a code."""
+def _pdf_pages(path: Path, progress: Progress) -> Sequence[str]:
+    """A PDF's pages: its text layer, or its scanned pages read by the OCR.
+
+    The checks run in this order (ADR 0042 decisions 2 and 3): encrypted; active content, always;
+    then the text layer. A PDF with text keeps its 200 pages and its code check; one with none
+    is scanned (1,000 pages, no code is ever looked for).
+    """
     from pypdf import PdfReader, overwrite_configuration  # noqa: PLC0415 - only the child parses
 
     overwrite_configuration(
         zlib_maximum_output_length=_MAX_DECOMPRESSED_BYTES,
         maximum_declared_stream_length=_MAX_DECOMPRESSED_BYTES,
     )
+    from server.memory.document_scanned import (  # noqa: PLC0415 - loads numpy
+        MAX_SCANNED_PAGES,
+        scanned_pages,
+    )
     from server.memory.pdf_inspect import holds_active_content, holds_codes  # noqa: PLC0415
 
     reader = PdfReader(path)
     if reader.is_encrypted:
         raise DocumentRefusedError(NO_TEXT)
+    if holds_active_content(reader):
+        raise DocumentRefusedError(ACTIVE)
+    # Beyond the scanned cap the PDF is refused anyway, so a text layer is looked for no further.
+    if not any(
+        (page.extract_text() or "").strip() for page in islice(reader.pages, MAX_SCANNED_PAGES + 1)
+    ):
+        return scanned_pages(path, progress=progress)
     if len(reader.pages) > MAX_PAGES:
         raise DocumentRefusedError(TOO_MANY_PAGES)
-    if holds_active_content(reader) or holds_codes(reader):
+    if holds_codes(reader):
         raise DocumentRefusedError(ACTIVE)
-    pages = [(page.extract_text() or "").strip() for page in reader.pages]
-    if not any(pages):
-        raise DocumentRefusedError(NO_TEXT)
-    return pages
+    return [(page.extract_text() or "").strip() for page in reader.pages]
 
 
 type _ChildReader = Callable[[Path, Progress], Sequence[str]]

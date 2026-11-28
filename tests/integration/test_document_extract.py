@@ -92,12 +92,34 @@ def test_an_encrypted_pdf_is_refused(tmp_path: Path) -> None:
     assert raised.value.reason == _NO_TEXT
 
 
-def test_a_pdf_over_the_page_cap_is_refused(tmp_path: Path) -> None:
-    path = _blank_pdf(tmp_path / "largo.pdf", document_extract.MAX_PAGES + 1)
+def test_a_text_layer_pdf_over_the_page_cap_is_refused(tmp_path: Path) -> None:
+    """Plan 0091: 200 pages is the cap of a PDF with text; a blank one is read as a scan."""
+    writer = PdfWriter()
+    guide = _FIXTURES / "guia-cuidados-rodilla.pdf"
+    for _ in range(document_extract.MAX_PAGES // 3 + 1):
+        writer.append(guide)
+    assert len(writer.pages) > document_extract.MAX_PAGES
+    path = tmp_path / "largo.pdf"
+    with path.open("wb") as handle:
+        writer.write(handle)
 
     with pytest.raises(DocumentRefusedError) as raised:
         extract_text(path)
     assert "200 páginas" in raised.value.reason
+
+
+def test_an_image_only_pdf_with_a_link_is_refused_before_it_is_scanned(tmp_path: Path) -> None:
+    """Plan 0091: active content refuses a PDF whole, scanned or not."""
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    writer.add_annotation(0, Link(rect=(10, 10, 100, 40), url="http://zz.invalid/x"))
+    path = tmp_path / "escaneado-con-enlace.pdf"
+    with path.open("wb") as handle:
+        writer.write(handle)
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        extract_text(path)
+    assert raised.value.reason == _ACTIVE
 
 
 def test_a_file_over_the_size_cap_is_refused_before_it_is_read(tmp_path: Path) -> None:

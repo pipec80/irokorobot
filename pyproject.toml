@@ -284,6 +284,7 @@ module = [
     "openpyxl.*",
     "sounddevice.*",
     "piper.*",
+    "pypdfium2.*",
     "sqlite_vec.*",
     "soxr.*",
     "insightface.*",
