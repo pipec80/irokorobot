@@ -74,7 +74,9 @@ _EXIT_REASONS: Final[Mapping[int, str]] = {
     _EXIT_ACTIVE: _ACTIVE,
 }
 
-type DocumentFileFormat = Literal["md", "txt", "pdf"]
+type DocumentFileFormat = Literal[
+    "md", "txt", "pdf", "docx", "xlsx", "csv", "image", "audio", "video"
+]
 
 
 class DocumentRefusedError(BrainMemoryError):

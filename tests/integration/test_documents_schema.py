@@ -54,7 +54,7 @@ async def _built_at(
 
 @pytest.fixture
 async def owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[int]:
-    async with _built_at(23, tmp_path / "docs.db", monkeypatch):
+    async with _built_at(24, tmp_path / "docs.db", monkeypatch):
         yield await upsert_entity(name="Canary Owner", type="person")
 
 
@@ -122,9 +122,43 @@ async def _vector(section: int, owner: int, level: str, source: int) -> None:
     )
 
 
-async def test_the_schema_is_at_version_23(owner: int) -> None:
-    assert await _scalar("PRAGMA user_version") == 23
-    assert db.latest_schema_version() == 23
+async def test_the_schema_is_at_version_24(owner: int) -> None:
+    assert await _scalar("PRAGMA user_version") == 24
+    assert db.latest_schema_version() == 24
+
+
+@pytest.mark.parametrize("stored", ["docx", "xlsx", "csv", "image", "audio", "video"])
+async def test_migration_024_accepts_each_new_format(owner: int, stored: str) -> None:
+    source = await _source(owner, values={"format": stored})
+    assert await _scalar("SELECT format FROM document_sources WHERE id = ?", source) == stored
+
+
+async def test_migration_024_keeps_every_row_index_trigger_and_cascade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _built_at(23, tmp_path / "v23.db", monkeypatch) as every_migration:
+        owner = await upsert_entity(name="Canary Owner", type="person")
+        loader = await upsert_entity(name="Canary Builder", type="person")
+        kept = await _source(owner, loader=loader, values={"format": "pdf"})
+        await _section(kept, 0, "zzcanaryzz filtro")
+        await db.get_conn().commit()
+        monkeypatch.setattr(db, "_MIGRATIONS", every_migration)
+        await db.run_migrations()
+
+        assert await _scalar("PRAGMA user_version") == 24
+        assert await _scalar("SELECT format FROM document_sources WHERE id = ?", kept) == "pdf"
+        assert await _scalar("PRAGMA foreign_key_check") is None
+        for name in ("document_sources_loaded_by_idx", "document_sources_scope_locked"):
+            assert await _scalar("SELECT COUNT(*) FROM sqlite_master WHERE name = ?", name) == 1
+        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+            await db.get_conn().execute(
+                "UPDATE document_sources SET level = 'sensitive' WHERE id = ?", (kept,)
+            )
+        assert (
+            await _scalar("SELECT seq FROM sqlite_sequence WHERE name = 'document_sources'") == kept
+        )
+        await db.get_conn().execute("DELETE FROM document_sources WHERE id = ?", (kept,))
+        assert await _scalar("SELECT COUNT(*) FROM document_sections") == 0
 
 
 @pytest.mark.parametrize(
@@ -132,7 +166,7 @@ async def test_the_schema_is_at_version_23(owner: int) -> None:
     [
         ("title", ""),
         ("title", "x" * 121),
-        ("format", "docx"),
+        ("format", "exe"),
         ("level", "security"),
         ("channel", "voice"),
         ("loaded_at", "2026-11-23"),

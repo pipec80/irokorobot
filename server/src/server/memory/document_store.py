@@ -60,7 +60,9 @@ __all__ = [
 ]
 
 type DocumentLevel = Literal["normal", "sensitive"]
-type DocumentFormat = Literal["md", "txt", "pdf", "camera"]
+type DocumentFormat = Literal[
+    "md", "txt", "pdf", "camera", "docx", "xlsx", "csv", "image", "audio", "video"
+]
 # The write channel of a source: `admin_local`, `voice_camera`, or the alta's import channel, which
 # only the import vocabulary names (an architecture guard); migration 023 checks the closed set.
 type DocumentChannel = str
