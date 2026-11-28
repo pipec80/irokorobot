@@ -184,8 +184,8 @@ async def test_a_document_holding_a_code_is_refused(owner: int, tmp_path: Path) 
 
 
 async def test_an_unreadable_format_is_refused_with_its_reason(owner: int, tmp_path: Path) -> None:
-    path = tmp_path / "carta.docx"
-    path.write_bytes(b"PK")
+    path = tmp_path / "carta.rtf"
+    path.write_bytes(b"{\\rtf1 zz}")
 
     code, lines = await _run(_add(path), "SI")
 

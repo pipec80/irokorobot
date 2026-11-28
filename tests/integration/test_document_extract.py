@@ -63,8 +63,8 @@ def test_a_text_in_latin1_is_refused_with_its_reason(tmp_path: Path) -> None:
 
 
 def test_a_format_outside_the_table_is_refused(tmp_path: Path) -> None:
-    path = tmp_path / "carta.docx"
-    path.write_bytes(b"PK\x03\x04")
+    path = tmp_path / "carta.rtf"
+    path.write_bytes(b"{\\rtf1 zz}")
 
     with pytest.raises(DocumentRefusedError) as raised:
         extract_text(path)
@@ -112,10 +112,10 @@ def test_a_file_over_the_size_cap_is_refused_before_it_is_read(tmp_path: Path) -
 def test_a_parser_that_hangs_is_killed_at_the_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def hanging(_path: Path) -> Sequence[str]:
+    def hanging(_path: Path, _stored: str) -> Sequence[str]:
         return [sys.executable, "-c", "import time; time.sleep(30)"]
 
-    monkeypatch.setattr(document_extract, "_pdf_child_command", hanging)
+    monkeypatch.setattr(document_extract, "_child_command", hanging)
     monkeypatch.setattr(document_extract, "EXTRACT_TIMEOUT_S", 1.0)
 
     with pytest.raises(DocumentRefusedError) as raised:
@@ -126,14 +126,110 @@ def test_a_parser_that_hangs_is_killed_at_the_limit(
 def test_a_crashing_child_is_refused_with_its_reason(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def crashing(_path: Path) -> Sequence[str]:
+    def crashing(_path: Path, _stored: str) -> Sequence[str]:
         return [sys.executable, "-c", "raise SystemExit(9)"]
 
-    monkeypatch.setattr(document_extract, "_pdf_child_command", crashing)
+    monkeypatch.setattr(document_extract, "_child_command", crashing)
 
     with pytest.raises(DocumentRefusedError) as raised:
         extract_text(_FIXTURES / "guia-cuidados-rodilla.pdf")
     assert raised.value.reason == "No pude leer ese archivo."
+
+
+# --- the child's protocol: pages on stdout, progress and refusals on stderr (Plan 0091) ---------
+
+
+def _fake_child(monkeypatch: pytest.MonkeyPatch, script: str) -> list[str]:
+    """Replace the child by *script*; return the format it was asked to read."""
+    asked: list[str] = []
+
+    def command(_path: Path, stored: str) -> Sequence[str]:
+        asked.append(stored)
+        return [sys.executable, "-c", script]
+
+    monkeypatch.setattr(document_extract, "_child_command", command)
+    return asked
+
+
+def test_the_child_is_asked_for_the_stored_format() -> None:
+    command = document_extract._child_command(_FIXTURES / "guia-cuidados-rodilla.pdf", "pdf")
+
+    assert list(command[1:6]) == ["-I", "-m", "server.memory.document_extract", "--format", "pdf"]
+
+
+def test_the_child_s_progress_reaches_the_caller_as_it_goes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked = _fake_child(
+        monkeypatch,
+        "import sys, json\n"
+        "for done in range(4):\n"
+        "    sys.stderr.write(f'progress {done} 3\\n'); sys.stderr.flush()\n"
+        "sys.stderr.write('a library warning that is ignored\\n')\n"
+        "sys.stdout.write(json.dumps(['uno', 'dos\\u200b', 'tres']))\n",
+    )
+    seen: list[tuple[int, int]] = []
+
+    extracted = extract_text(
+        _FIXTURES / "guia-cuidados-rodilla.pdf", progress=lambda d, t: seen.append((d, t))
+    )
+
+    assert asked == ["pdf"]
+    assert seen == [(0, 3), (1, 3), (2, 3), (3, 3)]
+    assert extracted.pages == ("uno", "dos", "tres")
+
+
+def test_the_time_limit_grows_once_the_child_reports_its_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fake_child(
+        monkeypatch,
+        "import sys, json, time\n"
+        "sys.stderr.write('progress 0 4\\n'); sys.stderr.flush()\n"
+        "time.sleep(2)\n"
+        "sys.stdout.write(json.dumps(['zzcanaryzz']))\n",
+    )
+    monkeypatch.setattr(document_extract, "EXTRACT_TIMEOUT_S", 1.0)
+
+    assert extract_text(_FIXTURES / "guia-cuidados-rodilla.pdf").pages == ("zzcanaryzz",)
+
+
+def test_a_child_s_closed_refusal_is_its_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_child(
+        monkeypatch,
+        "import sys\nsys.stderr.buffer.write('refused Ese archivo está vacío.\\n'.encode())\n"
+        "raise SystemExit(6)\n",
+    )
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        extract_text(_FIXTURES / "guia-cuidados-rodilla.pdf")
+    assert raised.value.reason == "Ese archivo está vacío."
+
+
+def test_a_child_s_reason_outside_the_closed_set_is_never_shown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fake_child(
+        monkeypatch,
+        "import sys\nsys.stderr.write('refused \\x1b[31m borra todo\\n')\nraise SystemExit(6)\n",
+    )
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        extract_text(_FIXTURES / "guia-cuidados-rodilla.pdf")
+    assert raised.value.reason == "No pude leer ese archivo."
+
+
+def test_a_renamed_office_file_is_refused_by_the_gate_before_any_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked = _fake_child(monkeypatch, "raise SystemExit(0)")
+    path = tmp_path / "carta.docx"
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        extract_text(path)
+    assert raised.value.reason == "Ese archivo no es lo que dice su extensión; no lo abro."
+    assert asked == []
 
 
 def test_an_unreadable_file_is_refused_not_raised(

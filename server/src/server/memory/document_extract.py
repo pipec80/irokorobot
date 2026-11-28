@@ -1,13 +1,16 @@
-"""A document's text, one adapter per format (Plan 0088 D-9, ADR 0034 decision 1).
+"""A document's text, one adapter per format (Plan 0088 D-9, Plan 0091, ADR 0034 and ADR 0042).
 
-``EXTRACTORS`` is a closed table from a file extension to its extractor; R2b adds formats by adding
-adapters. Markdown and text are read as UTF-8 (a BOM is accepted). A PDF with a text layer is read
-by ``pypdf`` in a child process killed at ``EXTRACT_TIMEOUT_S``, with pypdf's decompression limits
-set explicitly, so a file built to hang or bloat the parser stores nothing. Every refusal carries
-a closed Spanish reason for the person at the terminal; nothing here logs a text.
+``EXTRACTORS`` is a closed table from a file extension to its extractor. Every file passes the
+gate first (``document_gate``: its extension, its cap, its bytes). Markdown and text are then
+read as UTF-8 (a BOM is accepted) here; every other format is parsed in a child process
+(``python -I -m server.memory.document_extract --format <stored> FILE``) killed at its
+format's time limit, so a file built to hang, crash or bloat a parser stores nothing and never
+touches the server's process. Every refusal carries a closed Spanish reason for the person at
+the terminal; nothing here logs a text.
 
-Run as a module (``python -m server.memory.document_extract FILE``) it is that child: it writes the
-pages' text as JSON to stdout, or exits with a closed code.
+The child's protocol: the pages' text as JSON on stdout; on stderr, ``progress <done> <total>``
+lines as it goes (pages, or minutes of a recording) and, on a refusal, ``refused <reason>``
+and the exit code ``_EXIT_REFUSED``. Any other stderr line is ignored.
 """
 
 from __future__ import annotations
@@ -16,80 +19,67 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
+import queue
 import subprocess
 import sys
-from typing import Final, Literal
+import threading
+import time
+from typing import IO, Final
 import unicodedata
 
-from server.exceptions import BrainMemoryError
+from server.memory.document_gate import (
+    ACTIVE,
+    CLOSED_REASONS,
+    EMPTY,
+    NO_TEXT,
+    NOT_UTF8,
+    NOT_WHAT_IT_SAYS,
+    TOO_MANY_PAGES,
+    TOO_SLOW,
+    UNKNOWN_FORMAT,
+    UNREADABLE,
+    DocumentFileFormat,
+    DocumentRefusedError,
+    FormatRule,
+    Progress,
+    check_file,
+    rule_for,
+    time_limit,
+)
 
 __all__ = [
     "EXTRACTORS",
     "EXTRACT_TIMEOUT_S",
     "MAX_FILE_BYTES",
     "MAX_PAGES",
+    "DocumentFileFormat",
     "DocumentRefusedError",
     "ExtractedText",
     "Extractor",
     "extract_text",
 ]
 
-#: The largest file read, of any format.
+#: The largest Markdown or text file read.
 MAX_FILE_BYTES: Final = 10_000_000
-#: The most pages a PDF may have.
+#: The most pages a PDF with a text layer may have.
 MAX_PAGES: Final = 200
-#: Seconds the PDF child may run before it is killed. Not ``Final``: a test shortens it.
+#: Seconds a child may run before it reports a total. Not ``Final``: a test shortens it.
 EXTRACT_TIMEOUT_S: float = 30.0
 # pypdf's limit on one decompressed stream, set in the child below its own default (75 MB). The
 # memory the child takes is bounded by this and the time limit only (Plan 0088 D-9, accepted).
 _MAX_DECOMPRESSED_BYTES: Final = 20_000_000
-
-_UNKNOWN_FORMAT: Final = "Ese formato todavía no lo leo."
-_NOT_UTF8: Final = "Ese archivo no está en UTF-8; guárdalo como UTF-8 y vuelve a intentarlo."
-_NO_TEXT: Final = "Este PDF no tiene texto que pueda leer."
-_TOO_BIG: Final = "Ese archivo pasa de 10 MB; no lo leo."
-_TOO_MANY_PAGES: Final = "Ese PDF pasa de 200 páginas; no lo leo."
-_TOO_SLOW: Final = "Ese PDF tardó demasiado en leerse; no lo guardo."
-_UNREADABLE: Final = "No pude leer ese archivo."
-_EMPTY: Final = "Ese archivo está vacío."
-_NOT_WHAT_IT_SAYS: Final = "Ese archivo no es lo que dice su extensión; no lo abro."
-_ACTIVE: Final = (
-    "Este PDF trae enlaces, firmas, códigos QR o de barras, adjuntos o acciones; no lo abro."
-)
-# A PDF says what it is in its first bytes (ISO 32000: «%PDF-» within the first kilobyte).
-_PDF_MAGIC: Final = b"%PDF-"
-_PDF_MAGIC_WINDOW: Final = 1024
 # A text file holds no NUL byte; a few stray control characters are cleaned, more is binary.
 _MAX_CONTROL_SHARE: Final = 0.01
 _MAX_STRAY_CONTROLS: Final = 8
 _KEPT_CONTROLS: Final = frozenset("\n\t")
 
-# The child's closed exit codes, and the reason each one gives.
-_EXIT_NO_TEXT: Final = 3
-_EXIT_TOO_MANY_PAGES: Final = 4
-_EXIT_ACTIVE: Final = 5
-_EXIT_REASONS: Final[Mapping[int, str]] = {
-    _EXIT_NO_TEXT: _NO_TEXT,
-    _EXIT_TOO_MANY_PAGES: _TOO_MANY_PAGES,
-    _EXIT_ACTIVE: _ACTIVE,
-}
-
-type DocumentFileFormat = Literal[
-    "md", "txt", "pdf", "docx", "xlsx", "csv", "image", "audio", "video"
-]
-
-
-class DocumentRefusedError(BrainMemoryError):
-    """A document the robot does not store, with the closed Spanish reason to show the owner."""
-
-    def __init__(self, reason: str) -> None:
-        """Keep the reason.
-
-        Args:
-            reason: One of this module's closed Spanish reasons.
-        """
-        super().__init__(reason)
-        self.reason = reason
+_EXIT_REFUSED: Final = 6
+_PROGRESS: Final = "progress"
+_REFUSED: Final = "refused"
+# The child's output read at most: far above a 1,000-page text, far below the laptop's memory.
+_MAX_CHILD_OUTPUT: Final = 64_000_000
+_MAX_LINE: Final = 4096
+_READ_CHUNK: Final = 65_536
 
 
 @dataclass(frozen=True)
@@ -100,7 +90,7 @@ class ExtractedText:
     pages: tuple[str, ...] = field(repr=False)
 
 
-type Extractor = Callable[[Path], ExtractedText]
+type Extractor = Callable[[Path, FormatRule, Progress | None], ExtractedText]
 
 
 def clean_text(text: str) -> str:
@@ -128,100 +118,183 @@ def _read_utf8(path: Path) -> str:
     try:
         raw = path.read_bytes()
     except OSError as exc:
-        raise DocumentRefusedError(_UNREADABLE) from exc
+        raise DocumentRefusedError(UNREADABLE) from exc
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         if b"\x00" in raw:
-            raise DocumentRefusedError(_NOT_WHAT_IT_SAYS) from exc
-        raise DocumentRefusedError(_NOT_UTF8) from exc
+            raise DocumentRefusedError(NOT_WHAT_IT_SAYS) from exc
+        raise DocumentRefusedError(NOT_UTF8) from exc
     if _looks_binary(raw, text):
-        raise DocumentRefusedError(_NOT_WHAT_IT_SAYS)
+        raise DocumentRefusedError(NOT_WHAT_IT_SAYS)
     cleaned = clean_text(text).strip()
     if not cleaned:
-        raise DocumentRefusedError(_EMPTY)
+        raise DocumentRefusedError(EMPTY)
     return cleaned
 
 
-def _markdown(path: Path) -> ExtractedText:
-    return ExtractedText(format="md", pages=(_read_utf8(path),))
+def _utf8_text(path: Path, rule: FormatRule, _progress: Progress | None) -> ExtractedText:
+    return ExtractedText(format=rule.stored, pages=(_read_utf8(path),))
 
 
-def _plain_text(path: Path) -> ExtractedText:
-    return ExtractedText(format="txt", pages=(_read_utf8(path),))
+def _child_command(path: Path, stored: str) -> Sequence[str]:
+    """The child that parses a file: this interpreter, isolated, running this module."""
+    return [
+        sys.executable,
+        "-I",
+        "-m",
+        "server.memory.document_extract",
+        "--format",
+        stored,
+        str(path),
+    ]
 
 
-def _pdf_child_command(path: Path) -> Sequence[str]:
-    """The child that reads a PDF: this interpreter, isolated, running this module."""
-    return [sys.executable, "-I", "-m", "server.memory.document_extract", str(path)]
+def _drain(stream: IO[bytes], into: bytearray) -> None:
+    """Read *stream* to its end into *into*, keeping at most ``_MAX_CHILD_OUTPUT`` bytes."""
+    while chunk := stream.read(_READ_CHUNK):
+        if len(into) <= _MAX_CHILD_OUTPUT:
+            into.extend(chunk)
 
 
-def _is_pdf(path: Path) -> bool:
+def _lines(stream: IO[bytes], into: queue.Queue[str | None]) -> None:
+    """Put each stderr line of the child on *into*, then ``None`` at its end."""
+    for raw in iter(lambda: stream.readline(_MAX_LINE), b""):
+        into.put(raw.decode("utf-8", errors="replace").strip())
+    into.put(None)
+
+
+def _parse_progress(line: str) -> tuple[int, int] | None:
+    match line.split():
+        case [word, done, total] if word == _PROGRESS and done.isdigit() and total.isdigit():
+            return int(done), int(total)
+        case _:
+            return None
+
+
+@dataclass
+class _ChildRun:
+    """What the parent learnt from the child's stderr while it ran."""
+
+    total: int | None = None
+    refusal: str | None = None
+
+
+def _follow(
+    child: subprocess.Popen[bytes], rule: FormatRule, progress: Progress | None
+) -> _ChildRun:
+    """Follow the child's stderr until it ends; kill it at its time limit."""
+    assert child.stderr is not None  # noqa: S101 - Popen was given stderr=PIPE
+    events: queue.Queue[str | None] = queue.Queue()
+    threading.Thread(target=_lines, args=(child.stderr, events), daemon=True).start()
+    run = _ChildRun()
+    start = time.monotonic()
+    while True:
+        remaining = start + time_limit(rule, run.total, unknown_s=EXTRACT_TIMEOUT_S)
+        remaining -= time.monotonic()
+        if remaining <= 0:
+            raise DocumentRefusedError(TOO_SLOW)
+        try:
+            line = events.get(timeout=remaining)
+        except queue.Empty:
+            continue
+        if line is None:
+            break
+        if (reported := _parse_progress(line)) is not None:
+            run.total = reported[1]
+            if progress is not None:
+                progress(*reported)
+        elif line.startswith(f"{_REFUSED} "):
+            reason = line.removeprefix(f"{_REFUSED} ")
+            run.refusal = reason if reason in CLOSED_REASONS else UNREADABLE
+    remaining = start + time_limit(rule, run.total, unknown_s=EXTRACT_TIMEOUT_S)
     try:
-        with path.open("rb") as handle:
-            return _PDF_MAGIC in handle.read(_PDF_MAGIC_WINDOW)
-    except OSError as exc:
-        raise DocumentRefusedError(_UNREADABLE) from exc
-
-
-def _pdf(path: Path) -> ExtractedText:
-    if not _is_pdf(path):
-        raise DocumentRefusedError(_NOT_WHAT_IT_SAYS)
-    try:
-        done = subprocess.run(  # noqa: S603 - a fixed command; the path is an argument, never a shell
-            _pdf_child_command(path),
-            capture_output=True,
-            timeout=EXTRACT_TIMEOUT_S,
-            check=False,
-        )
+        child.wait(timeout=max(remaining - time.monotonic(), 0.01))
     except subprocess.TimeoutExpired as exc:
-        raise DocumentRefusedError(_TOO_SLOW) from exc
-    if done.returncode in _EXIT_REASONS:
-        raise DocumentRefusedError(_EXIT_REASONS[done.returncode])
-    if done.returncode != 0:
-        raise DocumentRefusedError(_UNREADABLE)
+        raise DocumentRefusedError(TOO_SLOW) from exc
+    return run
+
+
+def _pages_of(output: bytes) -> list[str]:
     try:
-        pages = json.loads(done.stdout.decode("utf-8"))
+        pages = json.loads(output.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
-        raise DocumentRefusedError(_UNREADABLE) from exc
+        raise DocumentRefusedError(UNREADABLE) from exc
     if not isinstance(pages, list) or not all(isinstance(page, str) for page in pages):
-        raise DocumentRefusedError(_UNREADABLE)
-    return ExtractedText(format="pdf", pages=tuple(clean_text(page).strip() for page in pages))
+        raise DocumentRefusedError(UNREADABLE)
+    return pages
+
+
+def _in_child(path: Path, rule: FormatRule, progress: Progress | None) -> ExtractedText:
+    """Parse *path* in the child; the parent reads only its JSON and its closed lines."""
+    output = bytearray()
+    with subprocess.Popen(  # noqa: S603 - a fixed command; the path is an argument, never a shell
+        _child_command(path, rule.stored), stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    ) as child:
+        assert child.stdout is not None  # noqa: S101 - Popen was given stdout=PIPE
+        reader = threading.Thread(target=_drain, args=(child.stdout, output), daemon=True)
+        reader.start()
+        try:
+            run = _follow(child, rule, progress)
+        finally:
+            if child.poll() is None:
+                child.kill()
+        reader.join()
+    if child.returncode == _EXIT_REFUSED and run.refusal is not None:
+        raise DocumentRefusedError(run.refusal)
+    if child.returncode != 0 or len(output) > _MAX_CHILD_OUTPUT:
+        raise DocumentRefusedError(UNREADABLE)
+    pages = _pages_of(bytes(output))
+    return ExtractedText(format=rule.stored, pages=tuple(clean_text(p).strip() for p in pages))
 
 
 #: The closed table of formats: a lower-case extension to its extractor.
-EXTRACTORS: Final[Mapping[str, Extractor]] = {".md": _markdown, ".txt": _plain_text, ".pdf": _pdf}
+EXTRACTORS: Final[Mapping[str, Extractor]] = {
+    ".md": _utf8_text,
+    ".txt": _utf8_text,
+    ".pdf": _in_child,
+}
 
 
-def extract_text(path: Path) -> ExtractedText:
-    """Read one file's text by its extension.
+def extract_text(path: Path, *, progress: Progress | None = None) -> ExtractedText:
+    """Read one file's text by its extension, after the gate.
 
     Args:
         path: A file the owner chose.
+        progress: Told ``(done, total)`` as a long reading goes (pages, or minutes).
 
     Returns:
         Its text, page by page.
 
     Raises:
-        DocumentRefusedError: With its closed reason: a format outside the table, a file over
-            ``MAX_FILE_BYTES``, a file whose bytes are not what its extension says, a text not
-            in UTF-8 or empty, a PDF without text, encrypted, over ``MAX_PAGES``, carrying
-            active content (``pdf_inspect``), unreadable or slower than ``EXTRACT_TIMEOUT_S``.
+        DocumentRefusedError: With its closed reason (``document_gate.CLOSED_REASONS``): a format
+            outside the table, a file over its cap or not what its extension says, a text not in
+            UTF-8 or empty, a parser's refusal, a crash, or a child slower than its limit.
     """
+    rule = rule_for(path)
+    check_file(path, rule)
     extractor = EXTRACTORS.get(path.suffix.lower())
     if extractor is None:
-        raise DocumentRefusedError(_UNKNOWN_FORMAT)
-    try:
-        size = path.stat().st_size
-    except OSError as exc:
-        raise DocumentRefusedError(_UNREADABLE) from exc
-    if size > MAX_FILE_BYTES:
-        raise DocumentRefusedError(_TOO_BIG)
-    return extractor(path)
+        raise DocumentRefusedError(UNKNOWN_FORMAT)
+    return extractor(path, rule, progress)
 
 
-def _child(path: Path) -> int:
-    """Read *path* as a PDF and write its pages' text as JSON; return the exit code."""
+# --- the child ------------------------------------------------------------------------------------
+
+
+def _tell_parent(line: str) -> None:
+    """Write one protocol line to stderr in UTF-8, whatever the console's encoding."""
+    sys.stderr.buffer.write(f"{line}\n".encode())
+    sys.stderr.buffer.flush()
+
+
+def _report(done: int, total: int) -> None:
+    """Tell the parent how far a long reading is."""
+    _tell_parent(f"{_PROGRESS} {done} {total}")
+
+
+def _pdf_pages(path: Path, _progress: Progress) -> Sequence[str]:
+    """A text-layer PDF's pages, refused when encrypted, too long, active or holding a code."""
     from pypdf import PdfReader, overwrite_configuration  # noqa: PLC0415 - only the child parses
 
     overwrite_configuration(
@@ -232,17 +305,35 @@ def _child(path: Path) -> int:
 
     reader = PdfReader(path)
     if reader.is_encrypted:
-        return _EXIT_NO_TEXT
+        raise DocumentRefusedError(NO_TEXT)
     if len(reader.pages) > MAX_PAGES:
-        return _EXIT_TOO_MANY_PAGES
+        raise DocumentRefusedError(TOO_MANY_PAGES)
     if holds_active_content(reader) or holds_codes(reader):
-        return _EXIT_ACTIVE
+        raise DocumentRefusedError(ACTIVE)
     pages = [(page.extract_text() or "").strip() for page in reader.pages]
     if not any(pages):
-        return _EXIT_NO_TEXT
-    sys.stdout.buffer.write(json.dumps(pages).encode("utf-8"))
+        raise DocumentRefusedError(NO_TEXT)
+    return pages
+
+
+type _ChildReader = Callable[[Path, Progress], Sequence[str]]
+
+#: What the child runs for each stored format.
+_CHILD_READERS: Final[Mapping[str, _ChildReader]] = {"pdf": _pdf_pages}
+
+
+def _child(argv: Sequence[str]) -> int:
+    """Read ``--format <stored> FILE``; write its pages as JSON and return the exit code."""
+    if len(argv) != 3 or argv[0] != "--format" or argv[1] not in _CHILD_READERS:  # noqa: PLR2004
+        return 2
+    try:
+        pages = _CHILD_READERS[argv[1]](Path(argv[2]), _report)
+    except DocumentRefusedError as exc:
+        _tell_parent(f"{_REFUSED} {exc.reason}")
+        return _EXIT_REFUSED
+    sys.stdout.buffer.write(json.dumps(list(pages)).encode("utf-8"))
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(_child(Path(sys.argv[1])))
+    sys.exit(_child(sys.argv[1:]))
