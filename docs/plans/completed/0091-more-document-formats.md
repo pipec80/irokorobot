@@ -1,7 +1,10 @@
 # 0091 — More document formats (R2b): Office, photos, voice and video, scanned PDFs
 
-> **Status:** **`Ready`** (2026-11-26, approved by Pipec with every decision answered the same day).
-> Execution runs in a new session, on its own branch (`feat/0091-more-document-formats`), one PR.
+> **Status:** **Closed** (2026-11-30): implemented on `feat/0091-more-document-formats` and accepted
+> by Pipec on real hardware ([record](../../evals/0091-formats-acceptance.md)): every format stored
+> and found by voice; the 750-page scan was cut by the total time limit and went to Plan 0092, with
+> the reading-quality findings. Seven fixes found on hardware landed first (ADR 0042 deviation 7).
+> ADR 0042 `Accepted`. Approved `Ready` on 2026-11-26.
 >
 > **Source:** row **9b** of the
 > [path to the finish line](../../roadmap/cognitive-roadmap.md#closing-path-of-conversational-memory)

@@ -202,6 +202,10 @@ with these changes, each with its reason; Pipec approved them on 2026-11-23.
     the household never needs. The formats stay a closed list: Office, JPG and PNG, audio and
     video (with the iPhone's HEIC and MOV) are the next ones (R2b), each with its own check; a
     threat model of file ingestion is its own ADR before them.
+    **Amended by [ADR 0042](0042-the-threat-model-of-a-loaded-file.md) (Plan 0091, 2026-11-30):**
+    a photograph or a scanned PDF with a QR code or a barcode is no longer refused (the code is
+    never decoded); a text-layer PDF with one still is. Word, Excel, CSV, JPG, PNG, voice notes,
+    video and scanned PDFs are loaded under ADR 0042's gate; `.heic` stays refused.
 
 ## Not decided here
 

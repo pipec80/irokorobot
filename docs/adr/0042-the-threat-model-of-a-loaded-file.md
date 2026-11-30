@@ -1,9 +1,10 @@
 # 0042 — The threat model of a loaded file, and the formats of R2b
 
-- **Status:** **Proposed** (2026-11-26). Accepted when
-  [Plan 0091](../plans/open/0091-more-document-formats.md) closes on real hardware. Pipec's
-  decisions of 2026-11-24 (the roadmap row *File ingestion threat model*) and 2026-11-26 (the
-  plan's *Pipec's decisions*) are its source.
+- **Status:** **Accepted** (2026-11-30, Pipec's hardware acceptance of
+  [Plan 0091](../plans/completed/0091-more-document-formats.md),
+  [record](../evals/0091-formats-acceptance.md)); proposed 2026-11-26. Pipec's decisions of
+  2026-11-24 (the roadmap row *File ingestion threat model*) and 2026-11-26 (the plan's *Pipec's
+  decisions*) are its source.
 - **Date:** 2026-11-26
 - **Builds on:** [ADR 0034](0034-documents-and-reading-through-the-camera.md) (documents, and its
   deviations 8 and 13: the caps, the child process, the file checks),
@@ -102,6 +103,16 @@ file itself, a frame of a video and an audio's samples are never stored.
    with text on some pages and scans on others loses its scanned pages, keeps the 200-page cap and
    the code refusal. A per-page decision, a per-page stall watchdog and a memory cap on the child
    go to the design of a server-side loading queue (Pipec, 2026-11-30).
+7. **Found on hardware, fixed before the acceptance** (each with its test first): a Word form's text
+   in content controls is read; a Word table is read row by row («cell; cell»), never by a header
+   row; a sheet's or a CSV's header row is the first with two values or more (a one-value title
+   above it stays a line); every Word, Excel and CSV line stays whole, never folded or cut, and a
+   sheet's section holds at most 800 characters (figures run about 2 characters per token); a
+   recording is transcribed with no initial prompt (Whisper returned it as speech on music); a
+   missing file reads «No encuentro ese archivo; revisa la ruta.».
+8. **The 750-page scan was cut by decision 4's total limit** on the laptop (about 4 s per page,
+   then slower). ADR 0043 (Plan 0092, written in its own session) replaces it with a deadline per
+   page or minute.
 
 ## Alternatives considered
 

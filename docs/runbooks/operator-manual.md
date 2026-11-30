@@ -1272,16 +1272,16 @@ writes one audit row, with no title or text:
   |---|---|---|
   | `.md`, `.txt` | UTF-8 text | 10 MB |
   | `.csv` | a table, row by row with its headers (UTF-8, or Excel's Spanish export; `;` or `,`) | 10 MB, 20,000 rows |
-  | `.docx` | the Word body, headings kept, tables row by row | 10 MB |
+  | `.docx` | the Word body, headings kept, form fields read; each table row as «celda; celda» | 10 MB |
   | `.xlsx` | each sheet with its headers; the values Excel saved, a formula is never run | 10 MB, 20,000 rows a sheet |
   | `.pdf` with text | its text, page by page | 300 MB, 200 pages |
-  | `.pdf` scanned | each page read by the OCR | 300 MB, 1,000 pages (about 2 to 4 s a page) |
+  | `.pdf` scanned | each page read by the OCR | 300 MB, 1,000 pages (about 4 s a page; a long one may be cut by the time limit) |
   | `.jpg`, `.jpeg`, `.png` | the photo read by the OCR | 20 MB, 40 megapixels |
   | `.mp3`, `.m4a`, `.ogg`, `.opus`, `.wav` | the speech, transcribed by Whisper | 500 MB, 60 minutes |
   | `.mp4`, `.mov` | the speech of its sound track (no picture is read) | 500 MB, 60 minutes |
 
   A long reading prints «Leyendo… página N de M» (or «minuto»). The same file loaded twice is
-  refused before it is read. A photo from an iPhone in `.heic` is refused: export it as JPG.
+  refused before it is read; a wrong path reads «No encuentro ese archivo; revisa la ruta.». A photo from an iPhone in `.heic` is refused: export it as JPG.
   The file is refused when:
   - it is not what its extension says, or an Office file is old (`.doc`, `.xls`) or carries
     macros (`.docm`, `.xlsm`, a macro inside);
@@ -1289,8 +1289,10 @@ writes one audit row, with no title or text:
     images hold a QR code or a barcode (an electronic bill's stamp). A code in a photo or a
     scanned page is never read and does not refuse it;
   - it passes one of the limits above, or takes too long to read.
-  - **Known limit:** a PDF with text on some pages and scans on others is read as a PDF with
-    text, so its scanned pages come out empty. Scan it whole or load the pages apart.
+  - **Known limits:** a PDF with text on some pages and scans on others is read as a PDF with
+    text, so its scanned pages come out empty: scan it whole or load the pages apart. A scan of
+    several hundred pages may be cut by the time limit (a 750-page one was): load it in parts.
+    To ask about a document, «según mis documentos, ¿…?» works best without its name.
   - **Copy the reason.** Each refusal says its reason in Spanish; copy it into a report.
 - `just admin docs list` shows the id, title, level, format and sections of each document.
 - `just admin docs remove <id>` deletes a document for good, through the deletion register, after

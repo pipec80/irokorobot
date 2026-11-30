@@ -163,6 +163,16 @@ hardware; the [operational board](../README.md#operational-board) has the full c
   data dictionary and `iroko-admin health`. Accepted on real hardware (schema version 20, health 0)
   on 2026-11-17; ADR 0038 `Accepted`, ADR 0032 decision 1 implemented.
   [Record](../../evals/0085-storage-foundation-acceptance.md).
+- [Plan 0091](0091-more-document-formats.md): more document formats (row 9b, R2b).
+  - One gate for every file (ADR 0042): a closed table of extensions with size caps, magic bytes,
+    Office ZIPs checked without extracting; every format but Markdown and text parsed in a child
+    process, with progress and closed refusals on a per-run token.
+  - Word, Excel and CSV (python-docx, openpyxl), JPG and PNG through the OCR, voice notes and video
+    through Whisper (the audio only), scanned PDFs through PDFium and the OCR (1,000 pages); a PDF
+    may hold 4,000 sections. Migration 024, schema version 24.
+  - Accepted on real hardware on 2026-11-30: every format stored and found by voice (3 of 3); seven
+    fixes found there landed first; the 750-page scan was cut by the total time limit and went to
+    Plan 0092. ADR 0042 `Accepted`. [Record](../../evals/0091-formats-acceptance.md).
 - [Plan 0090](0090-reading-and-explaining-a-paper.md): reading and explaining a paper (row 9a), scope
   amended 2026-11-26 for the laptop's limits.
   - RapidOCR reads the frame as taken in about 1 s (`READING_ENGINE`, default `rapidocr`; the vision
