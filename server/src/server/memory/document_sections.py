@@ -24,6 +24,7 @@ __all__ = [
     "MAX_PDF_SECTIONS",
     "MAX_SECTIONS",
     "SECTION_MAX_CHARS",
+    "TABLE_SECTION_MAX_CHARS",
     "cut_sections",
     "max_sections",
     "split_body",
@@ -31,6 +32,9 @@ __all__ = [
 
 #: Characters per section: 433 tokens at the lowest ratio measured (2.77), under 512 (Task B0).
 SECTION_MAX_CHARS: Final = 1200
+#: A sheet's or a CSV's section cap: figures tokenize at about 2 characters per token (a
+#: 1,092-character numeric section passed 512 tokens; 1,050 fit; hardware, 2026-11-30).
+TABLE_SECTION_MAX_CHARS: Final = 800
 #: The most sections one document may have. Not ``Final``: a test lowers it.
 MAX_SECTIONS: int = 2000
 #: A PDF's own cap: a 750-page scan gives about 2,250 sections, and it must not be refused after
@@ -54,6 +58,8 @@ _PATH_JOIN: Final = " > "
 
 #: Formats whose every line is a unit (a table row, a Word paragraph): never folded or cut.
 _LINE_UNITS: Final = frozenset({"csv", "xlsx", "docx"})
+#: Formats cut at ``TABLE_SECTION_MAX_CHARS``.
+_TABLES: Final = frozenset({"csv", "xlsx"})
 
 
 def _paragraphs(block: str, *, by_line: bool = False) -> list[str]:
@@ -158,6 +164,8 @@ def cut_sections(text: ExtractedText, *, max_chars: int) -> list[NewSection]:
         DocumentRefusedError: If the document has more sections than ``max_sections`` allows.
     """
     by_line = text.format in _LINE_UNITS
+    if text.format in _TABLES:
+        max_chars = min(max_chars, TABLE_SECTION_MAX_CHARS)
     sections = [
         NewSection(position=0, heading=heading, body=body)
         for heading, block in _blocks(text)

@@ -69,6 +69,20 @@ def test_a_table_row_stays_whole_and_on_its_own_line(stored: str) -> None:
     assert kept == rows
 
 
+@pytest.mark.parametrize("stored", ["csv", "xlsx"])
+def test_a_sheet_s_section_stays_under_the_table_cap(stored: str) -> None:
+    # Hardware, 2026-11-30: a 1,092-character numeric section passed the embedding model's
+    # 512 tokens (about 2 characters per token on figures; 1,050 fit).
+    rows = [f"Mes: g{n}; Enero: 20585; Febrero: 26128; Marzo: 19869" for n in range(40)]
+
+    sections = cut_sections(
+        ExtractedText(format=stored, pages=("\n".join(rows),)),  # type: ignore[arg-type]  # the parametrized literal
+        max_chars=SECTION_MAX_CHARS,
+    )
+
+    assert max(len(s.body) for s in sections) <= document_sections.TABLE_SECTION_MAX_CHARS == 800
+
+
 @pytest.mark.parametrize("stored", ["csv", "image", "audio", "video"])
 def test_a_csv_a_photo_and_a_recording_are_cut_by_page(stored: str) -> None:
     pages = ("zzuno qqlavaqq", "zzdos qqlavaqq")
