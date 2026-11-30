@@ -10,7 +10,7 @@ the closed reasons of ``document_gate``. Nothing here logs a transcript.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import io
 import math
 from typing import TYPE_CHECKING, Final
@@ -142,7 +142,9 @@ def _transcribe(windows: Iterator[bytes], total: int, progress: Progress) -> _He
     from server import stt  # noqa: PLC0415 - heavy; only the child transcribes
     from server.settings import settings  # noqa: PLC0415
 
-    options = stt.decode_options(settings)
+    # No initial prompt: it describes a conversation with the robot, which a recording is not,
+    # and on music or noise Whisper returns it as speech (hardware, 2026-11-30).
+    options = replace(stt.decode_options(settings), initial_prompt=None)
     heard = _Heard()
     model = None
     for done, window in enumerate(windows, start=1):

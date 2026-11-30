@@ -50,15 +50,17 @@ class _FakeWhisper:
     texts: Callable[[int], str] = lambda index: f"linea {index}"
     wavs: list[bytes] = field(default_factory=list)
     events: list[str] = field(default_factory=list)
+    prompts: list[str | None] = field(default_factory=list)
 
     def get_model(self) -> object:
         self.events.append("model")
         return object()
 
     def run(
-        self, _model: object, audio: bytes, _options: object, hotwords: str | None
+        self, _model: object, audio: bytes, options: stt.WhisperDecodeOptions, hotwords: str | None
     ) -> stt.Transcript:
         assert hotwords is None
+        self.prompts.append(options.initial_prompt)
         self.wavs.append(audio)
         return stt.Transcript(
             text=self.texts(len(self.wavs) - 1), confidence=None, clip_s=0.0, after_vad_s=0.0
@@ -208,6 +210,15 @@ def test_a_wav_gives_one_line_per_sixty_second_window(
         _WINDOW_S * _RATE,
         10 * _RATE,
     ]
+
+
+def test_a_recording_is_decoded_without_the_conversation_prompt(
+    tmp_path: Path, whisper: _FakeWhisper
+) -> None:
+    # Hardware, 2026-11-30: a video's music came back as the prompt, line after line.
+    media_pages(_wav(tmp_path / "note.wav", 70), progress=_Progress())
+
+    assert whisper.prompts == [None, None]
 
 
 def test_the_total_is_told_before_whisper_loads(tmp_path: Path, whisper: _FakeWhisper) -> None:
