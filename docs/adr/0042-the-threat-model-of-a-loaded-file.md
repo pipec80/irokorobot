@@ -83,6 +83,26 @@ The text only, cut into sections as today, with the format of the table; the tra
 `original` for `md` and `txt` and `extracted` for every other format (ADR 0034 deviation 4). The
 file itself, a frame of a video and an audio's samples are never stored.
 
+### Deviations in execution (Plan 0091, 2026-11-30)
+
+1. **The ZIP ratio** (100) is checked on parts larger than 1 MB only: a small Office part (a run
+   of empty cells) compresses past 100 legitimately, and the 100 MB unpacked cap already bounds a
+   bomb.
+2. **The child's protocol:** its pages as JSON on stdout; progress (`progress <done> <total>`) and
+   a refusal (`refused <reason>`) on stderr, each line prefixed by a random token the parent gives
+   that run, so a line a parser library prints can neither show a reason nor extend the time
+   limit. The parent shows a reason only when it is one of the closed reasons.
+3. **The time limit** is 30 s until the child reports its total of pages or minutes, then decision
+   4's formula, capped at 1,000 pages or 60 minutes.
+4. **A recording** is transcribed in 60-second windows, one line per window (the server's Whisper
+   call joins its segments).
+5. **A PDF may hold 4,000 sections**, every other format 2,000 (Pipec, 2026-11-30): a 750-page scan
+   gives about 2,250 and must not be refused after its reading.
+6. **Known limit, not built here:** a PDF is a text-layer PDF when any page has text, so a PDF
+   with text on some pages and scans on others loses its scanned pages, keeps the 200-page cap and
+   the code refusal. A per-page decision, a per-page stall watchdog and a memory cap on the child
+   go to the design of a server-side loading queue (Pipec, 2026-11-30).
+
 ## Alternatives considered
 
 - **Read a code's content now:** a QR code may carry a link or an instruction; it waits for its own

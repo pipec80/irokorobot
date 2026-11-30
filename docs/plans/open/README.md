@@ -14,7 +14,7 @@ code, tests, verified gaps and the delivery sequence.
 | Plan | Implementation reality | Reuse | Remaining closure |
 |---|---|---|---|
 | [0015](0015-personal-companion-design.md) | Approved product design; PC-1 to PC-4 are closed (PC-2 and PC-3A with provisional calibrations); reference only, never an executable batch | Controller, policy/audit, V4 household tools, identity/session seam, short-term continuity, the conversation record and recall index, STT/TTS, face engine | CM-6 and CM-7 (block C, then block D), PC-5 integrated personal acceptance and PC-6 family remain open |
-| [0091](0091-more-document-formats.md) | `ready` (2026-11-26); nothing built | Plan 0088's extraction table, child process and file checks; the OCR of Plan 0090; Whisper | All of it: the gate, the readers, migration 024, the hardware acceptance |
+| [0091](0091-more-document-formats.md) | `implemented` (2026-11-30, branch `feat/0091-more-document-formats`): the gate (`memory/document_gate.py`), migration 024, the Office, photo, scanned-PDF and media readers in the child process, progress in `iroko-admin` and the alta | Plan 0088's extraction table, child process and file checks; the OCR of Plan 0090; Whisper | The hardware acceptance (Task 10), then ADR 0042 `Accepted` and the move to `completed/` |
 
 Existing components named under **Reuse** must not be rebuilt by a later plan.
 
