@@ -27,6 +27,7 @@ __all__ = [
     "CLOSED_REASONS",
     "EMPTY",
     "HEIC",
+    "NOT_FOUND",
     "NOT_UTF8",
     "NOT_WHAT_IT_SAYS",
     "NO_SOUND",
@@ -73,6 +74,7 @@ OFFICE_NOT_SAFE: Final = (
     "Ese archivo de Office trae partes demasiado grandes o fuera de lugar; no lo abro."
 )
 UNREADABLE: Final = "No pude leer ese archivo."
+NOT_FOUND: Final = "No encuentro ese archivo; revisa la ruta."
 EMPTY: Final = "Ese archivo está vacío."
 TOO_SLOW: Final = "Ese archivo tardó demasiado en leerse; no lo guardo."
 NOT_UTF8: Final = "Ese archivo no está en UTF-8; guárdalo como UTF-8 y vuelve a intentarlo."
@@ -171,6 +173,7 @@ CLOSED_REASONS: Final = frozenset(
         NOT_WHAT_IT_SAYS,
         OFFICE_NOT_SAFE,
         UNREADABLE,
+        NOT_FOUND,
         EMPTY,
         TOO_SLOW,
         NOT_UTF8,
@@ -314,11 +317,13 @@ def check_file(path: Path, rule: FormatRule) -> None:
         rule: Its rule (``rule_for``).
 
     Raises:
-        DocumentRefusedError: ``UNREADABLE``, ``too_big``, ``EMPTY``, ``NOT_WHAT_IT_SAYS``,
-            ``OFFICE_NOT_SAFE`` or ``OLD_OR_MACRO_OFFICE``.
+        DocumentRefusedError: ``NOT_FOUND``, ``UNREADABLE``, ``too_big``, ``EMPTY``,
+            ``NOT_WHAT_IT_SAYS``, ``OFFICE_NOT_SAFE`` or ``OLD_OR_MACRO_OFFICE``.
     """
     try:
         size = path.stat().st_size
+    except FileNotFoundError as exc:
+        raise DocumentRefusedError(NOT_FOUND) from exc
     except OSError as exc:
         raise DocumentRefusedError(UNREADABLE) from exc
     if size > rule.max_bytes:

@@ -237,6 +237,15 @@ def test_a_file_over_its_cap_is_refused_without_being_opened(
     assert raised.value.reason == f"Ese archivo pasa de {cap_mb} MB; no lo leo."
 
 
+def test_a_missing_file_says_it_is_not_found(tmp_path: Path) -> None:
+    # Hardware, 2026-11-30: a CSV never saved read «No pude leer ese archivo».
+    with pytest.raises(DocumentRefusedError) as raised:
+        _checked(tmp_path / "nunca_guardado.csv")
+    assert raised.value.reason == document_gate.NOT_FOUND
+    assert raised.value.reason == "No encuentro ese archivo; revisa la ruta."
+    assert document_gate.NOT_FOUND in document_gate.CLOSED_REASONS
+
+
 def test_an_empty_file_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "vacio.jpg"
     path.write_bytes(b"")
@@ -244,12 +253,6 @@ def test_an_empty_file_is_refused(tmp_path: Path) -> None:
     with pytest.raises(DocumentRefusedError) as raised:
         _checked(path)
     assert raised.value.reason == "Ese archivo está vacío."
-
-
-def test_a_missing_file_is_unreadable(tmp_path: Path) -> None:
-    with pytest.raises(DocumentRefusedError) as raised:
-        _checked(tmp_path / "no-existe.png")
-    assert raised.value.reason == "No pude leer ese archivo."
 
 
 def test_media_is_left_to_the_child_s_probe(tmp_path: Path) -> None:
