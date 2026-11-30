@@ -52,9 +52,14 @@ _TOO_LONG: Final = "Ese documento es demasiado largo; no lo guardo."
 _PATH_JOIN: Final = " > "
 
 
-def _paragraphs(block: str) -> list[str]:
-    """The block's paragraphs, whitespace collapsed, empty ones dropped."""
-    return [" ".join(p.split()) for p in _BLANK_LINES.split(block) if p.strip()]
+#: Formats whose every line is a unit (a table row, a Word paragraph): never folded or cut.
+_LINE_UNITS: Final = frozenset({"csv", "xlsx", "docx"})
+
+
+def _paragraphs(block: str, *, by_line: bool = False) -> list[str]:
+    """The block's paragraphs (or lines), whitespace collapsed, empty ones dropped."""
+    units = block.splitlines() if by_line else _BLANK_LINES.split(block)
+    return [" ".join(p.split()) for p in units if p.strip()]
 
 
 def _pieces(paragraph: str, max_chars: int) -> Iterator[str]:
@@ -82,17 +87,18 @@ def _pack(pieces: Iterator[str], max_chars: int, glue: str) -> list[str]:
     return packed
 
 
-def split_body(block: str, max_chars: int) -> list[str]:
+def split_body(block: str, max_chars: int, *, by_line: bool = False) -> list[str]:
     """Cut one block of text into bodies within *max_chars* (blank lines, sentences, words).
 
     Args:
         block: The text of one block.
         max_chars: The cap.
+        by_line: Every line is its own paragraph (a table's rows), kept apart by a blank line.
 
     Returns:
         The bodies, in order; empty when the block holds no text.
     """
-    paragraphs = _paragraphs(block)
+    paragraphs = _paragraphs(block, by_line=by_line)
     whole = "\n\n".join(paragraphs)
     if len(whole) <= max_chars:
         return [whole] if whole else []
@@ -151,10 +157,11 @@ def cut_sections(text: ExtractedText, *, max_chars: int) -> list[NewSection]:
     Raises:
         DocumentRefusedError: If the document has more sections than ``max_sections`` allows.
     """
+    by_line = text.format in _LINE_UNITS
     sections = [
         NewSection(position=0, heading=heading, body=body)
         for heading, block in _blocks(text)
-        for body in split_body(block, max_chars)
+        for body in split_body(block, max_chars, by_line=by_line)
     ]
     if len(sections) > max_sections(text.format):
         raise DocumentRefusedError(_TOO_LONG)

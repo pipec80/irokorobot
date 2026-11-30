@@ -53,6 +53,22 @@ def test_each_sheet_of_an_excel_file_is_its_own_heading() -> None:
     ]
 
 
+@pytest.mark.parametrize("stored", ["csv", "xlsx", "docx"])
+def test_a_table_row_stays_whole_and_on_its_own_line(stored: str) -> None:
+    # Hardware, 2026-11-30: a sheet's rows were folded into one line and cut mid-row, so the
+    # answer quoted the sheet's start instead of the asked row.
+    rows = [f"Mes: gasto{n}; Enero: {n}; Febrero: {n * 2}" for n in range(60)]
+
+    sections = cut_sections(
+        ExtractedText(format=stored, pages=("\n".join(rows),)),  # type: ignore[arg-type]  # the parametrized literal
+        max_chars=1200,
+    )
+
+    assert len(sections) > 1
+    kept = [line for s in sections for line in s.body.split("\n\n")]
+    assert kept == rows
+
+
 @pytest.mark.parametrize("stored", ["csv", "image", "audio", "video"])
 def test_a_csv_a_photo_and_a_recording_are_cut_by_page(stored: str) -> None:
     pages = ("zzuno qqlavaqq", "zzdos qqlavaqq")
