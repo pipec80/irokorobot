@@ -319,6 +319,39 @@ def test_csv_skips_empty_cells_and_empty_rows(tmp_path: Path) -> None:
     assert lines == ["A: 1; C: 3", "A: 4; B: 5"]
 
 
+def test_csv_title_row_above_the_table_is_a_plain_line_not_the_headers(tmp_path: Path) -> None:
+    # Hardware, 2026-11-30: a one-cell title row above the table became every line's header.
+    path = tmp_path / "titulo.csv"
+    path.write_text("Gastos;;\n\nMes;Enero;Febrero\nluz;10;20\n", encoding="utf-8")
+
+    lines = csv_pages(path)[0].splitlines()
+
+    assert lines == ["Gastos", "Mes: luz; Enero: 10; Febrero: 20"]
+
+
+def test_csv_with_a_single_column_keeps_its_first_row_as_the_header(tmp_path: Path) -> None:
+    path = tmp_path / "columna.csv"
+    path.write_text("Nombre\nAna\nLuis\n", encoding="utf-8")
+
+    assert csv_pages(path)[0].splitlines() == ["Nombre: Ana", "Nombre: Luis"]
+
+
+def test_xlsx_title_row_above_the_table_is_a_plain_line_not_the_headers(tmp_path: Path) -> None:
+    import openpyxl  # noqa: PLC0415 - heavy import, only the test that builds a file
+
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    assert sheet is not None
+    sheet.title = "Hoja"
+    sheet.append(["Gastos"])
+    sheet.append(["Mes", "Enero"])
+    sheet.append(["luz", 10])
+    path = tmp_path / "titulo.xlsx"
+    workbook.save(path)
+
+    assert xlsx_pages(path)[0].splitlines() == ["## Hoja", "Gastos", "Mes: luz; Enero: 10"]
+
+
 def test_csv_past_the_row_limit_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "grande.csv"
     with path.open("w", newline="", encoding="utf-8") as handle:

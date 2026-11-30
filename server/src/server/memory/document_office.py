@@ -89,30 +89,45 @@ def _record(headers: Sequence[str], cells: Sequence[str]) -> str:
     return _SEPARATOR.join(parts)
 
 
-def _records(rows: Iterable[Sequence[object]]) -> list[str]:
-    """The lines of a table: its first non-empty row names the columns, each later row is a line.
+def _filled(cells: Sequence[str]) -> int:
+    """How many cells hold a value."""
+    return sum(1 for cell in cells if cell)
 
-    A table with a header row only keeps that row as one plain line (it may be a note).
+
+def _records(rows: Iterable[Sequence[object]]) -> list[str]:
+    """The lines of a table: its first row with two values or more names the columns.
+
+    One-value rows above it (a title, a note) stay plain lines; each later row reads
+    ``Header: value``. A table that never has two values in a row is one column: its first row
+    names it. A table with a header row only keeps that row as one plain line (it may be a note).
 
     Raises:
         DocumentRefusedError: ``TOO_MANY_ROWS`` past ``MAX_ROWS`` data rows (empty ones count,
             so a file of empty rows cannot keep the reader busy).
     """
     headers: list[str] | None = None
-    lines: list[str] = []
+    above: list[list[str]] = []
+    data: list[str] = []
     for count, row in enumerate(rows, start=1):
         if count > MAX_ROWS + 1:
             raise DocumentRefusedError(TOO_MANY_ROWS)
         cells = [_cell_text(value) for value in row]
         if not any(cells):
             continue
-        if headers is None:
+        if headers is not None:
+            data.append(_record(headers, cells))
+        elif _filled(cells) > 1:
             headers = cells
         else:
-            lines.append(_record(headers, cells))
-    if headers is not None and not lines:
-        return [_SEPARATOR.join(cell for cell in headers if cell)]
-    return lines
+            above.append(cells)
+    if headers is None:
+        if not above:
+            return []
+        headers, *rest = above
+        above = []
+        data = [_record(headers, cells) for cells in rest]
+    notes = [_SEPARATOR.join(cell for cell in line if cell) for line in above]
+    return [*notes, *(data or [_SEPARATOR.join(cell for cell in headers if cell)])]
 
 
 def _heading_level(style_name: str) -> int:
@@ -247,8 +262,9 @@ def xlsx_pages(path: Path) -> tuple[str, ...]:
     """The text of an Excel file: one page per sheet, each starting with ``## <sheet title>``.
 
     Only the values the file cached are read (``data_only``): a formula is never evaluated and
-    never shown, and external links are not kept. A sheet's first non-empty row names its
-    columns; each later row reads ``Header: value; Header: value`` without its empty cells.
+    never shown, and external links are not kept. A sheet's first row with two values or more
+    names its columns (a one-value title above it stays a plain line); each later row reads
+    ``Header: value; Header: value`` without its empty cells.
 
     Args:
         path: An ``.xlsx`` that passed the gate.
@@ -314,7 +330,9 @@ def _delimiter(text: str) -> str:
 
 
 def csv_pages(path: Path) -> tuple[str, ...]:
-    """The text of a CSV as one page: its first row names the columns, each later row a line.
+    """The text of a CSV as one page: its header row names the columns, each later row a line.
+
+    The header row is found as in a sheet: the first row with two values or more.
 
     Args:
         path: A ``.csv`` that passed the gate.
