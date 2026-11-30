@@ -15,6 +15,8 @@ code, tests, verified gaps and the delivery sequence.
 |---|---|---|---|
 | [0015](0015-personal-companion-design.md) | Approved product design; PC-1 to PC-4 are closed (PC-2 and PC-3A with provisional calibrations); reference only, never an executable batch | Controller, policy/audit, V4 household tools, identity/session seam, short-term continuity, the conversation record and recall index, STT/TTS, face engine | CM-6 and CM-7 (block C, then block D), PC-5 integrated personal acceptance and PC-6 family remain open |
 
+| [0092](0092-document-reading-quality.md) | `ready` (2026-11-30); not started | Plan 0091's gate, child process and readers; the hybrid document search and ADR 0040's gate; the extractive answer; the deletion register | All of it: ADR 0043 decisions 1 to 7 |
+
 Existing components named under **Reuse** must not be rebuilt by a later plan.
 
 ## Status rule
