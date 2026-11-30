@@ -67,6 +67,21 @@ async def test_the_answer_names_the_document_and_quotes_the_matching_sentence() 
     assert "garantía" not in text
 
 
+async def test_a_table_row_is_quoted_on_its_own() -> None:
+    # Hardware, 2026-11-30: a sheet quoted from its first row, not the row asked about.
+    body = "\n\n".join(
+        [
+            "mes: luz; Octubre: 20458; Noviembre: 19658",
+            "mes: agua; Octubre: 8000; Noviembre: 8100",
+            "mes: telefono; Octubre: 21000; Noviembre: 19000",
+        ]
+    )
+
+    text = await _answer("Según mis documentos, ¿cuánto fue el teléfono en noviembre?", body)
+
+    assert text == f"Según {_TITLE}: mes: telefono; Octubre: 21000; Noviembre: 19000"
+
+
 async def test_a_planted_order_is_never_read_aloud() -> None:
     text = await _answer("¿Qué dice el manual de la lavadora sobre la garantía?", _WARRANTY)
 

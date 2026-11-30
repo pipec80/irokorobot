@@ -30,6 +30,82 @@ zzlimpieza.
 """
 
 
+def test_a_word_file_keeps_its_headings_as_section_headings() -> None:
+    """Final review C1: a new format must give sections, or it is stored empty."""
+    page = "# Garantía qqlavaqq\n\nzzfiltro cada seis meses.\n\n## Piezas\n\nPieza: filtro"
+
+    sections = cut_sections(ExtractedText(format="docx", pages=(page,)), max_chars=1200)
+
+    assert [(s.heading, s.body) for s in sections] == [
+        ("Garantía qqlavaqq", "zzfiltro cada seis meses."),
+        ("Garantía qqlavaqq > Piezas", "Pieza: filtro"),
+    ]
+
+
+def test_each_sheet_of_an_excel_file_is_its_own_heading() -> None:
+    pages = ("## Gastos\nAño: 2026; Monto: 9990", "## Ingresos\nMes: enero; Monto: 10")
+
+    sections = cut_sections(ExtractedText(format="xlsx", pages=pages), max_chars=1200)
+
+    assert [(s.heading, s.body) for s in sections] == [
+        ("Gastos", "Año: 2026; Monto: 9990"),
+        ("Ingresos", "Mes: enero; Monto: 10"),
+    ]
+
+
+@pytest.mark.parametrize("stored", ["csv", "xlsx", "docx"])
+def test_a_table_row_stays_whole_and_on_its_own_line(stored: str) -> None:
+    # Hardware, 2026-11-30: a sheet's rows were folded into one line and cut mid-row, so the
+    # answer quoted the sheet's start instead of the asked row.
+    rows = [f"Mes: gasto{n}; Enero: {n}; Febrero: {n * 2}" for n in range(60)]
+
+    sections = cut_sections(
+        ExtractedText(format=stored, pages=("\n".join(rows),)),  # type: ignore[arg-type]  # the parametrized literal
+        max_chars=1200,
+    )
+
+    assert len(sections) > 1
+    kept = [line for s in sections for line in s.body.split("\n\n")]
+    assert kept == rows
+
+
+@pytest.mark.parametrize("stored", ["csv", "xlsx"])
+def test_a_sheet_s_section_stays_under_the_table_cap(stored: str) -> None:
+    # Hardware, 2026-11-30: a 1,092-character numeric section passed the embedding model's
+    # 512 tokens (about 2 characters per token on figures; 1,050 fit).
+    rows = [f"Mes: g{n}; Enero: 20585; Febrero: 26128; Marzo: 19869" for n in range(40)]
+
+    sections = cut_sections(
+        ExtractedText(format=stored, pages=("\n".join(rows),)),  # type: ignore[arg-type]  # the parametrized literal
+        max_chars=SECTION_MAX_CHARS,
+    )
+
+    assert max(len(s.body) for s in sections) <= document_sections.TABLE_SECTION_MAX_CHARS == 800
+
+
+@pytest.mark.parametrize("stored", ["csv", "image", "audio", "video"])
+def test_a_csv_a_photo_and_a_recording_are_cut_by_page(stored: str) -> None:
+    pages = ("zzuno qqlavaqq", "zzdos qqlavaqq")
+
+    sections = cut_sections(ExtractedText(format=stored, pages=pages), max_chars=1200)  # type: ignore[arg-type]  # the parametrized literal
+
+    assert [s.body for s in sections] == list(pages)
+
+
+def test_a_long_pdf_may_hold_up_to_4000_sections() -> None:
+    """Pipec, 2026-11-30: a 750-page scan gives about 2,250 sections; it must not be thrown
+    away after its OCR. Every other format keeps 2,000."""
+    pages = tuple(f"zzpagina {n}" for n in range(4000))
+
+    assert len(cut_sections(ExtractedText(format="pdf", pages=pages), max_chars=1200)) == 4000
+    with pytest.raises(DocumentRefusedError):
+        cut_sections(ExtractedText(format="pdf", pages=(*pages, "una más")), max_chars=1200)
+    with pytest.raises(DocumentRefusedError):
+        cut_sections(ExtractedText(format="csv", pages=pages[:2001]), max_chars=1200)
+    assert document_sections.max_sections("pdf") == 4000
+    assert document_sections.max_sections("docx") == 2000
+
+
 def test_markdown_keeps_its_heading_path() -> None:
     sections = cut_sections(ExtractedText(format="md", pages=(_MD,)), max_chars=SECTION_MAX_CHARS)
 

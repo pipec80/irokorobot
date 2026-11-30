@@ -46,6 +46,7 @@ _SENTENCE_END: Final = re.compile(r"(?<=[.!?…])\s+")
 # A line with no closing mark followed by a line that opens a sentence: a PDF page's heading.
 # A line wrapped inside a sentence goes on in lowercase and stays one sentence.
 _HEADING_LINE_END: Final = re.compile(r"(?<![.!?…:;,])[ \t]*\n(?=[ \t]*[A-ZÁÉÍÓÚÑ¿¡])")
+_BLANK_LINE: Final = re.compile(r"\n[ \t]*\n")
 _MARKDOWN: Final = re.compile(r"[*_`#>|]+")
 _BULLET: Final = re.compile(r"^\s*(?:[-+]|\d+[.)])\s+")
 # The closed shapes of an order to the robot inside a document (folded, whole words).
@@ -114,17 +115,18 @@ def _clean(sentence: str) -> str:
 def body_sentences(body: str) -> list[str]:
     """The body's sentences that may be read aloud: no order, no code, not empty.
 
-    A line with no closing mark followed by one that opens a sentence is its own sentence (a
-    heading, or a bill's label line); a line wrapped inside a sentence goes on in lowercase and
-    stays one sentence, so an order wrapped over lines is filtered whole. Also used by the
-    paper's answer (Plan 0090).
+    A blank line always ends a sentence (a paragraph, or a table row). A line with no closing
+    mark followed by one that opens a sentence is its own sentence (a heading, or a bill's label
+    line); a line wrapped inside a sentence goes on in lowercase and stays one sentence, so an
+    order wrapped over lines is filtered whole. Also used by the paper's answer (Plan 0090).
     """
     kept = []
-    flat = " ".join(_HEADING_LINE_END.sub(".\n", body).split())
-    for raw in _SENTENCE_END.split(flat):
-        sentence = _clean(raw)
-        if sentence and not gives_an_order(sentence) and not flags_secret(sentence):
-            kept.append(sentence)
+    for paragraph in _BLANK_LINE.split(body):
+        flat = " ".join(_HEADING_LINE_END.sub(".\n", paragraph).split())
+        for raw in _SENTENCE_END.split(flat):
+            sentence = _clean(raw)
+            if sentence and not gives_an_order(sentence) and not flags_secret(sentence):
+                kept.append(sentence)
     return kept
 
 

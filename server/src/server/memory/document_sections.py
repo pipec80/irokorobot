@@ -20,12 +20,33 @@ if TYPE_CHECKING:
 
     from server.memory.document_extract import ExtractedText
 
-__all__ = ["MAX_SECTIONS", "SECTION_MAX_CHARS", "cut_sections", "split_body"]
+__all__ = [
+    "MAX_PDF_SECTIONS",
+    "MAX_SECTIONS",
+    "SECTION_MAX_CHARS",
+    "TABLE_SECTION_MAX_CHARS",
+    "cut_sections",
+    "max_sections",
+    "split_body",
+]
 
 #: Characters per section: 433 tokens at the lowest ratio measured (2.77), under 512 (Task B0).
 SECTION_MAX_CHARS: Final = 1200
+#: A sheet's or a CSV's section cap: figures tokenize at about 2 characters per token (a
+#: 1,092-character numeric section passed 512 tokens; 1,050 fit; hardware, 2026-11-30).
+TABLE_SECTION_MAX_CHARS: Final = 800
 #: The most sections one document may have. Not ``Final``: a test lowers it.
 MAX_SECTIONS: int = 2000
+#: A PDF's own cap: a 750-page scan gives about 2,250 sections, and it must not be refused after
+#: its OCR (Pipec, 2026-11-30). A text-layer PDF stops at 200 pages, far below either cap.
+MAX_PDF_SECTIONS: int = 4000
+
+
+def max_sections(stored: str) -> int:
+    """The most sections a document of the stored format *stored* may have."""
+    return MAX_PDF_SECTIONS if stored == "pdf" else MAX_SECTIONS
+
+
 # The heading column's own cap (migration 023); a deeper path keeps its last characters.
 _MAX_HEADING: Final = 400
 _HEADING: Final = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
@@ -35,9 +56,16 @@ _TOO_LONG: Final = "Ese documento es demasiado largo; no lo guardo."
 _PATH_JOIN: Final = " > "
 
 
-def _paragraphs(block: str) -> list[str]:
-    """The block's paragraphs, whitespace collapsed, empty ones dropped."""
-    return [" ".join(p.split()) for p in _BLANK_LINES.split(block) if p.strip()]
+#: Formats whose every line is a unit (a table row, a Word paragraph): never folded or cut.
+_LINE_UNITS: Final = frozenset({"csv", "xlsx", "docx"})
+#: Formats cut at ``TABLE_SECTION_MAX_CHARS``.
+_TABLES: Final = frozenset({"csv", "xlsx"})
+
+
+def _paragraphs(block: str, *, by_line: bool = False) -> list[str]:
+    """The block's paragraphs (or lines), whitespace collapsed, empty ones dropped."""
+    units = block.splitlines() if by_line else _BLANK_LINES.split(block)
+    return [" ".join(p.split()) for p in units if p.strip()]
 
 
 def _pieces(paragraph: str, max_chars: int) -> Iterator[str]:
@@ -65,17 +93,18 @@ def _pack(pieces: Iterator[str], max_chars: int, glue: str) -> list[str]:
     return packed
 
 
-def split_body(block: str, max_chars: int) -> list[str]:
+def split_body(block: str, max_chars: int, *, by_line: bool = False) -> list[str]:
     """Cut one block of text into bodies within *max_chars* (blank lines, sentences, words).
 
     Args:
         block: The text of one block.
         max_chars: The cap.
+        by_line: Every line is its own paragraph (a table's rows), kept apart by a blank line.
 
     Returns:
         The bodies, in order; empty when the block holds no text.
     """
-    paragraphs = _paragraphs(block)
+    paragraphs = _paragraphs(block, by_line=by_line)
     whole = "\n\n".join(paragraphs)
     if len(whole) <= max_chars:
         return [whole] if whole else []
@@ -112,7 +141,11 @@ def _blocks(text: ExtractedText) -> Iterator[tuple[str, str]]:
         case "txt":
             for paragraph in _BLANK_LINES.split(text.pages[0]):
                 yield "", paragraph
-        case "pdf":
+        case "docx" | "xlsx":
+            # A Word body keeps its headings as Markdown; each sheet starts with `## <title>`.
+            for page in text.pages:
+                yield from _markdown_blocks(page)
+        case "pdf" | "csv" | "image" | "audio" | "video":
             for page in text.pages:
                 yield "", page
 
@@ -128,13 +161,16 @@ def cut_sections(text: ExtractedText, *, max_chars: int) -> list[NewSection]:
         The sections, in reading order.
 
     Raises:
-        DocumentRefusedError: If the document has more than ``MAX_SECTIONS`` sections.
+        DocumentRefusedError: If the document has more sections than ``max_sections`` allows.
     """
+    by_line = text.format in _LINE_UNITS
+    if text.format in _TABLES:
+        max_chars = min(max_chars, TABLE_SECTION_MAX_CHARS)
     sections = [
         NewSection(position=0, heading=heading, body=body)
         for heading, block in _blocks(text)
-        for body in split_body(block, max_chars)
+        for body in split_body(block, max_chars, by_line=by_line)
     ]
-    if len(sections) > MAX_SECTIONS:
+    if len(sections) > max_sections(text.format):
         raise DocumentRefusedError(_TOO_LONG)
     return [NewSection(position=i, heading=s.heading, body=s.body) for i, s in enumerate(sections)]

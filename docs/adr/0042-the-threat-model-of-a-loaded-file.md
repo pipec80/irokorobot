@@ -1,9 +1,10 @@
 # 0042 — The threat model of a loaded file, and the formats of R2b
 
-- **Status:** **Proposed** (2026-11-26). Accepted when
-  [Plan 0091](../plans/open/0091-more-document-formats.md) closes on real hardware. Pipec's
-  decisions of 2026-11-24 (the roadmap row *File ingestion threat model*) and 2026-11-26 (the
-  plan's *Pipec's decisions*) are its source.
+- **Status:** **Accepted** (2026-11-30, Pipec's hardware acceptance of
+  [Plan 0091](../plans/completed/0091-more-document-formats.md),
+  [record](../evals/0091-formats-acceptance.md)); proposed 2026-11-26. Pipec's decisions of
+  2026-11-24 (the roadmap row *File ingestion threat model*) and 2026-11-26 (the plan's *Pipec's
+  decisions*) are its source.
 - **Date:** 2026-11-26
 - **Builds on:** [ADR 0034](0034-documents-and-reading-through-the-camera.md) (documents, and its
   deviations 8 and 13: the caps, the child process, the file checks),
@@ -57,6 +58,12 @@ refusal is a closed Spanish reason for the person at the terminal; nothing logs 
 
 The table is closed: a format outside it is «Ese formato todavía no lo leo.».
 
+*Note (Plan 0091 Task 1, 2026-11-27): the readers added, licences read before `uv add`:*
+`python-docx` 1.2.0 (MIT, with `lxml` 6.2.0, BSD-3-Clause), `openpyxl` 3.1.5 (MIT, with
+`et-xmlfile` 2.0.0, MIT) and `pypdfium2` 5.15.2 (Apache-2.0 or BSD-3-Clause; its bundled PDFium
+159.0.8149.0 is BSD-3-Clause, FreeType under its FTL, and no AGPL, GPL or non-commercial term
+binds the Windows wheel). `av` and `rapidocr` were already installed.
+
 ### 3. A code in a photograph or a scanned page is never decoded, and does not refuse the file
 
 A photograph or a scanned page is read by the OCR, which reads printed characters only: a QR code
@@ -76,6 +83,36 @@ that decodes. A long reading prints its progress (pages or minutes) to the termi
 The text only, cut into sections as today, with the format of the table; the transformation is
 `original` for `md` and `txt` and `extracted` for every other format (ADR 0034 deviation 4). The
 file itself, a frame of a video and an audio's samples are never stored.
+
+### Deviations in execution (Plan 0091, 2026-11-30)
+
+1. **The ZIP ratio** (100) is checked on parts larger than 1 MB only: a small Office part (a run
+   of empty cells) compresses past 100 legitimately, and the 100 MB unpacked cap already bounds a
+   bomb.
+2. **The child's protocol:** its pages as JSON on stdout; progress (`progress <done> <total>`) and
+   a refusal (`refused <reason>`) on stderr, each line prefixed by a random token the parent gives
+   that run, so a line a parser library prints can neither show a reason nor extend the time
+   limit. The parent shows a reason only when it is one of the closed reasons.
+3. **The time limit** is 30 s until the child reports its total of pages or minutes, then decision
+   4's formula, capped at 1,000 pages or 60 minutes.
+4. **A recording** is transcribed in 60-second windows, one line per window (the server's Whisper
+   call joins its segments).
+5. **A PDF may hold 4,000 sections**, every other format 2,000 (Pipec, 2026-11-30): a 750-page scan
+   gives about 2,250 and must not be refused after its reading.
+6. **Known limit, not built here:** a PDF is a text-layer PDF when any page has text, so a PDF
+   with text on some pages and scans on others loses its scanned pages, keeps the 200-page cap and
+   the code refusal. A per-page decision, a per-page stall watchdog and a memory cap on the child
+   go to the design of a server-side loading queue (Pipec, 2026-11-30).
+7. **Found on hardware, fixed before the acceptance** (each with its test first): a Word form's text
+   in content controls is read; a Word table is read row by row («cell; cell»), never by a header
+   row; a sheet's or a CSV's header row is the first with two values or more (a one-value title
+   above it stays a line); every Word, Excel and CSV line stays whole, never folded or cut, and a
+   sheet's section holds at most 800 characters (figures run about 2 characters per token); a
+   recording is transcribed with no initial prompt (Whisper returned it as speech on music); a
+   missing file reads «No encuentro ese archivo; revisa la ruta.».
+8. **The 750-page scan was cut by decision 4's total limit** on the laptop (about 4 s per page,
+   then slower). ADR 0043 (Plan 0092, written in its own session) replaces it with a deadline per
+   page or minute.
 
 ## Alternatives considered
 

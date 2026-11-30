@@ -8,10 +8,11 @@ files only.
 
 from __future__ import annotations
 
+import sys
 from typing import TYPE_CHECKING
 
 import pytest
-from server.memory import document_store
+from server.memory import document_extract, document_store
 from server.memory.commissioning import close_commissioning, get_open_commissioning
 from server.memory.document_store import NewSection, NewSource
 
@@ -29,6 +30,7 @@ from tests.integration.test_seed_cli import (
 from tests.unit.seed_data import minimal_seed
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
 pytestmark = pytest.mark.integration
@@ -208,3 +210,75 @@ async def test_a_file_name_with_a_null_byte_is_refused_as_not_found(
     seed = _alta(tmp_path, '[[document]]\nfile = "a\u0000b.md"\ntitle = "Nulo"\n', {})
 
     assert await _command(seed, _Terminal("SI"), apply=True, commissioning=_details()) == 1
+
+
+_WORD_AND_PHOTO = """
+[[document]]
+file = "garantia.docx"
+title = "Garantía zzcanaria"
+
+[[document]]
+file = "boleta.jpg"
+title = "Boleta zzcanaria"
+"""
+
+
+async def test_the_alta_loads_a_word_file_and_a_photo(
+    prepared: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Plan 0091: the alta's folder takes the new formats through the same extraction.
+
+    The Word file is read by the real child; the photo's child is a double (no OCR model in CI)
+    that answers with the protocol of the real one, so only the reading itself is faked.
+    """
+    import docx  # noqa: PLC0415 - only this test builds a Word canary
+
+    seed = _alta(tmp_path, _WORD_AND_PHOTO, {})
+    folder = seed.parent / "documents"
+    document = docx.Document()
+    document.add_heading("Garantía zzcanaria", level=1)
+    document.add_paragraph("zzfiltro cada seis meses.")
+    document.save(str(folder / "garantia.docx"))
+    (folder / "boleta.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 64)
+    real = document_extract._child_command
+
+    def child(path: Path, stored: str, token: str) -> Sequence[str]:
+        if stored != "image":
+            return real(path, stored, token)
+        script = "import sys, json; sys.stdout.write(json.dumps(['zzboleta total 9990']))"
+        return [sys.executable, "-c", script]
+
+    monkeypatch.setattr(document_extract, "_child_command", child)
+    terminal = _Terminal()
+
+    assert await _command(seed, terminal) == 0
+
+    assert "Garantía zzcanaria: docx, normal," in terminal.text
+    assert "Boleta zzcanaria: image, normal," in terminal.text
+
+
+async def test_the_alta_shows_a_long_reading_as_it_goes(
+    prepared: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Final review I3: a 750-page scan in the alta's folder must not sit silent for an hour."""
+    seed = _alta(
+        tmp_path,
+        '[[document]]\nfile = "escaneado.pdf"\ntitle = "Escaneado zzcanario"\n',
+        {"escaneado.pdf": "%PDF-1.7 zz"},
+    )
+    script = (
+        "import sys, json\nT = sys.argv[1]\n"
+        "for done in range(3):\n"
+        "    sys.stderr.write(f'{T} progress {done} 2\\n'); sys.stderr.flush()\n"
+        "sys.stdout.write(json.dumps(['zzpagina uno', 'zzpagina dos']))\n"
+    )
+
+    def child(_path: Path, _stored: str, token: str) -> Sequence[str]:
+        return [sys.executable, "-c", script, token]
+
+    monkeypatch.setattr(document_extract, "_child_command", child)
+    terminal = _Terminal()
+
+    assert await _command(seed, terminal) == 0
+
+    assert "Leyendo… página 2 de 2" in terminal.text

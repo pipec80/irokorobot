@@ -341,7 +341,7 @@ The table is STRICT. `length` of a BLOB counts bytes on every supported SQLite (
 | `owner_entity_id` | INTEGER | NOT NULL, FK `entities`, CASCADE |
 | `title` | TEXT | NOT NULL, 1 to 120 characters |
 | `file_sha256` | TEXT | NOT NULL, the file's SHA-256 (64 hex characters); `(owner_entity_id, file_sha256)` is unique |
-| `format` | TEXT | NOT NULL, `md`, `txt`, `pdf` or `camera` |
+| `format` | TEXT | NOT NULL, `md`, `txt`, `pdf`, `camera`, `docx`, `xlsx`, `csv`, `image`, `audio` or `video` (the last six since migration 024, Plan 0091) |
 | `level` | TEXT | NOT NULL, `normal` or `sensitive` |
 | `channel` | TEXT | NOT NULL, `admin_local`, `import_file` (the alta) or `voice_camera` |
 | `loaded_at` | TEXT | exact instant, NOT NULL |

@@ -951,7 +951,13 @@ def _add_docs_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     """The `docs` sub-command and its three actions (Plan 0088 D-16)."""
     docs = sub.add_parser("docs", help="agrega, lista o borra los documentos de la titular (PIN)")
     docs_sub = docs.add_subparsers(dest="action", required=True)
-    docs_add = docs_sub.add_parser("add", help="agrega un .md, .txt o .pdf con texto")
+    docs_add = docs_sub.add_parser(
+        "add",
+        help=(
+            "agrega un documento: .md, .txt, .csv, .docx, .xlsx, .pdf (también escaneado), "
+            ".jpg, .png, audio (.mp3, .m4a, .ogg, .opus, .wav) o video (.mp4, .mov)"
+        ),
+    )
     docs_add.add_argument("file", type=Path)
     docs_add.add_argument(
         "--title", nargs="+", help="el título (por defecto, el nombre del archivo)"

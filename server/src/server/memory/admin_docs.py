@@ -26,16 +26,31 @@ from server.memory.admin_audit import (
     record_admin_operation,
 )
 from server.memory.deletion_register import Deletion, DeletionKind, forget
-from server.memory.document_extract import DocumentRefusedError, ExtractedText, extract_text
+from server.memory.document_extract import (
+    DocumentRefusedError,
+    ExtractedText,
+    extract_text,
+    progress_printer,
+)
+from server.memory.document_gate import (
+    HEIC,
+    NO_SOUND,
+    NO_SPEECH,
+    NO_TEXT,
+    NO_TEXT_IN_IMAGE,
+    OLD_OR_MACRO_OFFICE,
+    UNKNOWN_FORMAT,
+)
 from server.memory.document_index import backfill_sections, fit_sections
 from server.memory.document_secrets import flags_secret
-from server.memory.document_sections import MAX_SECTIONS, SECTION_MAX_CHARS, cut_sections
+from server.memory.document_sections import SECTION_MAX_CHARS, cut_sections, max_sections
 from server.memory.document_store import (
     DocumentExistsError,
     DocumentLevel,
     NewSection,
     NewSource,
     insert_source,
+    source_id_of,
     sources_of,
 )
 
@@ -63,11 +78,18 @@ _UNKNOWN: Final = "No hay un documento con ese id."
 _BAD_LEVEL: Final = "El nivel es normal o sensitive."
 _EXISTS: Final = "Ese archivo ya está guardado como documento."
 _TOO_LONG: Final = "Ese documento es demasiado largo; no lo guardo."
-# The closed refusal reason of each extraction message, for the audit row (never the message).
+# The closed refusal reason of each extraction message, for the audit row (never the message);
+# any other is `file`.
 _REASONS: Final = {
-    "Ese formato todavía no lo leo.": "format",
-    "Este PDF no tiene texto que pueda leer.": "no_text",
+    UNKNOWN_FORMAT: "format",
+    HEIC: "format",
+    OLD_OR_MACRO_OFFICE: "format",
+    NO_TEXT: "no_text",
+    NO_TEXT_IN_IMAGE: "no_text",
+    NO_SPEECH: "no_text",
+    NO_SOUND: "no_text",
 }
+_HASH_CHUNK: Final = 1_048_576
 
 
 @dataclass(frozen=True)
@@ -139,12 +161,27 @@ async def _refuse(
     return 1
 
 
+def _file_sha256(path: Path) -> str | None:
+    """The file's SHA-256, read in chunks (a scan may be 300 MB); ``None`` if it cannot be read.
+
+    An unreadable file is refused right after by the extraction, with its own reason.
+    """
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as handle:
+            while chunk := handle.read(_HASH_CHUNK):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
 async def _readable(
     request: DocsRequest, path: Path, now: str, write_text: WriteText
 ) -> tuple[ExtractedText, list[NewSection]] | None:
     """The file's text and sections, or ``None`` once a refusal was audited and printed."""
     try:
-        text = extract_text(path)
+        text = extract_text(path, progress=progress_printer(path, write_text))
         sections = cut_sections(text, max_chars=SECTION_MAX_CHARS)
     except DocumentRefusedError as exc:
         await _refuse(request, now, write_text, _REASONS.get(exc.reason, "file"), exc.reason)
@@ -180,6 +217,12 @@ async def _add(  # noqa: PLR0911 - one audited refusal per closed reason
     if path is None:
         write_text("docs add necesita el archivo.")
         return 1
+    file_sha256 = _file_sha256(path)
+    # Before the reading, which can take minutes: the same file is never stored twice.
+    if file_sha256 is not None and await source_id_of(
+        owner_entity_id=owner, file_sha256=file_sha256
+    ):
+        return await _refuse(request, now, write_text, "exists", _EXISTS)
     readable = await _readable(request, path, now, write_text)
     if readable is None:
         return 1
@@ -189,7 +232,8 @@ async def _add(  # noqa: PLR0911 - one audited refusal per closed reason
         write_text(_BAD_LEVEL)
         return 1
     sections = await fit_sections(client, sections)
-    if len(sections) > MAX_SECTIONS:  # cutting again to fit the window can add sections
+    # Cutting again to fit the window can add sections.
+    if len(sections) > max_sections(text.format):
         return await _refuse(request, now, write_text, "too_long", _TOO_LONG)
     _show(text, level, sections, write_text)
     if not confirm():
@@ -197,7 +241,7 @@ async def _add(  # noqa: PLR0911 - one audited refusal per closed reason
     source = NewSource(
         owner_entity_id=owner,
         title=_title(request, path),
-        file_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        file_sha256=file_sha256 or hashlib.sha256(path.read_bytes()).hexdigest(),
         format=text.format,
         level=level,
         channel="admin_local",

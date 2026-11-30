@@ -1263,12 +1263,36 @@ chose on the bench; leave them.
 **Load, list and remove.** Run these with the server stopped. Each asks for the PIN first and
 writes one audit row, with no title or text:
 
-- `just admin docs add <file> --title <título> --level normal|sensitive [--dry-run]` loads a
-  `.md`, `.txt` or PDF with a text layer, at most 10 MB and 200 pages. The title defaults to the
-  file name. It shows what will be loaded and asks for `SI`. The file is refused when:
-  - it is not what its extension says;
-  - it is a scanned PDF;
-  - it is a PDF with links, signatures, a QR code or barcode, attachments or actions.
+- `just admin docs add <file> --title <título> --level normal|sensitive [--dry-run]` loads one
+  file (Plan 0091, [ADR 0042](../adr/0042-the-threat-model-of-a-loaded-file.md)). The title
+  defaults to the file name. It shows the format, the sections and the first lines, and asks for
+  `SI`. What it takes:
+
+  | File | Read as | Limits |
+  |---|---|---|
+  | `.md`, `.txt` | UTF-8 text | 10 MB |
+  | `.csv` | a table, row by row with its headers (UTF-8, or Excel's Spanish export; `;` or `,`) | 10 MB, 20,000 rows |
+  | `.docx` | the Word body, headings kept, form fields read; each table row as «celda; celda» | 10 MB |
+  | `.xlsx` | each sheet with its headers; the values Excel saved, a formula is never run | 10 MB, 20,000 rows a sheet |
+  | `.pdf` with text | its text, page by page | 300 MB, 200 pages |
+  | `.pdf` scanned | each page read by the OCR | 300 MB, 1,000 pages (about 4 s a page; a long one may be cut by the time limit) |
+  | `.jpg`, `.jpeg`, `.png` | the photo read by the OCR | 20 MB, 40 megapixels |
+  | `.mp3`, `.m4a`, `.ogg`, `.opus`, `.wav` | the speech, transcribed by Whisper | 500 MB, 60 minutes |
+  | `.mp4`, `.mov` | the speech of its sound track (no picture is read) | 500 MB, 60 minutes |
+
+  A long reading prints «Leyendo… página N de M» (or «minuto»). The same file loaded twice is
+  refused before it is read; a wrong path reads «No encuentro ese archivo; revisa la ruta.». A photo from an iPhone in `.heic` is refused: export it as JPG.
+  The file is refused when:
+  - it is not what its extension says, or an Office file is old (`.doc`, `.xls`) or carries
+    macros (`.docm`, `.xlsm`, a macro inside);
+  - it is a PDF with links, signatures, attachments or actions, or a PDF **with text** whose
+    images hold a QR code or a barcode (an electronic bill's stamp). A code in a photo or a
+    scanned page is never read and does not refuse it;
+  - it passes one of the limits above, or takes too long to read.
+  - **Known limits:** a PDF with text on some pages and scans on others is read as a PDF with
+    text, so its scanned pages come out empty: scan it whole or load the pages apart. A scan of
+    several hundred pages may be cut by the time limit (a 750-page one was): load it in parts.
+    To ask about a document, «según mis documentos, ¿…?» works best without its name.
   - **Copy the reason.** Each refusal says its reason in Spanish; copy it into a report.
 - `just admin docs list` shows the id, title, level, format and sections of each document.
 - `just admin docs remove <id>` deletes a document for good, through the deletion register, after
