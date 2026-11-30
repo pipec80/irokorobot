@@ -102,6 +102,39 @@ def test_docx_keeps_order_headings_and_table_rows_with_their_headers(tmp_path: P
     assert "Pieza; Precio" not in page
 
 
+def _content_control(text: str) -> object:
+    """A Word content control (`w:sdt`, a form field) holding one paragraph with *text*."""
+    from docx.oxml import parse_xml  # noqa: PLC0415 - heavy import, only the tests that build
+    from docx.oxml.ns import nsdecls  # noqa: PLC0415
+
+    return parse_xml(
+        f"<w:sdt {nsdecls('w')}><w:sdtPr/><w:sdtContent>"
+        f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:sdtContent></w:sdt>"
+    )
+
+
+def test_docx_reads_the_text_of_content_controls(tmp_path: Path) -> None:
+    """Hardware, 2026-11-30: a form-like Word file kept 890 of its 908 characters in content
+    controls inside a table, and only 20 characters were stored."""
+    from docx import Document  # noqa: PLC0415 - heavy import, only the test that builds a file
+
+    path = tmp_path / "formulario.docx"
+    document = Document()
+    table = document.add_table(rows=2, cols=2)
+    table.cell(0, 0).text = "Campo"
+    table.cell(0, 1).text = "Valor"
+    table.cell(1, 0).text = "Nombre"
+    value = table.cell(1, 1)
+    value.paragraphs[0]._p.addprevious(_content_control("zzcampoqq"))
+    document.element.body.insert(0, _content_control("zzbloqueqq"))
+    document.save(str(path))
+
+    (page,) = docx_pages(path)
+
+    assert "zzbloqueqq" in page
+    assert "Campo: Nombre; Valor: zzcampoqq" in page
+
+
 def test_docx_interleaves_a_table_between_its_paragraphs(tmp_path: Path) -> None:
     from docx import Document  # noqa: PLC0415 - heavy import, only the test that builds a file
 

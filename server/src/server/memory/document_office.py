@@ -28,7 +28,7 @@ from server.memory.document_gate import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Iterable, Iterator, Sequence
     from pathlib import Path
 
 __all__ = ["csv_pages", "docx_pages", "xlsx_pages"]
@@ -141,19 +141,20 @@ def docx_pages(path: Path) -> tuple[str, ...]:
     """
     from docx import Document  # noqa: PLC0415 - only the child parses
     from docx.opc.exceptions import PackageNotFoundError  # noqa: PLC0415 - only the child parses
-    from docx.table import Table  # noqa: PLC0415 - only the child parses
+    from docx.text.paragraph import Paragraph  # noqa: PLC0415 - only the child parses
 
     try:
         document = Document(str(path))
         blocks: list[str] = []
-        for block in document.iter_inner_content():
-            if isinstance(block, Table):
-                blocks.append("\n".join(_records([_row_texts(row.cells) for row in block.rows])))
+        for block in _body_blocks(document.element.body):
+            if block.tag == _w("tbl"):
+                rows = [_row_texts(row) for row in block.iterchildren(_w("tr"))]
+                blocks.append("\n".join(_records(rows)))
                 continue
-            text = block.text.strip()
+            text = " ".join(_paragraph_text(block).split())
             if not text:
                 continue
-            style = block.style
+            style = Paragraph(block, document).style  # type: ignore[arg-type]  # a w:p element
             level = _heading_level((style.name if style is not None else None) or "")
             blocks.append(f"{'#' * level} {text}" if level else text)
     except (
@@ -171,23 +172,75 @@ def docx_pages(path: Path) -> tuple[str, ...]:
     return (page,)
 
 
-class _HasText(Protocol):
-    """What a Word table cell offers here (python-docx's ``_Cell`` is private)."""
+# The body is walked as XML, not through python-docx's objects: a form-like file keeps its text in
+# content controls (`w:sdt`), which python-docx's paragraphs, cells and body iteration skip
+# (hardware, 2026-11-30: 890 of a file's 908 characters).
+_WORD_NS: Final = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
-    @property
-    def text(self) -> str:
-        """The cell's text."""
+
+def _w(tag: str) -> str:
+    """The Clark name of a WordprocessingML tag."""
+    return f"{{{_WORD_NS}}}{tag}"
+
+
+class _Element(Protocol):
+    """What this reader uses of an lxml element (python-docx's elements are lxml ones)."""
+
+    tag: str
+    text: str | None
+
+    def __iter__(self) -> Iterator[_Element]:
+        """Its children."""
+        ...
+
+    def iter(self, tag: str) -> Iterator[_Element]:
+        """Its descendants with *tag*, itself included."""
+        ...
+
+    def iterchildren(self, tag: str) -> Iterator[_Element]:
+        """Its children with *tag*."""
+        ...
+
+    def find(self, path: str) -> _Element | None:
+        """Its first child at *path*."""
         ...
 
 
-def _row_texts(cells: Sequence[_HasText]) -> list[str]:
-    """A Word row's cell texts; a merged cell is read once (python-docx repeats its object)."""
-    texts: list[str] = []
-    previous: _HasText | None = None
-    for cell in cells:
-        texts.append("" if cell is previous else " ".join(cell.text.split()))
-        previous = cell
-    return texts
+def _unwrapped(container: _Element, wanted: str) -> Iterator[_Element]:
+    """*container*'s children with tag *wanted*, entering every content control on the way."""
+    for child in container:
+        if child.tag == wanted:
+            yield child
+        elif child.tag == _w("sdt") and (content := child.find(_w("sdtContent"))) is not None:
+            yield from _unwrapped(content, wanted)
+
+
+def _body_blocks(body: _Element) -> Iterator[_Element]:
+    """The body's paragraphs and tables in order, those inside content controls included."""
+    for child in body:
+        if child.tag in (_w("p"), _w("tbl")):
+            yield child
+        elif child.tag == _w("sdt") and (content := child.find(_w("sdtContent"))) is not None:
+            yield from _body_blocks(content)
+
+
+def _paragraph_text(paragraph: _Element) -> str:
+    """Every run's text of a paragraph, those inside content controls included."""
+    parts: list[str] = []
+    for node in paragraph.iter("*"):
+        if node.tag == _w("t"):
+            parts.append(node.text or "")
+        elif node.tag in (_w("tab"), _w("br"), _w("cr")):
+            parts.append(" ")
+    return "".join(parts)
+
+
+def _row_texts(row: _Element) -> list[str]:
+    """A Word row's cell texts, each cell's paragraphs (and nested tables) joined by spaces."""
+    return [
+        " ".join(" ".join(_paragraph_text(p) for p in cell.iter(_w("p"))).split())
+        for cell in _unwrapped(row, _w("tc"))
+    ]
 
 
 def xlsx_pages(path: Path) -> tuple[str, ...]:
