@@ -142,8 +142,9 @@ def docx_pages(path: Path) -> tuple[str, ...]:
     """The text of a Word file as one page, in document order.
 
     Paragraphs and tables are interleaved as the body has them. A ``Title`` or ``Heading N``
-    paragraph becomes a Markdown heading; each table row after the first reads
-    ``Header: value; Header: value``. No hyperlink target, embedded object or image is read.
+    paragraph becomes a Markdown heading; each table row is one line, ``cell; cell`` (a Word
+    table is often a form, so no row is taken as the others' header). No hyperlink target,
+    embedded object or image is read.
 
     Args:
         path: A ``.docx`` that passed the gate.
@@ -163,8 +164,8 @@ def docx_pages(path: Path) -> tuple[str, ...]:
         blocks: list[str] = []
         for block in _body_blocks(document.element.body):
             if block.tag == _w("tbl"):
-                rows = [_row_texts(row) for row in block.iterchildren(_w("tr"))]
-                blocks.append("\n".join(_records(rows)))
+                rows = (_row_line(_row_texts(row)) for row in block.iterchildren(_w("tr")))
+                blocks.append("\n".join(row for row in rows if row))
                 continue
             text = " ".join(_paragraph_text(block).split())
             if not text:
@@ -248,6 +249,19 @@ def _paragraph_text(paragraph: _Element) -> str:
         elif node.tag in (_w("tab"), _w("br"), _w("cr")):
             parts.append(" ")
     return "".join(parts)
+
+
+def _row_line(cells: Sequence[str]) -> str:
+    """A Word row as ``cell; cell``: empty cells left out, a cell repeating the one before read once.
+
+    A Word table is often a form, not a sheet: its first row is no header for the others
+    (hardware, 2026-11-30), and merged cells repeat their text in each cell python-docx sees.
+    """
+    kept: list[str] = []
+    for cell in cells:
+        if cell and (not kept or kept[-1] != cell):
+            kept.append(cell)
+    return _SEPARATOR.join(kept)
 
 
 def _row_texts(row: _Element) -> list[str]:

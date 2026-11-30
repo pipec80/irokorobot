@@ -84,7 +84,7 @@ def _reason(call: Callable[[Path], tuple[str, ...]], path: Path) -> str:
 # --- Word -----------------------------------------------------------------------------------
 
 
-def test_docx_keeps_order_headings_and_table_rows_with_their_headers(tmp_path: Path) -> None:
+def test_docx_keeps_order_headings_and_reads_a_table_row_by_row(tmp_path: Path) -> None:
     path = tmp_path / "garantia.docx"
     _build_docx(path)
 
@@ -96,10 +96,31 @@ def test_docx_keeps_order_headings_and_table_rows_with_their_headers(tmp_path: P
         page.index("# Garantía qqlavaqq"),
         page.index("Primer párrafo del canario."),
         page.index("Segundo párrafo del canario."),
-        page.index("Pieza: filtro; Precio: $9.990"),
+        page.index("Pieza; Precio\nfiltro; $9.990"),
     ]
     assert positions == sorted(positions)
-    assert "Pieza; Precio" not in page
+
+
+def test_a_word_form_reads_each_row_s_cells_never_a_header_row(tmp_path: Path) -> None:
+    """Hardware, 2026-11-30: a Word form's first row (a name repeated in merged-looking cells)
+    became every field's label. A Word table is read row by row; a cell that repeats the one
+    before it is read once."""
+    from docx import Document  # noqa: PLC0415 - heavy import, only the test that builds a file
+
+    path = tmp_path / "ficha.docx"
+    document = Document()
+    table = document.add_table(rows=3, cols=3)
+    for cell in table.rows[0].cells:
+        cell.text = "zznombreqq"
+    for index, text in enumerate(["Teléfono", "zzfonoqq", "zzfonoqq"]):
+        table.rows[1].cells[index].text = text
+    table.rows[2].cells[0].text = "Correo"
+    table.rows[2].cells[2].text = "zzcorreoqq"
+    document.save(str(path))
+
+    (page,) = docx_pages(path)
+
+    assert page.splitlines() == ["zznombreqq", "Teléfono; zzfonoqq", "Correo; zzcorreoqq"]
 
 
 def _content_control(text: str) -> object:
@@ -132,7 +153,7 @@ def test_docx_reads_the_text_of_content_controls(tmp_path: Path) -> None:
     (page,) = docx_pages(path)
 
     assert "zzbloqueqq" in page
-    assert "Campo: Nombre; Valor: zzcampoqq" in page
+    assert "Nombre; zzcampoqq" in page
 
 
 def test_docx_interleaves_a_table_between_its_paragraphs(tmp_path: Path) -> None:
@@ -150,7 +171,7 @@ def test_docx_interleaves_a_table_between_its_paragraphs(tmp_path: Path) -> None
 
     page = docx_pages(path)[0]
 
-    assert page.index("antes") < page.index("Col: valor") < page.index("despues")
+    assert page.index("antes") < page.index("Col\nvalor") < page.index("despues")
     assert "### Sub" in page
 
 
