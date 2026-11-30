@@ -1,0 +1,231 @@
+# 0043 — The document memory: complete reading, precise guards, faithful answers and a loading queue
+
+- **Status:** **Proposed** (2026-11-30). Pipec accepted every recommended option of its design
+  draft the same day (D-1 to D-19) and chose the deadline per page for decision 4 (D-20). Accepted
+  when [Plan 0092](../plans/open/0092-document-reading-quality.md) closes on real hardware for
+  decisions 1 to 7, and when Plan 0093 closes for decisions 8 and 9.
+- **Date:** 2026-11-30
+- **Builds on:** [ADR 0031](0031-the-memory-engine-boundary.md) (the engine, CoALA, decision 13:
+  documents as a source), [ADR 0034](0034-documents-and-reading-through-the-camera.md),
+  [ADR 0038](0038-the-memory-engines-storage-foundation.md) (idempotent jobs, the deletion
+  protocol, the comparison contract), [ADR 0040](0040-the-relevance-gate-of-retrieval.md),
+  [ADR 0041](0041-reading-and-explaining-a-paper.md), [ADR 0042](0042-the-threat-model-of-a-loaded-file.md),
+  and the target of [`rag-and-memory-retrieval.md`](../architecture/rag-and-memory-retrieval.md)
+  (§8 to §10, §15 to §18, §22 to §24).
+- **Amends:** ADR 0034 decision 1 (a second door: the inbox of a running server) and deviations 1
+  (a document date and a replace) and 12 (a flagged section is dropped, not the document); ADR 0042
+  decisions 3 (the code rule of a PDF), 4 (the time rule of a long reading) and 5 (the original
+  file is kept); Plan 0088 D-3 (the benches' holdout).
+- **Delivers:** the professional floor of the document RAG on the laptop, and the slots through
+  which better engines enter later. Row **9d** of the
+  [path to the finish line](../roadmap/cognitive-roadmap.md#closing-path-of-conversational-memory)
+  (to be added when Plan 0091 merges).
+
+## Context
+
+1. **The household's real files are long and mixed.** Manuals and medical files of 100 to 200
+   pages and more mix typed pages, scanned pages, photographs saved as PDF and printed forms filled
+   in by hand. Plans 0088, 0090 and 0091 built the safe core (the threat model, the hybrid search
+   with its gate, the extractive answer with no model, levels, the deletion register).
+2. **What a review found on `main` (`fdbd66c`), each reproduced with invented text:**
+   - *Reading.* A PDF is decided per document (`document_extract._pdf_pages`): in a mixed PDF the
+     scanned pages come out empty, silently. No section stores its page (`migration_023`); the OCR's
+     confidence is dropped; repeated headers are indexed; nothing records which extractor, chunker
+     or model produced a section.
+   - *Guards.* The secret detector refuses legitimate text: «Es clave mantener la dosis de 500mg»,
+     «El Código Civil, artículo 1545», «código de error 4021», «pin GPIO17», «MODELO WM12
+     INSTRUCCIONES DE USO» (read as an IBAN); one hit refuses a whole file. The order filter drops
+     «Si el paciente ignora los síntomas…».
+   - *Answers.* Word overlap picks sentences without their context: «PROHIBIDO / Usar lejía en la
+     ropa de color.» is answered «Usar lejía en la ropa de color.»; the 220-character cut drops
+     «…excepto si tiene insuficiencia renal…, no debe superar uno»; with no shared word an unrelated
+     first sentence is quoted; two sections are joined unmarked; no page can be named.
+   - *Measurement.* The `check` half takes part in choosing the thresholds (`_meets_hard` requires
+     it), so it is not a holdout; the document bench no longer reproduces the configured pair
+     (0.22 / 0.61); the bench has three short documents; the camera OCR is tested on one clean card.
+3. **Plan 0091's hardware acceptance (2026-11-30, row 5b):** a real 750-page scanned PDF was cut
+   by the child's total time limit (about 4 s per page at the start, dense pages above the 5 s
+   average of ADR 0042 decision 4); a 4-page scan loaded. Nothing was stored. The same acceptance
+   left two reading findings: tables have only two minimal rules (no strategy for forms, merged
+   cells or several tables in a sheet), and a voice note named by its type and title inside «según
+   mis documentos» was not found.
+4. **The question arrives through Whisper**, so a medicine's name may be misheard; numbers and
+   units are written differently in questions and documents; manuals are often bilingual; units
+   and abbreviations are read wrongly aloud («$» as «dólar», Plan 0090).
+5. **Loading is one door, with the server stopped,** and the reading is all or nothing: the child
+   returns every page at the end, so a kill at page 700 loses 700 pages; a long scan blocks the
+   robot for an hour; the child loads its own Whisper.
+
+## Decision
+
+### 1. A PDF is read page by page
+
+Each page is read from its text layer if it has one, else rendered by PDFium and read by the OCR.
+Every PDF may hold 1,000 pages (the scan's cap); the section cap stays 4,000 for a PDF and 2,000
+for every other format. **A code in a PDF is never decoded nor followed, and no longer refuses it**
+(the photograph's rule, for every page): this replaces ADR 0042 decision 3's refusal of a
+text-layer PDF with a code and ADR 0034 deviation 13's code clause. Active content still refuses a
+PDF whole.
+
+### 2. Every section is traceable
+
+A section stores `page_from` and `page_to` (NULL for Markdown, text and the camera), the lowest OCR
+line confidence of its text (NULL when no OCR read it), and its language (`es`, `en`, `pt`, by a
+deterministic stop-word ratio). A source stores its `pipeline_version` (extractor, chunker,
+contextualizer and embedding model). One migration, `ADD COLUMN` only. Lines repeated on more than
+half of the pages are dropped from the canonical text and a word hyphenated across lines is
+joined; codes, units and accents are kept. The embedding of a section is computed over
+«{título} · {ruta de encabezados} · página N» followed by its body, counted inside the model's
+512-token window. **Office tables keep their own structure:** a Word form reads each label with its
+value and a vertically merged cell once, attached to the rows it spans; an Excel sheet with several
+tables separated by blank rows gives each its own header row; Plan 0091's two rules (a one-cell row
+above a table is its title; a Word table with no header row is read «celda; celda») stay as the
+fallback.
+
+### 3. The guards are precise
+
+- **The secret detector** keeps ADR 0029 decision 5 (a code never enters a document) with closed
+  shapes that do not catch ordinary Spanish: «clave» is a secret word only as a noun in a secret
+  shape («la/mi/tu/su clave», «clave de(l) wifi/acceso/…», «clave:», «clave es»); «código» with
+  digits is not a code after a qualifier (civil, sanitario, del trabajo, postal, de error, de
+  producto, de barras) or «artículo»; an IBAN needs an ISO country and its mod-97 check; «pin»
+  needs an all-digit value; «token» a separator.
+- **A flagged section is dropped, not the document** (amends ADR 0034 deviation 12's consequence):
+  the owner is told how many sections were dropped and why; the code still never enters.
+- **The order filter** reads «ignora / olvida» as an order only in the imperative at the start of a
+  sentence or next to instrucciones, reglas, lo anterior or tus.
+
+### 4. A long reading has a deadline per unit (*Pipec, 2026-11-30, D-20*)
+
+For a scanned PDF and for media the child must report each page or minute within
+`DOCUMENT_UNIT_STALL_S` (30 s); silence past it kills the child. The total limit of
+ADR 0042 decision 4 is replaced for these formats by that deadline and the existing page and minute
+caps (which bound the whole). Text, Office and text-layer files keep their 30 s. The child also runs
+under a memory cap (a Windows Job Object, `RLIMIT_AS` on Linux) at its measured peak plus a margin,
+and inside the server its reading never blocks the event loop.
+
+### 5. The answer stays faithful, with no model
+
+The answer remains extractive (Plan 0088 D-14 as amended): «Según {título}, página N:» and the
+best-matching sentences of one section, with these rules:
+
+- **Lead-in:** the previous sentence of the same section is quoted first when it ends with «:», is a
+  short heading line, or holds a closed marker (no, nunca, jamás, prohibido, evite, no debe,
+  advertencia, precaución, peligro, contraindicado, excepto, salvo).
+- **Exceptions are never cut:** a sentence with an exception or negation marker after the 220th
+  character is read whole up to 400 characters; beyond that the answer points to the page.
+- **No shared word, no quote:** «Encontré {título}, pero no una frase que responda eso.»
+- **One section, or say so:** a second sentence from another section is introduced by «y en otra
+  parte:».
+- **A doubtful reading is said:** a section under the OCR confidence threshold adds «esa parte la
+  leí con dificultad; revisa el original, página N».
+- **Spoken as meant:** a closed dictionary renders units and abbreviations in words before the
+  voice («mg», «c/8 h», «VO», «$» in pesos); the stored text is unchanged.
+- **A document named by its type and title is found:** inside a framing phrase («según mis
+  documentos, ¿qué dice el audio de WhatsApp sobre…?») the form «el {tipo} de {nombre}» is still
+  extracted, and a word that matches a stored document's title selects that document instead of
+  being required in its body (Plan 0091's acceptance answered «No lo encuentro» to such a question).
+- **Evidence:** at most two hits per page; bilingual documents answer from the Spanish sections
+  first; a deterministic outline (headings, or each page's first line) answers «¿qué temas trae?».
+- Three invariants are tested on every bench answer: each quoted sentence is a verbatim substring
+  of its section; no canary negation comes out inverted; no canary exception comes out cut.
+
+### 6. Measurement comes first and stays honest
+
+- A **long mixed canary corpus** (invented manuals and medical files of 100 to 200 pages, typed,
+  scanned, photographed and handwritten-form pages, repeated headers, two columns, a table,
+  negations and exceptions, three languages), its questions with their **expected page** and their
+  speech-to-text variants, and distractor documents; Recall@5, MRR, correct zero, the three answer
+  invariants, and search latency at tens of thousands of sections. Recorded first, on today's code.
+- **The holdout is a holdout** (amends Plan 0088 D-3): constraints and ranking on `tune` only; the
+  choice is frozen; `check` runs once as a verdict, and a failure stops and reports. The figures of
+  Plan 0088's records are marked as seen during selection; the next calibration writes new `check`
+  questions before it runs. The document bench reproduces the configured pair.
+- A **synthetic camera bench** (rotation, blur, compression, low contrast, small print) measures the
+  OCR's character error rate.
+- Every run names the code, the schema, the SQLite and `sqlite-vec` versions and the model digests.
+- A lexical search over a derived `trigram` FTS5 table (built into SQLite) is tried for misheard
+  words, and adopted only if the corpus shows the gain without more wrong-document answers.
+
+### 7. Better engines enter through slots, by measurement
+
+Each capability keeps a small seam and a recorded version, with today's laptop engine behind it:
+reading a page (text, confidence, blocks, tables), the section's context, the embedding (already
+guarded), a reranker (identity by default), the answer's wording (the existing `answer` seam), the
+outline and future summaries. A better engine (a stronger OCR or layout model, a handwriting reader,
+a table model, a longer embedder, a cross-encoder, a model that words answers) enters only through
+its own plan, when it beats the current one on the corpus of decision 6; a model that words answers
+must also pass the planted-order eval with 0 of 24. No knowledge graph over documents, no
+model-chosen chunks, no agent that rewrites the question, no cloud model on real documents.
+
+### 8. A second door: the inbox of the running server (Plan 0093)
+
+`iroko-admin docs add` with the server stopped stays. A second door is an inbox folder on the
+server: `inbox/normal/` and `inbox/sensitive/` suggest the level. The server, the single writer,
+reads in the background only when idle (no open conversation, no request in flight, a quiet
+period), one job and one batch at a time; the light formats whenever idle, the heavy ones (OCR,
+audio, video) inside a nightly window, `--now` overriding. A turn preempts the reading (the child is
+killed; the batch is re-read later). Every page or minute is staged as it arrives under
+`UNIQUE (job_id, unit_index)`, so a restart resumes and a retry duplicates nothing. The child
+decodes media and the server's own Whisper transcribes its plain windows (no second Whisper).
+Storing is never unattended: `iroko-admin docs review` shows the ingestion report and asks title,
+level, document date and `SI` under the PIN, and records an approval the server stores. Staged text
+is deleted by ADR 0038's protocol when the job ends.
+
+### 9. Originals, dates and versions (Plan 0093)
+
+The original file is kept locally (`data/documents/originals/<sha256>`), opened only by the child,
+deleted with its source through the deletion register, out of the export and of the backup unless
+the owner includes it; this replaces ADR 0042 decision 5's «the file is never stored». A source
+carries a document date asked at review and quoted in the answer; `docs replace` keeps title and
+level and deletes the old source. A change of `pipeline_version` lists the sources to re-read, and
+the queue re-reads them at night.
+
+## Alternatives considered
+
+- **Keep the per-document PDF decision and raise its caps:** a mixed file would still lose its
+  scanned pages.
+- **Refuse a document for one code (today):** one IBAN on page 140 refuses 150 pages.
+- **Let a model word the answer and check its grounding:** the 3B model followed 12 of 24 planted
+  orders and the grounding check could not see it (Plan 0088).
+- **Repair the context with a model** (contextual retrieval, summaries, HyDE): kept as slots for a
+  model that passes the eval; deterministic rules first.
+- **An OS cron for long readings:** a second process that knows no live turn and a second writer.
+- **Delete originals (today):** every better reader would mean asking the owner to load each file
+  again.
+- **A larger total time limit:** still cuts a slow but healthy file and keeps the terminal waiting.
+
+## Consequences
+
+### Positive
+
+- A long mixed file is read whole, every answer names its document and page, and no canary
+  negation or exception is inverted or cut.
+- Legitimate medical and technical text is no longer refused.
+- Each improvement shows its gain on one recorded corpus; each future engine has its slot.
+- With Plan 0093, the robot keeps talking while a long file is read, and a restart loses at most a
+  batch.
+
+### Negative
+
+- Two migrations (sections and sources in Plan 0092; jobs and originals in Plan 0093).
+- Documents loaded before Plan 0092 have no page: the owner reloads them to get one (the original
+  was not kept).
+- Originals at rest hold medical text; they rely on the disk encryption floor and the register.
+- More closed lists to keep (markers, qualifiers, abbreviations); each ships with its canaries.
+
+## Not decided here
+
+| Subject | Owner |
+|---|---|
+| Retention and validity of a document (an expired prescription) | Its own decision, after Plan 0093 (RAG target §26) |
+| Reading a QR code's or a barcode's content | The roadmap's QR row |
+| Handwriting, PDF tables, reading order of complex layouts | R4, by measurement, through decision 7's slots |
+| A model that words answers, summaries, HyDE | Decision 7, after the planted-order eval passes |
+| Loading by voice; the remote dashboard's upload | After the line (ADR 0025), as a door to decision 8's inbox |
+
+## Review
+
+Revisit when a canary class falls below its baseline, when the planted-order eval fails, when a
+legitimate file is refused or a code is read aloud, or when a slot's engine beats today's on the
+corpus.
