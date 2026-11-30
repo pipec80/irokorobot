@@ -62,6 +62,20 @@ def test_a_csv_a_photo_and_a_recording_are_cut_by_page(stored: str) -> None:
     assert [s.body for s in sections] == list(pages)
 
 
+def test_a_long_pdf_may_hold_up_to_4000_sections() -> None:
+    """Pipec, 2026-11-30: a 750-page scan gives about 2,250 sections; it must not be thrown
+    away after its OCR. Every other format keeps 2,000."""
+    pages = tuple(f"zzpagina {n}" for n in range(4000))
+
+    assert len(cut_sections(ExtractedText(format="pdf", pages=pages), max_chars=1200)) == 4000
+    with pytest.raises(DocumentRefusedError):
+        cut_sections(ExtractedText(format="pdf", pages=(*pages, "una más")), max_chars=1200)
+    with pytest.raises(DocumentRefusedError):
+        cut_sections(ExtractedText(format="csv", pages=pages[:2001]), max_chars=1200)
+    assert document_sections.max_sections("pdf") == 4000
+    assert document_sections.max_sections("docx") == 2000
+
+
 def test_markdown_keeps_its_heading_path() -> None:
     sections = cut_sections(ExtractedText(format="md", pages=(_MD,)), max_chars=SECTION_MAX_CHARS)
 

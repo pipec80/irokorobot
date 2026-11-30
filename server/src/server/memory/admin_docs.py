@@ -43,7 +43,7 @@ from server.memory.document_gate import (
 )
 from server.memory.document_index import backfill_sections, fit_sections
 from server.memory.document_secrets import flags_secret
-from server.memory.document_sections import MAX_SECTIONS, SECTION_MAX_CHARS, cut_sections
+from server.memory.document_sections import SECTION_MAX_CHARS, cut_sections, max_sections
 from server.memory.document_store import (
     DocumentExistsError,
     DocumentLevel,
@@ -232,7 +232,8 @@ async def _add(  # noqa: PLR0911 - one audited refusal per closed reason
         write_text(_BAD_LEVEL)
         return 1
     sections = await fit_sections(client, sections)
-    if len(sections) > MAX_SECTIONS:  # cutting again to fit the window can add sections
+    # Cutting again to fit the window can add sections.
+    if len(sections) > max_sections(text.format):
         return await _refuse(request, now, write_text, "too_long", _TOO_LONG)
     _show(text, level, sections, write_text)
     if not confirm():

@@ -20,12 +20,29 @@ if TYPE_CHECKING:
 
     from server.memory.document_extract import ExtractedText
 
-__all__ = ["MAX_SECTIONS", "SECTION_MAX_CHARS", "cut_sections", "split_body"]
+__all__ = [
+    "MAX_PDF_SECTIONS",
+    "MAX_SECTIONS",
+    "SECTION_MAX_CHARS",
+    "cut_sections",
+    "max_sections",
+    "split_body",
+]
 
 #: Characters per section: 433 tokens at the lowest ratio measured (2.77), under 512 (Task B0).
 SECTION_MAX_CHARS: Final = 1200
 #: The most sections one document may have. Not ``Final``: a test lowers it.
 MAX_SECTIONS: int = 2000
+#: A PDF's own cap: a 750-page scan gives about 2,250 sections, and it must not be refused after
+#: its OCR (Pipec, 2026-11-30). A text-layer PDF stops at 200 pages, far below either cap.
+MAX_PDF_SECTIONS: int = 4000
+
+
+def max_sections(stored: str) -> int:
+    """The most sections a document of the stored format *stored* may have."""
+    return MAX_PDF_SECTIONS if stored == "pdf" else MAX_SECTIONS
+
+
 # The heading column's own cap (migration 023); a deeper path keeps its last characters.
 _MAX_HEADING: Final = 400
 _HEADING: Final = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
@@ -132,13 +149,13 @@ def cut_sections(text: ExtractedText, *, max_chars: int) -> list[NewSection]:
         The sections, in reading order.
 
     Raises:
-        DocumentRefusedError: If the document has more than ``MAX_SECTIONS`` sections.
+        DocumentRefusedError: If the document has more sections than ``max_sections`` allows.
     """
     sections = [
         NewSection(position=0, heading=heading, body=body)
         for heading, block in _blocks(text)
         for body in split_body(block, max_chars)
     ]
-    if len(sections) > MAX_SECTIONS:
+    if len(sections) > max_sections(text.format):
         raise DocumentRefusedError(_TOO_LONG)
     return [NewSection(position=i, heading=s.heading, body=s.body) for i, s in enumerate(sections)]
