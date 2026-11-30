@@ -168,7 +168,7 @@ a need outside the list stops the plan for Pipec.
 | 9b | `memory/document_office.py`, `memory/document_sections.py` (only the table cut); `tests/unit/test_document_office.py`, `tests/unit/test_document_sections.py` |
 | 10 | `memory/document_index.py`, `memory/document_store.py`; `tests/integration/test_document_index.py` |
 | 11 | `memory/admin_docs.py`, `memory/seed_run.py` (the alta's folder, same report and drop); `tests/integration/test_admin_docs.py`, `tests/integration/test_seed_documents.py` |
-| 12 | `memory/document_secrets.py`, `memory/document_answer.py` (the order filter only); `tests/unit/test_document_secrets.py`, `tests/unit/test_document_answer.py` |
+| 12 | `memory/document_secrets.py`, `memory/document_answer.py` (the order filter only), `memory/document_gate.py` (media magic bytes), `memory/document_media.py` (the demuxer allowlist); `tests/unit/test_document_secrets.py`, `tests/unit/test_document_answer.py`, `tests/unit/test_document_gate.py`, `tests/unit/test_document_media.py` |
 | 13 | `memory/document_answer.py`, `memory/document_search.py`, `memory/document_store.py` (the hit's page and confidence), `cognition/response_plan.py` (the new closed phrases), `cognition/document_cues.py` (P3's title match), `tests/unit/test_document_cues.py`, `cognition/paper_answer.py` (only if a shared helper's signature changes); `tests/unit/test_document_answer.py`, `tests/unit/test_paper_answer.py`, `tests/integration/test_document_search.py`, `tests/unit/test_controller_documents.py` |
 | 14 | `memory/document_outline.py` (new), `memory/spoken_units.py` (new), `cognition/document_cues.py` (the outline cue), `memory/document_answer.py`, `cognition/paper_answer.py` (the spoken rendering); their tests |
 | 15 | `memory/document_extract.py` (the child's memory cap), `memory/document_scanned.py` (grayscale, no copy); `tests/integration/test_document_extract.py`, `tests/slow/test_scanned_pdf.py` |
@@ -325,6 +325,26 @@ framing phrase* («según mis documentos, ¿qué dice el audio de WhatsApp del t
 - [ ] **GREEN:** the closed shapes of ADR 0043 decision 3 (mod-97 for the IBAN); the order filter
   narrowed.
 
+### Task 12, second part: a media file is what it says, and FFmpeg follows nothing (H12)
+
+Found by an automated security review of Plan 0091's code on 2026-11-30 and confirmed on `main`:
+`document_gate.check_file` returns for `media` with no magic-byte check, and
+`document_media.media_pages` calls `av.open(str(path))`, which lets FFmpeg probe **any** demuxer.
+A `.mp3` that is really an HLS or `ffconcat` playlist would make the child open URLs (a request to
+the network or the LAN) or other local files: against ADR 0042 decision 1 («its bytes are what the
+extension says … nothing followed»).
+
+- [ ] **RED:** a canary `.mp3` holding `#EXTM3U` and an `http://` line, a `.wav` holding
+  `ffconcat version 1.0`, a `.m4a` holding a `file:` reference: each refused `NOT_WHAT_IT_SAYS` by
+  the gate, before any child; and, with the gate bypassed in the test, the child refuses them
+  without opening a socket or another file. Every real canary of Plan 0091 (`.mp3`, `.m4a`,
+  `.ogg`, `.opus`, `.wav`, `.mp4`, `.mov`) still loads.
+- [ ] **GREEN:** media magic bytes in the gate (`ID3` or an MPEG frame sync for `.mp3`; `OggS`;
+  `RIFF`…`WAVE`; an `ftyp` box at offset 4 for `.m4a`, `.mp4`, `.mov`); in the child,
+  `av.open(str(path), format=<the demuxer of the extension>, options={"protocol_whitelist":
+  "file"})`, and a refusal unless `container.format.name` is in a closed list of audio and video
+  demuxers (never `hls`, `concat`, `ffconcat`, `m3u`, `tee`, `data`).
+
 ## Task 13: Faithful answers (H4, H5, H6, H8, H9, Q2, Q9; decision 5)
 
 - [ ] **RED:** «PROHIBIDO / Usar lejía en la ropa de color.» answers with its lead-in; «Nunca haga
@@ -415,7 +435,7 @@ content; any change to the API, the robot or the camera reading beyond the share
   Tasks 5, 15; 5 → Tasks 13, 14; 6 → Tasks 1 to 4, 16, 17; 7 → the seams of Tasks 7, 10, 13 and the
   `answer` seam left as it is. Findings: M3, M5, P1 → 5; M4, H10 → 15; Q1, H9 → 6, 7, 13; Q2 → 7,
   13; Q3 → 8; Q4, Q6 → 10; Q5 → 5, 11; Q8, Q11 → 11; Q9 (per-page diversity) → 13; Q10, E5, E6 →
-  1, 2; Q12 → 14; H1, H2 → 2; H3, H7 → 12; H4, H5, H6, H8 → 13; H11 → 3; E1 → 1, 16; E2, E3 → 9;
+  1, 2; Q12 → 14; H1, H2 → 2; H3, H7, H12 → 12; H4, H5, H6, H8 → 13; H11 → 3; E1 → 1, 16; E2, E3 → 9;
   E4 → 14; P2 → 9b; P3 → 13. P4 (a CSV stored with the old cut, not reloaded) is accepted by
   Pipec. Left to Plan 0093: M10, Q7, Q9 (near-duplicates), the queue. E7 is not decided (ADR 0043).
 - **Interfaces:** `ExtractedText` pages with confidence (Task 7) feed `cut_sections` (Tasks 7, 8),

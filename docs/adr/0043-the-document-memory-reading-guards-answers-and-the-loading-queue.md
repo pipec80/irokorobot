@@ -94,6 +94,11 @@ fallback.
   the owner is told how many sections were dropped and why; the code still never enters.
 - **The order filter** reads «ignora / olvida» as an order only in the imperative at the start of a
   sentence or next to instrucciones, reglas, lo anterior or tus.
+- **A media file is what it says, and FFmpeg follows nothing** (completes ADR 0042 decision 1; found
+  by an automated security review on 2026-11-30): the gate checks the magic bytes of every audio
+  and video format, and the child opens a container only with its extension's demuxer, the `file`
+  protocol alone and a closed list of demuxer names, so a playlist disguised as audio never makes a
+  request or opens another file.
 
 ### 4. A long reading has a deadline per unit (*Pipec, 2026-11-30, D-20*)
 
