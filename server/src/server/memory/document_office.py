@@ -13,10 +13,11 @@ from __future__ import annotations
 
 from contextlib import closing
 import csv
+from dataclasses import dataclass
 import datetime as dt
 import io
 import re
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol, cast
 import zipfile
 
 from server.memory.document_gate import (
@@ -30,6 +31,7 @@ from server.memory.document_gate import (
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
     from pathlib import Path
+    from typing import IO
 
 __all__ = ["csv_pages", "docx_pages", "xlsx_pages"]
 
@@ -39,6 +41,10 @@ _DELIMITERS: Final = ";,"
 _SNIFF_CHARS: Final = 65_536
 _HEADING: Final = re.compile(r"Heading (\d)")
 _SEPARATOR: Final = "; "
+# The title of a sheet with several tables heads them, one level under the sheet's own ``##``.
+_TITLE_HEADING: Final = "###"
+# Blank rows in a row that end a table: one spacer row stays inside it.
+_TABLE_GAP: Final = 2
 _YES: Final = "Sí"
 _NO: Final = "No"
 # A float this large or small is no longer whole in a double; print it with 15 digits instead.
@@ -94,40 +100,186 @@ def _filled(cells: Sequence[str]) -> int:
     return sum(1 for cell in cells if cell)
 
 
-def _records(rows: Iterable[Sequence[object]]) -> list[str]:
-    """The lines of a table: its first row with two values or more names the columns.
-
-    One-value rows above it (a title, a note) stay plain lines; each later row reads
-    ``Header: value``. A table that never has two values in a row is one column: its first row
-    names it. A table with a header row only keeps that row as one plain line (it may be a note).
+def _text_rows(rows: Iterable[Sequence[object]]) -> list[list[str]]:
+    """Every row as its cells' text, empty rows kept (they bound the tables of a sheet).
 
     Raises:
         DocumentRefusedError: ``TOO_MANY_ROWS`` past ``MAX_ROWS`` data rows (empty ones count,
             so a file of empty rows cannot keep the reader busy).
     """
-    headers: list[str] | None = None
-    above: list[list[str]] = []
-    data: list[str] = []
+    grid: list[list[str]] = []
     for count, row in enumerate(rows, start=1):
         if count > MAX_ROWS + 1:
             raise DocumentRefusedError(TOO_MANY_ROWS)
-        cells = [_cell_text(value) for value in row]
+        grid.append([_cell_text(value) for value in row])
+    return grid
+
+
+@dataclass(frozen=True)
+class _Table:
+    """A table of a sheet or a CSV: the row that names its columns and the rows under it."""
+
+    headers: list[str]
+    rows: list[list[str]]
+    title: list[list[str]]
+
+
+def _is_header(cells: Sequence[str]) -> bool:
+    """A row that names columns: two values or more, all words (a letter in each), none repeated."""
+    filled = [cell for cell in cells if cell]
+    return (
+        len(filled) > 1
+        and all(any(char.isalpha() for char in cell) for cell in filled)
+        and len(set(filled)) == len(filled)
+    )
+
+
+def _header_after_titles(grid: Sequence[Sequence[str]], index: int) -> int | None:
+    """The index of the header row of a table that starts at row *index*, or ``None``.
+
+    A new table is zero or more one-value rows (its title) and then a header-like row with a row
+    after it.
+    """
+    while index < len(grid) and _filled(grid[index]) == 1:
+        index += 1
+    if index + 1 < len(grid) and _is_header(grid[index]) and any(grid[index + 1]):
+        return index
+    return None
+
+
+def _split_tables(
+    grid: Sequence[Sequence[str]], *, several: bool
+) -> tuple[list[list[str]], list[_Table]]:
+    """The one-value rows above the first table, and the tables.
+
+    The first row with two values or more names the first table's columns. With *several*, after
+    ``_TABLE_GAP`` blank rows or more, one-value rows and a header-like row (see
+    ``_header_after_titles``) open the next table, the one-value rows being its title. A single
+    blank row never ends a table: the rows after it stay under the same header. A sheet that
+    never has two values in a row is one column: its first row names it.
+    """
+    above: list[list[str]] = []
+    heads: list[list[str]] = []
+    bodies: list[list[list[str]]] = []
+    titles: list[list[list[str]]] = []
+    blanks = 0
+    index = 0
+    while index < len(grid):
+        cells = list(grid[index])
+        index += 1
         if not any(cells):
+            blanks += 1
             continue
-        if headers is not None:
-            data.append(_record(headers, cells))
-        elif _filled(cells) > 1:
-            headers = cells
+        gap, blanks = blanks, 0
+        header = None
+        if heads and several and gap >= _TABLE_GAP:
+            header = _header_after_titles(grid, index - 1)
+        if header is not None:
+            titles.append([list(row) for row in grid[index - 1 : header]])
+            heads.append(list(grid[header]))
+            bodies.append([])
+            index = header + 1
+        elif not heads and _filled(cells) > 1:
+            heads.append(cells)
+            bodies.append([])
+            titles.append([])
+        elif heads:
+            bodies[-1].append(cells)
         else:
             above.append(cells)
-    if headers is None:
-        if not above:
-            return []
-        headers, *rest = above
-        above = []
-        data = [_record(headers, cells) for cells in rest]
-    notes = [_SEPARATOR.join(cell for cell in line if cell) for line in above]
-    return [*notes, *(data or [_SEPARATOR.join(cell for cell in headers if cell)])]
+    if not heads and above:
+        heads, bodies, titles, above = [above[0]], [above[1:]], [[]], []
+    tables = [
+        _Table(head, body, title) for head, body, title in zip(heads, bodies, titles, strict=True)
+    ]
+    return above, tables
+
+
+def _plain_line(cells: Iterable[str]) -> str:
+    """The cells with a value, as one line."""
+    return _SEPARATOR.join(cell for cell in cells if cell)
+
+
+def _table_lines(grid: Sequence[Sequence[str]], *, several: bool = False) -> list[str]:
+    """The lines of a sheet or a CSV: its tables, each under its own header row.
+
+    One-value rows above the first table (a title, a note) stay plain lines, but with *several*
+    tables the first of them is their ``###`` heading; so is the first title row of a later
+    table. Each later row reads ``Header: value``. A table with a header row only keeps that row
+    as one plain line (it may be a note).
+    """
+    above, tables = _split_tables(grid, several=several)
+    lines = [_plain_line(row) for row in above]
+    if len(tables) > 1 and lines:
+        lines[0] = f"{_TITLE_HEADING} {lines[0]}"
+    for table in tables:
+        title = [_plain_line(row) for row in table.title]
+        if title:
+            title[0] = f"{_TITLE_HEADING} {title[0]}"
+        data = [_record(table.headers, cells) for cells in table.rows]
+        lines += [*title, *(data or [_plain_line(table.headers)])]
+    return lines
+
+
+class _SheetSource(Protocol):
+    """What this reader uses of a read-only sheet besides its rows: the stream of its XML."""
+
+    def _get_source(self) -> IO[bytes]:
+        """Open the sheet's XML (the caller closes it)."""
+        ...
+
+
+def _merged_spans(sheet: _SheetSource) -> list[tuple[int, int, int]]:
+    """A read-only sheet's vertical merged ranges as ``(first row, column, last row)``, from 0.
+
+    A read-only sheet does not give its merged ranges, so the ``mergeCell`` tags are read from
+    the sheet's XML (the same parser the sheet uses); nothing is followed or evaluated.
+    """
+    from openpyxl.worksheet.cell_range import CellRange  # noqa: PLC0415 - only the child parses
+    from openpyxl.xml.constants import SHEET_MAIN_NS  # noqa: PLC0415 - only the child parses
+    from openpyxl.xml.functions import iterparse  # noqa: PLC0415 - only the child parses
+
+    tag = f"{{{SHEET_MAIN_NS}}}mergeCell"
+    spans: list[tuple[int, int, int]] = []
+    # openpyxl gives a read-only sheet's merged ranges no public way out; its XML is reopened.
+    with closing(sheet._get_source()) as source:
+        for _, element in iterparse(source):
+            reference = element.get("ref")
+            if element.tag == tag and reference and len(spans) < MAX_ROWS:
+                # Valid: openpyxl's own row pass has parsed every ``mergeCell`` already.
+                merged = CellRange(reference)
+                if merged.max_row > merged.min_row:
+                    spans.append((merged.min_row - 1, merged.min_col - 1, merged.max_row - 1))
+            element.clear()
+    return spans
+
+
+def _fill_merged_rows(grid: list[list[str]], spans: Iterable[tuple[int, int, int]]) -> None:
+    """Give every row a vertically merged cell spans its value (kept only by the first row).
+
+    A row that is empty otherwise stays empty: it bounds a table. The work is bounded: a span
+    over a cell another span already covers is skipped, and the spans together touch at most
+    ``MAX_ROWS`` rows (a crafted file of overlapping ranges cannot keep the reader busy).
+    """
+    covered: set[tuple[int, int]] = set()
+    budget = MAX_ROWS
+    for first, column, last in spans:
+        if first >= len(grid) or column >= len(grid[first]) or not grid[first][column]:
+            continue
+        rows = range(first + 1, min(last, len(grid) - 1) + 1)
+        if len(rows) > budget:
+            break
+        budget -= len(rows)
+        cells = {(number, column) for number in rows}
+        if covered & cells:
+            continue
+        covered |= cells
+        value = grid[first][column]
+        for number in rows:
+            row = grid[number]
+            if any(row):
+                row.extend([""] * (column + 1 - len(row)))
+                row[column] = row[column] or value
 
 
 def _heading_level(style_name: str) -> int:
@@ -142,9 +294,10 @@ def docx_pages(path: Path) -> tuple[str, ...]:
     """The text of a Word file as one page, in document order.
 
     Paragraphs and tables are interleaved as the body has them. A ``Title`` or ``Heading N``
-    paragraph becomes a Markdown heading; each table row is one line, ``cell; cell`` (a Word
-    table is often a form, so no row is taken as the others' header). No hyperlink target,
-    embedded object or image is read.
+    paragraph becomes a Markdown heading; each table row is one line (see ``_word_table_lines``:
+    ``label: value`` for a form, ``Header: value`` under a header row Word marks, else
+    ``cell; cell``; a Word table is often a form, so no row is guessed to be a header). No
+    hyperlink target, embedded object or image is read.
 
     Args:
         path: A ``.docx`` that passed the gate.
@@ -164,8 +317,7 @@ def docx_pages(path: Path) -> tuple[str, ...]:
         blocks: list[str] = []
         for block in _body_blocks(document.element.body):
             if block.tag == _w("tbl"):
-                rows = (_row_line(_row_texts(row)) for row in block.iterchildren(_w("tr")))
-                blocks.append("\n".join(row for row in rows if row))
+                blocks.append("\n".join(_word_table_lines(block)))
                 continue
             text = " ".join(_paragraph_text(block).split())
             if not text:
@@ -221,6 +373,10 @@ class _Element(Protocol):
         """Its first child at *path*."""
         ...
 
+    def get(self, key: str) -> str | None:
+        """The value of its attribute *key*."""
+        ...
+
 
 def _unwrapped(container: _Element, wanted: str) -> Iterator[_Element]:
     """*container*'s children with tag *wanted*, entering every content control on the way."""
@@ -251,25 +407,135 @@ def _paragraph_text(paragraph: _Element) -> str:
     return "".join(parts)
 
 
-def _row_line(cells: Sequence[str]) -> str:
-    """A Word row as ``cell; cell``: empty cells left out, a cell repeating the one before read once.
+def _distinct(cells: Iterable[str]) -> list[str]:
+    """The cells with a value, a cell repeating the one before it read once.
 
-    A Word table is often a form, not a sheet: its first row is no header for the others
-    (hardware, 2026-11-30), and merged cells repeat their text in each cell python-docx sees.
+    A Word table is often a form, not a sheet: merged-looking cells repeat their text
+    (hardware, 2026-11-30).
     """
     kept: list[str] = []
     for cell in cells:
         if cell and (not kept or kept[-1] != cell):
             kept.append(cell)
-    return _SEPARATOR.join(kept)
+    return kept
 
 
-def _row_texts(row: _Element) -> list[str]:
-    """A Word row's cell texts, each cell's paragraphs (and nested tables) joined by spaces."""
-    return [
-        " ".join(" ".join(_paragraph_text(p) for p in cell.iter(_w("p"))).split())
-        for cell in _unwrapped(row, _w("tc"))
-    ]
+@dataclass(frozen=True)
+class _WordCell:
+    """A cell of a Word row: its first grid column, its text, and whether a vertical merge
+    covers it (a merged cell below the first one carries the first one's text)."""
+
+    column: int
+    text: str
+    merged: bool
+    span: int = 1
+
+
+# A grid span past this is a malformed (or hostile) file: it only positions the columns.
+_MAX_SPAN: Final = 64
+# The first row of a vertical merge says ``w:val="restart"``; the rows it spans say nothing.
+_RESTART: Final = "restart"
+# A label and its value.
+_PAIR: Final = 2
+
+
+def _word_rows(table: _Element) -> list[list[_WordCell]]:
+    """A Word table's rows with each cell's grid column; vertically merged cells carry the text
+    of the cell they continue (``w:vMerge`` without ``restart``), so a group is read once and
+    reaches every row it spans. Nothing but the table's own XML is read."""
+    rows: list[list[_WordCell]] = []
+    above: dict[int, str] = {}
+    for row in table.iterchildren(_w("tr")):
+        cells: list[_WordCell] = []
+        current: dict[int, str] = {}
+        column = 0
+        for cell in _unwrapped(row, _w("tc")):
+            properties = cell.find(_w("tcPr"))
+            merge = properties.find(_w("vMerge")) if properties is not None else None
+            span = properties.find(_w("gridSpan")) if properties is not None else None
+            text = " ".join(" ".join(_paragraph_text(p) for p in cell.iter(_w("p"))).split())
+            if merge is not None and merge.get(_w("val")) != _RESTART:
+                text = above.get(column, "")
+            width = span.get(_w("val")) if span is not None else None
+            columns = min(max(int(width), 1), _MAX_SPAN) if width else 1
+            cells.append(_WordCell(column, text, merge is not None, columns))
+            current[column] = text
+            column += columns
+        above = current
+        rows.append(cells)
+    return rows
+
+
+def _is_marked_header(table: _Element) -> bool:
+    """Word marks a header row itself (``w:tblHeader``, «repeat as header row»): the table's
+    first row is one only when the file says so, never by a guess."""
+    first = next(table.iterchildren(_w("tr")), None)
+    properties = first.find(_w("trPr")) if first is not None else None
+    return properties is not None and properties.find(_w("tblHeader")) is not None
+
+
+def _columns(cells: Iterable[_WordCell], *, merged: bool) -> list[str]:
+    """A row's texts at their grid columns, an empty text where no cell starts; the vertically
+    merged cells only when *merged* (a merged cell is never a column's header)."""
+    placed = {cell.column: cell.text for cell in cells if merged or not cell.merged}
+    return [placed.get(column, "") for column in range(max(placed, default=-1) + 1)]
+
+
+def _looks_like_form(rows: Sequence[Sequence[_WordCell]]) -> bool:
+    """The table shows a form's signal: a merged cell (vertical or across), rows of different
+    widths (a title row, a short row), or a text ending in a colon. A uniform grid with none of
+    them may be a data table, whose first row is no label: it reads ``cell; cell``."""
+    cells = [cell for row in rows for cell in row]
+    return (
+        any(cell.merged or cell.span > 1 for cell in cells)
+        or len({len(row) for row in rows}) > 1
+        or any(cell.text.endswith(":") for cell in cells)
+    )
+
+
+def _adjacent_pair(cells: Sequence[_WordCell]) -> tuple[str, str] | None:
+    """A label and its value: the row's only two filled cells, next to each other (a cell
+    repeating the one before it is read once; an empty cell between them is no pair)."""
+    texts = [cell.text for cell in cells if not cell.merged]
+    kept = [text for index, text in enumerate(texts) if not index or text != texts[index - 1]]
+    filled = [index for index, text in enumerate(kept) if text]
+    if len(filled) == _PAIR and filled[1] == filled[0] + 1:
+        return kept[filled[0]], kept[filled[1]]
+    return None
+
+
+def _word_row_line(cells: Sequence[_WordCell], *, form: bool) -> str:
+    """A row without a header row: a merged group first, then ``label: value`` in a form for a
+    row with a label and its value next to each other (a trailing colon of the label is
+    dropped), else ``cell; cell``."""
+    group = _distinct(cell.text for cell in cells if cell.merged)
+    pair = _adjacent_pair(cells) if form else None
+    if pair is None:
+        rest = _distinct(cell.text for cell in cells if not cell.merged)
+    else:
+        label, value = pair
+        rest = [f"{label.removesuffix(':').rstrip() or label}: {value}"]
+    return _SEPARATOR.join([*group, *rest])
+
+
+def _word_table_lines(table: _Element) -> list[str]:
+    """The lines of a Word table, one per row.
+
+    With a header row Word marks (``w:tblHeader``) and two names or more, each later row reads
+    ``Header: value``, as an Excel sheet does. Otherwise a row reads on its own: in a table that
+    looks like a form (``_looks_like_form``) a row of a label and its value is ``label: value``;
+    any other row, and every row of a uniform grid, is ``cell; cell`` (Plan 0091's fallback). A
+    vertically merged cell is read once and joins every row it spans; it is never a header of
+    the table.
+    """
+    rows = _word_rows(table)
+    if len(rows) > 1 and _is_marked_header(table):
+        headers = _columns(rows[0], merged=False)
+        if _filled(headers) > 1:
+            lines = (_record(headers, _columns(row, merged=True)) for row in rows[1:])
+            return [line for line in lines if line]
+    form = _looks_like_form(rows)
+    return [line for row in rows if (line := _word_row_line(row, form=form))]
 
 
 def xlsx_pages(path: Path) -> tuple[str, ...]:
@@ -278,7 +544,10 @@ def xlsx_pages(path: Path) -> tuple[str, ...]:
     Only the values the file cached are read (``data_only``): a formula is never evaluated and
     never shown, and external links are not kept. A sheet's first row with two values or more
     names its columns (a one-value title above it stays a plain line); each later row reads
-    ``Header: value; Header: value`` without its empty cells.
+    ``Header: value; Header: value`` without its empty cells. A vertically merged cell reaches
+    every row of its range. Tables apart by blank rows each have their own header row (a row of
+    words, all different, after a blank row and before another row); the title above them then
+    is their ``###`` heading.
 
     Args:
         path: An ``.xlsx`` that passed the gate.
@@ -301,8 +570,11 @@ def xlsx_pages(path: Path) -> tuple[str, ...]:
                 # Closed at once even when a sheet is refused mid-read: a read-only sheet keeps
                 # its stream (and the file) open until its row generator ends.
                 with closing(sheet.iter_rows(values_only=True)) as rows:
-                    lines = _records(rows)
-                if lines:
+                    grid = _text_rows(rows)
+                # In read-only mode the sheet is a ReadOnlyWorksheet; the stubs type it as a generic
+                # worksheet without `_get_source`.
+                _fill_merged_rows(grid, _merged_spans(cast("_SheetSource", sheet)))
+                if lines := _table_lines(grid, several=True):
                     pages.append("\n".join([f"## {sheet.title}", *lines]))
         finally:
             workbook.close()
@@ -310,6 +582,7 @@ def xlsx_pages(path: Path) -> tuple[str, ...]:
         InvalidFileException,
         zipfile.BadZipFile,
         KeyError,
+        TypeError,  # openpyxl's own parse of a malformed ``mergeCell`` ref (``ZZ``)
         ValueError,
         OSError,
         SyntaxError,
@@ -366,7 +639,7 @@ def csv_pages(path: Path) -> tuple[str, ...]:
     text = _decode_csv(raw)
     try:
         reader = csv.reader(io.StringIO(text, newline=""), delimiter=_delimiter(text))
-        lines = _records(reader)
+        lines = _table_lines(_text_rows(reader))
     except csv.Error as exc:
         raise DocumentRefusedError(UNREADABLE) from exc
     if not lines:

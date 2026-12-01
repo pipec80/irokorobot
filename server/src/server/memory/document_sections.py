@@ -23,10 +23,15 @@ if TYPE_CHECKING:
     from server.memory.document_extract import ExtractedText
 
 __all__ = [
+    "CELL_SEPARATOR",
     "MAX_PDF_SECTIONS",
     "MAX_SECTIONS",
+    "ROW_SEPARATOR",
     "SECTION_MAX_CHARS",
+    "TABLE_FORMATS",
+    "TABLE_ROW_MAX_CHARS",
     "TABLE_SECTION_MAX_CHARS",
+    "TOO_LONG",
     "cut_sections",
     "max_sections",
     "split_body",
@@ -37,6 +42,10 @@ SECTION_MAX_CHARS: Final = 1200
 #: A sheet's or a CSV's section cap: figures tokenize at about 2 characters per token (a
 #: 1,092-character numeric section passed 512 tokens; 1,050 fit; hardware, 2026-11-30).
 TABLE_SECTION_MAX_CHARS: Final = 800
+#: A table row longer than the table cap stays whole up to this, the stored cap (migration 023
+#: CHECKs a section body to 1,200 characters); above it the row is cut at its cells (Plan 0092
+#: Task 9b).
+TABLE_ROW_MAX_CHARS: Final = SECTION_MAX_CHARS
 #: The most sections one document may have. Not ``Final``: a test lowers it.
 MAX_SECTIONS: int = 2000
 #: A PDF's own cap: a 750-page scan gives about 2,250 sections, and it must not be refused after
@@ -54,14 +63,19 @@ _MAX_HEADING: Final = 400
 _HEADING: Final = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _BLANK_LINES: Final = re.compile(r"\n\s*\n")
 _SENTENCE_END: Final = re.compile(r"(?<=[.!?…])\s+")
-_TOO_LONG: Final = "Ese documento es demasiado largo; no lo guardo."
+#: The refusal of a document with more sections than ``max_sections`` allows.
+TOO_LONG: Final = "Ese documento es demasiado largo; no lo guardo."
 _PATH_JOIN: Final = " > "
+#: What joins the rows (or paragraphs) of a body: a blank line.
+ROW_SEPARATOR: Final = "\n\n"
+#: How a table row joins its cells (the Office readers write ``Header: value; Header: value``).
+CELL_SEPARATOR: Final = "; "
 
 
 #: Formats whose every line is a unit (a table row, a Word paragraph): never folded or cut.
 _LINE_UNITS: Final = frozenset({"csv", "xlsx", "docx"})
 #: Formats cut at ``TABLE_SECTION_MAX_CHARS``.
-_TABLES: Final = frozenset({"csv", "xlsx"})
+TABLE_FORMATS: Final = frozenset({"csv", "xlsx"})
 
 
 def _paragraphs(block: str, *, by_line: bool = False) -> list[str]:
@@ -84,6 +98,27 @@ def _pieces(paragraph: str, max_chars: int) -> Iterator[str]:
                 yield word[start : start + max_chars]
 
 
+def _row_pieces(row: str, ceiling: int) -> Iterator[str]:
+    """A row longer than *ceiling* as pieces within it, cut at its cell boundaries.
+
+    Each piece after the first starts with the row's first cell (it names the row); a cell
+    longer than the room left is cut like a paragraph.
+    """
+    cells = row.split(CELL_SEPARATOR)
+    first_cell = _pieces(cells[0], ceiling)
+    *head, current = first_cell
+    yield from head
+    prefix = f"{cells[0]}{CELL_SEPARATOR}" if len(cells[0]) * 2 < ceiling else ""
+    for cell in cells[1:]:
+        for part in _pieces(cell, ceiling - len(prefix)):
+            if len(current) + len(CELL_SEPARATOR) + len(part) <= ceiling:
+                current = f"{current}{CELL_SEPARATOR}{part}"
+            else:
+                yield current
+                current = f"{prefix}{part}"
+    yield current
+
+
 def _pack(pieces: Iterator[str], max_chars: int, glue: str) -> list[str]:
     """Join consecutive pieces with *glue* while the result stays within *max_chars*."""
     packed: list[str] = []
@@ -95,26 +130,37 @@ def _pack(pieces: Iterator[str], max_chars: int, glue: str) -> list[str]:
     return packed
 
 
-def split_body(block: str, max_chars: int, *, by_line: bool = False) -> list[str]:
+def split_body(
+    block: str, max_chars: int, *, by_line: bool = False, keep_rows: bool = False
+) -> list[str]:
     """Cut one block of text into bodies within *max_chars* (blank lines, sentences, words).
 
     Args:
         block: The text of one block.
         max_chars: The cap.
         by_line: Every line is its own paragraph (a table's rows), kept apart by a blank line.
+        keep_rows: A line longer than the cap stays whole as a body of its own (a table row
+            names its figures: cut, its pieces lose their columns), up to ``TABLE_ROW_MAX_CHARS``;
+            a longer one is cut at its cells, each piece starting with the row's first cell.
 
     Returns:
         The bodies, in order; empty when the block holds no text.
     """
     paragraphs = _paragraphs(block, by_line=by_line)
-    whole = "\n\n".join(paragraphs)
+    whole = ROW_SEPARATOR.join(paragraphs)
     if len(whole) <= max_chars:
         return [whole] if whole else []
     bodies: list[str] = []
     for paragraph in paragraphs:
         glue = " "
-        bodies += _pack(_pieces(paragraph, max_chars), max_chars, glue)
-    return _pack(iter(bodies), max_chars, "\n\n")
+        if not keep_rows:
+            pieces = _pieces(paragraph, max_chars)
+        elif len(paragraph) <= TABLE_ROW_MAX_CHARS:
+            pieces = iter([paragraph])
+        else:
+            pieces = _row_pieces(paragraph, TABLE_ROW_MAX_CHARS)
+        bodies += _pack(pieces, max_chars, glue)
+    return _pack(iter(bodies), max_chars, ROW_SEPARATOR)
 
 
 def _markdown_blocks(text: str) -> Iterator[tuple[str, str]]:
@@ -195,7 +241,8 @@ def cut_sections(text: ExtractedText, *, max_chars: int) -> list[NewSection]:
         DocumentRefusedError: If the document has more sections than ``max_sections`` allows.
     """
     by_line = text.format in _LINE_UNITS
-    if text.format in _TABLES:
+    is_table = text.format in TABLE_FORMATS
+    if is_table:
         max_chars = min(max_chars, TABLE_SECTION_MAX_CHARS)
     sections = [
         NewSection(
@@ -207,8 +254,8 @@ def cut_sections(text: ExtractedText, *, max_chars: int) -> list[NewSection]:
             ocr_confidence=block.confidence,
         )
         for block in _blocks(text)
-        for body in split_body(block.text, max_chars, by_line=by_line)
+        for body in split_body(block.text, max_chars, by_line=by_line, keep_rows=is_table)
     ]
     if len(sections) > max_sections(text.format):
-        raise DocumentRefusedError(_TOO_LONG)
+        raise DocumentRefusedError(TOO_LONG)
     return [replace(section, position=i) for i, section in enumerate(sections)]

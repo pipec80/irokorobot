@@ -69,6 +69,93 @@ def test_a_table_row_stays_whole_and_on_its_own_line(stored: str) -> None:
     assert kept == rows
 
 
+def test_a_sheet_title_heads_the_sections_of_each_of_its_tables() -> None:
+    """Plan 0092 Task 9b: the title row of a sheet with two tables is their heading."""
+    page = (
+        "## Inventario\n### Inventario del taller Canario\n"
+        "Herramienta: Taladro Canario; Cantidad: 3\n"
+        "Repuesto: Motor 220; Cantidad: 4"
+    )
+
+    sections = cut_sections(ExtractedText(format="xlsx", pages=(page,)), max_chars=1200)
+
+    assert [(s.heading, s.body) for s in sections] == [
+        (
+            "Inventario > Inventario del taller Canario",
+            "Herramienta: Taladro Canario; Cantidad: 3\n\nRepuesto: Motor 220; Cantidad: 4",
+        )
+    ]
+
+
+@pytest.mark.parametrize("stored", ["csv", "xlsx"])
+def test_a_table_row_longer_than_the_cap_is_never_split(stored: str) -> None:
+    """Plan 0092 Task 9b: a wide row (many columns) over the cap is one section on its own; the
+    rows around it still pack under the cap."""
+    wide = "; ".join(f"Columna{n}: valor{n}" for n in range(50))
+    assert document_sections.TABLE_SECTION_MAX_CHARS < len(wide) <= SECTION_MAX_CHARS
+    short = ["Mes: uno; Enero: 1", "Mes: dos; Enero: 2"]
+    page = "\n".join([*short, wide, *short])
+
+    sections = cut_sections(
+        ExtractedText(format=stored, pages=(page,)),  # type: ignore[arg-type]  # the parametrized literal
+        max_chars=SECTION_MAX_CHARS,
+    )
+
+    assert [s.body for s in sections] == [
+        "\n\n".join(short),
+        wide,
+        "\n\n".join(short),
+    ]
+
+
+@pytest.mark.parametrize("stored", ["csv", "xlsx"])
+def test_a_table_row_over_the_row_ceiling_is_cut_at_its_cells_and_keeps_its_first(
+    stored: str,
+) -> None:
+    """Review: a kept-whole row has a ceiling (the stored section cap); above it the row is cut at
+    its «; » cell boundaries and each piece starts with the row's first cell."""
+    ceiling = document_sections.TABLE_ROW_MAX_CHARS
+    assert ceiling == SECTION_MAX_CHARS  # a stored body is at most 1,200 characters (migration 023)
+    cells = [f"Columna{n}: valor{n}" for n in range(400)]
+    row = "; ".join(cells)
+    assert len(row) > 2 * ceiling
+
+    sections = cut_sections(
+        ExtractedText(format=stored, pages=(row,)),  # type: ignore[arg-type]  # the parametrized literal
+        max_chars=SECTION_MAX_CHARS,
+    )
+
+    assert len(sections) > 1
+    assert all(len(s.body) <= ceiling for s in sections)
+    assert all(s.body.startswith(cells[0]) for s in sections)
+    kept = {cell for s in sections for cell in s.body.split("; ")}
+    assert kept == set(cells)
+
+
+@pytest.mark.parametrize("stored", ["csv", "xlsx"])
+def test_no_table_section_passes_the_stored_cap_even_for_a_1500_character_row(
+    stored: str,
+) -> None:
+    """Fix round 2: ``document_sections.body`` is CHECKed to 1,200 characters (migration 023); a
+    row of 1,201 to 3,200 characters reached the store and failed the insert."""
+    cells = [f"Columna{n}: valor{n}" for n in range(75)]
+    row = "; ".join(cells)
+    assert SECTION_MAX_CHARS < len(row) <= 1600
+    page = "\n".join(["Mes: uno; Enero: 1", row, "Mes: dos; Enero: 2"])
+
+    sections = cut_sections(
+        ExtractedText(format=stored, pages=(page,)),  # type: ignore[arg-type]  # the parametrized literal
+        max_chars=SECTION_MAX_CHARS,
+    )
+
+    assert all(len(s.body) <= SECTION_MAX_CHARS for s in sections)
+    long_pieces = [s.body for s in sections if s.body.startswith(cells[0])]
+    assert len(long_pieces) == 2
+    # The tail piece may share its section with the next row (kept apart by a blank line).
+    pieces = [body.split("\n\n")[0] for body in long_pieces]
+    assert {cell for piece in pieces for cell in piece.split("; ")} == set(cells)
+
+
 @pytest.mark.parametrize("stored", ["csv", "xlsx"])
 def test_a_sheet_s_section_stays_under_the_table_cap(stored: str) -> None:
     # Hardware, 2026-11-30: a 1,092-character numeric section passed the embedding model's
