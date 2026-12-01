@@ -42,7 +42,9 @@ __all__ = [
     "DocumentSource",
     "NewSection",
     "NewSource",
+    "SectionContext",
     "count_sections_of_another_model",
+    "current_pipeline_version",
     "delete_source_row",
     "delete_sources_by_channel",
     "document_index_health",
@@ -50,6 +52,7 @@ __all__ = [
     "mark_section_refused",
     "projection_counts",
     "readable_titles",
+    "section_contexts",
     "section_distances_of",
     "section_lexical_hits",
     "section_vector_hits",
@@ -59,6 +62,7 @@ __all__ = [
     "source_id_of",
     "sources_for_export",
     "sources_of",
+    "sources_with_other_pipeline",
     "store_section_vector",
 ]
 
@@ -71,8 +75,12 @@ type DocumentFormat = Literal[
 type DocumentChannel = str
 
 _PRIMARY_CODE_MASK: Final = 0xFF
-# The pipeline version of every source stored before migration 025 (and of a caller that sets none).
+# The pipeline version of every source stored before migration 025 (the column's own default).
 LEGACY_PIPELINE_VERSION: Final = "legacy"
+# The stages that read a document into sections and vectors, each with the version of its rules
+# (ADR 0043 decision 2); the embedding model joins them from the settings. Raise a stage's number
+# when its output changes: the sources read by the old one are then listed to be read again.
+_PIPELINE_STAGES: Final = "extractor=pages-v2;chunker=sections-v2;contextualizer=header-v1"
 _SOURCE_COLUMNS: Final = "id, title, format, level, loaded_at, sections, characters"
 # The sections to (re-)embed, oldest first: no vector, or a vector of another model; a section the
 # configured model refused as too long (D-10) is not offered to it again.
@@ -85,13 +93,26 @@ _SECTIONS_TO_EMBED_SQL: Final = (
 )
 
 
+def current_pipeline_version() -> str:
+    """The pipeline version a source stored now carries: its stages and the embedding model.
+
+    A change to a stage's output must bump that stage's name in ``_PIPELINE_STAGES``; nothing
+    else lists the sources the old stage read.
+    """
+    return f"{_PIPELINE_STAGES};embedding={settings.embedding_model}"
+
+
 class DocumentExistsError(BrainMemoryError):
     """The owner already has a document with the same file hash."""
 
 
 @dataclass(frozen=True)
 class NewSource:
-    """One source to insert; its ``repr`` never shows the title."""
+    """One source to insert; its ``repr`` never shows the title.
+
+    ``pipeline_version`` is the current one unless the caller names another (a source read by an
+    older pipeline).
+    """
 
     owner_entity_id: int
     title: str = field(repr=False)
@@ -101,7 +122,7 @@ class NewSource:
     channel: DocumentChannel
     loaded_at: str
     loaded_by_entity_id: int | None
-    pipeline_version: str = LEGACY_PIPELINE_VERSION
+    pipeline_version: str = field(default_factory=current_pipeline_version)
 
 
 @dataclass(frozen=True)
@@ -127,6 +148,15 @@ class NewSection:
     page_to: int | None = None
     ocr_confidence: float | None = None
     language: str | None = None
+
+
+@dataclass(frozen=True)
+class SectionContext:
+    """What names a stored section in its embedding: its source's title, heading path and page."""
+
+    title: str = field(repr=False)
+    heading: str = field(repr=False)
+    page_from: int | None = None
 
 
 @dataclass(frozen=True)
@@ -543,6 +573,50 @@ async def sections_without_vector(limit: int) -> list[tuple[int, str]]:
     rows = await cursor.fetchall()
     await cursor.close()
     return [(int(row[0]), str(row[1])) for row in rows]
+
+
+async def section_contexts(ids: Sequence[int]) -> dict[int, SectionContext]:
+    """Return the title, heading path and page of each named section, for its embedding.
+
+    The indexing job reads this (as ``sections_without_vector``): it embeds a section for its
+    owner and returns no text to a reader.
+
+    Returns:
+        ``{section id: context}``; a section that is gone is absent.
+    """
+    if not ids:
+        return {}
+    marks, params = _marks("id", list(ids))
+    cursor = await db.get_conn().execute(
+        "SELECT c.id, s.title, c.heading, c.page_from FROM document_sections c "  # noqa: S608
+        f"JOIN document_sources s ON s.id = c.source_id WHERE c.id IN ({marks})",
+        params,
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return {
+        int(r[0]): SectionContext(
+            title=str(r[1]), heading=str(r[2]), page_from=None if r[3] is None else int(r[3])
+        )
+        for r in rows
+    }
+
+
+async def sources_with_other_pipeline() -> list[int]:
+    """Return the ids of the sources read by another pipeline version than the current one.
+
+    A change of any stage or of the embedding model lists them: they are the sources Plan 0093
+    re-reads. The backfill re-embeds only on a change of the embedding model (a section whose
+    vector another model computed); a change of the chunker or the header alone is not re-embedded
+    by it.
+    """
+    cursor = await db.get_conn().execute(
+        "SELECT id FROM document_sources WHERE pipeline_version <> ? ORDER BY id",
+        (current_pipeline_version(),),
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return [int(row[0]) for row in rows]
 
 
 async def count_sections_of_another_model(owner_entity_id: int) -> int:

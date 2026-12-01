@@ -278,10 +278,15 @@ async def _load_documents(
     for index, entry in enumerate(documents):
         try:
             text = extract(folder / entry["file"])
+            sections = await fit_sections(
+                client,
+                cut_sections(text, max_chars=SECTION_MAX_CHARS),
+                title=entry["title"],
+                stored_format=text.format,
+            )
         except DocumentRefusedError as exc:
             refused.append({"doc": entry["id"], "reason": reason_key(exc.reason)})
             continue
-        sections = await fit_sections(client, cut_sections(text, max_chars=SECTION_MAX_CHARS))
         total += len(sections)
         flagged += sum(flags_secret(s.body) for s in sections)
         source = document_store.NewSource(

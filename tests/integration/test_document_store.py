@@ -249,7 +249,10 @@ async def test_a_language_given_by_the_caller_is_kept(owners: tuple[int, int]) -
     assert found.language == "pt"
 
 
-@pytest.mark.parametrize("version, expected", [(None, "legacy"), ("p-test-1", "p-test-1")])
+@pytest.mark.parametrize(
+    "version, expected",
+    [(None, document_store.current_pipeline_version()), ("p-test-1", "p-test-1")],
+)
 async def test_a_source_stores_its_pipeline_version(
     owners: tuple[int, int], version: str | None, expected: str
 ) -> None:
