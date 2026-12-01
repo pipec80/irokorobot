@@ -4,9 +4,12 @@
 gate first (``document_gate``: its extension, its cap, its bytes). Markdown and text are then
 read as UTF-8 (a BOM is accepted) here; every other format is parsed in a child process
 (``python -I -m server.memory.document_extract --format <stored> --token <token> FILE``) killed
-at its format's time limit, so a file built to hang, crash or bloat a parser stores nothing and
-never touches the server's process. Every refusal carries a closed Spanish reason for the person
-at the terminal; nothing here logs a text.
+at its deadline, so a file built to hang, crash or bloat a parser stores nothing and never
+touches the server's process. A text, Office, CSV or image file has a total time limit; a PDF
+(read page by page, a page from its text layer or else by the OCR) and a recording have a
+deadline per page or minute instead, bounded as a whole by their page or minute cap (ADR 0043
+decision 4). Every refusal carries a closed Spanish reason for the person at the terminal;
+nothing here logs a text.
 
 The child's protocol: the pages' text as JSON on stdout; on stderr, ``<token> progress <done>
 <total>`` lines as it goes (pages, or minutes of a recording) and, on a refusal, ``<token>
@@ -19,7 +22,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from itertools import islice
 import json
 from pathlib import Path
 import queue
@@ -48,14 +50,12 @@ from server.memory.document_gate import (
     Progress,
     check_file,
     rule_for,
-    time_limit,
 )
 
 __all__ = [
     "EXTRACTORS",
     "EXTRACT_TIMEOUT_S",
     "MAX_FILE_BYTES",
-    "MAX_PAGES",
     "DocumentFileFormat",
     "DocumentRefusedError",
     "ExtractedText",
@@ -66,9 +66,8 @@ __all__ = [
 
 #: The largest Markdown or text file read.
 MAX_FILE_BYTES: Final = 10_000_000
-#: The most pages a PDF with a text layer may have.
-MAX_PAGES: Final = 200
-#: Seconds a child may run before it reports a total. Not ``Final``: a test shortens it.
+#: Seconds a text, Office, CSV or image child may run in all (a PDF and a recording have a
+#: deadline per unit, ``settings.document_unit_stall_s``). Not ``Final``: a test shortens it.
 EXTRACT_TIMEOUT_S: float = 30.0
 # pypdf's limit on one decompressed stream, set in the child below its own default (75 MB). The
 # memory the child takes is bounded by this and the time limit only (Plan 0088 D-9, accepted).
@@ -186,25 +185,49 @@ def _parse_progress(line: str) -> tuple[int, int] | None:
 class _ChildRun:
     """What the parent learnt from the child's stderr while it ran."""
 
+    done: int = -1
     total: int | None = None
     refusal: str | None = None
+
+
+def _window_s(rule: FormatRule) -> float:
+    """Seconds the child of *rule* gets: for each unit it reports, or in all (no unit)."""
+    from server.settings import settings  # noqa: PLC0415 - the child never needs the settings
+
+    return settings.document_unit_stall_s if rule.per_unit else EXTRACT_TIMEOUT_S
+
+
+def _credible(rule: FormatRule, run: _ChildRun, done: int, total: int) -> bool:
+    """Whether a child's report can be true: the parent does not trust it.
+
+    ``done`` is within ``total``, ``total`` is within the rule's cap and, once reported, never
+    changes. Since ``done`` must also rise to renew a window, a child gets at most ``max_units + 1``
+    windows: the page or minute cap bounds the whole reading whatever the child says.
+    """
+    return done <= total <= rule.max_units and run.total in (None, total)
 
 
 def _follow(
     child: subprocess.Popen[bytes], rule: FormatRule, token: str, progress: Progress | None
 ) -> _ChildRun:
-    """Follow the child's stderr until it ends; kill it at its time limit.
+    """Follow the child's stderr until it ends; kill it at its deadline.
 
-    Only a line that starts with the run's *token* is read as the protocol.
+    A child of a rule with ``per_unit`` must report its first unit, and each next one, within
+    the window: a report that goes further than the last one gives it a new window, silence past
+    it is ``TOO_SLOW``, and so is a report that is not credible (``_credible``). Any other child
+    has one window in all. Only a line that starts with the run's *token* is read as the protocol.
+
+    Raises:
+        DocumentRefusedError: ``TOO_SLOW`` at the deadline or for a report that cannot be true.
     """
     assert child.stderr is not None  # noqa: S101 - Popen was given stderr=PIPE
     events: queue.Queue[str | None] = queue.Queue()
     threading.Thread(target=_lines, args=(child.stderr, events), daemon=True).start()
     run = _ChildRun()
-    start = time.monotonic()
+    window_s = _window_s(rule)
+    deadline = time.monotonic() + window_s
     while True:
-        remaining = start + time_limit(rule, run.total, unknown_s=EXTRACT_TIMEOUT_S)
-        remaining -= time.monotonic()
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise DocumentRefusedError(TOO_SLOW)
         try:
@@ -217,15 +240,22 @@ def _follow(
             continue
         line = line.removeprefix(f"{token} ")
         if (reported := _parse_progress(line)) is not None:
-            run.total = reported[1]
+            done, total = reported
+            if rule.per_unit:
+                if not _credible(rule, run, done, total):
+                    raise DocumentRefusedError(TOO_SLOW)
+                # A repeated report is not a unit done: it buys no time.
+                if done > run.done:
+                    deadline = time.monotonic() + window_s
+            run.done = max(run.done, done)
+            run.total = total
             if progress is not None:
                 progress(*reported)
         elif line.startswith(f"{_REFUSED} "):
             reason = line.removeprefix(f"{_REFUSED} ")
             run.refusal = reason if reason in CLOSED_REASONS else UNREADABLE
-    remaining = start + time_limit(rule, run.total, unknown_s=EXTRACT_TIMEOUT_S)
     try:
-        child.wait(timeout=max(remaining - time.monotonic(), 0.01))
+        child.wait(timeout=max(deadline - time.monotonic(), 0.01))
     except subprocess.TimeoutExpired as exc:
         raise DocumentRefusedError(TOO_SLOW) from exc
     return run
@@ -352,11 +382,13 @@ def _report(done: int, total: int) -> None:
 
 
 def _pdf_pages(path: Path, progress: Progress) -> Sequence[str]:
-    """A PDF's pages: its text layer, or its scanned pages read by the OCR.
+    """A PDF's pages, each from its text layer or else read by the OCR (ADR 0043 decision 1).
 
-    The checks run in this order (ADR 0042 decisions 2 and 3): encrypted; active content, always;
-    then the text layer. A PDF with text keeps its 200 pages and its code check; one with none
-    is scanned (1,000 pages, no code is ever looked for).
+    The checks run in this order: encrypted; more than 1,000 pages; active content, always. Then
+    each page keeps its text when it has any; a page with none is rendered and read by the OCR.
+    No code in an image is ever looked for, decoded or followed, and none refuses the PDF.
+    Progress is told as soon as the pages are counted and after every page, so the parent follows
+    its deadline per page.
     """
     from pypdf import PdfReader, overwrite_configuration  # noqa: PLC0415 - only the child parses
 
@@ -366,25 +398,27 @@ def _pdf_pages(path: Path, progress: Progress) -> Sequence[str]:
     )
     from server.memory.document_scanned import (  # noqa: PLC0415 - loads numpy
         MAX_SCANNED_PAGES,
-        scanned_pages,
+        ScannedPages,
     )
-    from server.memory.pdf_inspect import holds_active_content, holds_codes  # noqa: PLC0415
+    from server.memory.pdf_inspect import holds_active_content  # noqa: PLC0415
 
     reader = PdfReader(path)
     if reader.is_encrypted:
         raise DocumentRefusedError(NO_TEXT)
+    total = len(reader.pages)
+    if total > MAX_SCANNED_PAGES:
+        raise DocumentRefusedError(TOO_MANY_PAGES)
+    progress(0, total)
     if holds_active_content(reader):
         raise DocumentRefusedError(ACTIVE)
-    # Beyond the scanned cap the PDF is refused anyway, so a text layer is looked for no further.
-    if not any(
-        (page.extract_text() or "").strip() for page in islice(reader.pages, MAX_SCANNED_PAGES + 1)
-    ):
-        return scanned_pages(path, progress=progress)
-    if len(reader.pages) > MAX_PAGES:
-        raise DocumentRefusedError(TOO_MANY_PAGES)
-    if holds_codes(reader):
-        raise DocumentRefusedError(ACTIVE)
-    return [(page.extract_text() or "").strip() for page in reader.pages]
+    texts: list[str] = []
+    with ScannedPages(path) as scanned:
+        for index, page in enumerate(reader.pages):
+            texts.append((page.extract_text() or "").strip() or scanned.text(index))
+            progress(index + 1, total)
+    if not any(texts):
+        raise DocumentRefusedError(NO_TEXT)
+    return texts
 
 
 def _office_pages(path: Path, _progress: Progress) -> Sequence[str]:

@@ -4,7 +4,7 @@ A file's extension must be in a closed table (``rule_for``); then ``check_file``
 is under its format's cap and its bytes are what the extension says (magic bytes; for an Office
 file its ZIP directory and content types, read without extracting a member but the small
 ``[Content_Types].xml``). Nothing here parses a file's content: every parser runs in the child
-process of ``document_extract``, killed at ``time_limit``. Every refusal is one of the closed
+process of ``document_extract``, killed at its deadline. Every refusal is one of the closed
 Spanish reasons of ``CLOSED_REASONS``; the parent shows a child's reason only when it is one.
 """
 
@@ -27,6 +27,7 @@ __all__ = [
     "CLOSED_REASONS",
     "EMPTY",
     "HEIC",
+    "MAX_PDF_PAGES",
     "NOT_FOUND",
     "NOT_UTF8",
     "NOT_WHAT_IT_SAYS",
@@ -40,7 +41,6 @@ __all__ = [
     "TOO_MANY_PAGES",
     "TOO_MANY_PIXELS",
     "TOO_MANY_ROWS",
-    "TOO_MANY_SCANNED_PAGES",
     "TOO_SLOW",
     "UNKNOWN_FORMAT",
     "UNREADABLE",
@@ -50,7 +50,6 @@ __all__ = [
     "Progress",
     "check_file",
     "rule_for",
-    "time_limit",
     "too_big",
 ]
 
@@ -79,11 +78,8 @@ EMPTY: Final = "Ese archivo está vacío."
 TOO_SLOW: Final = "Ese archivo tardó demasiado en leerse; no lo guardo."
 NOT_UTF8: Final = "Ese archivo no está en UTF-8; guárdalo como UTF-8 y vuelve a intentarlo."
 NO_TEXT: Final = "Este PDF no tiene texto que pueda leer."
-TOO_MANY_PAGES: Final = "Ese PDF pasa de 200 páginas; no lo leo."
-TOO_MANY_SCANNED_PAGES: Final = "Ese PDF escaneado pasa de 1.000 páginas; no lo leo."
-ACTIVE: Final = (
-    "Este PDF trae enlaces, firmas, códigos QR o de barras, adjuntos o acciones; no lo abro."
-)
+TOO_MANY_PAGES: Final = "Ese PDF pasa de 1.000 páginas; no lo leo."
+ACTIVE: Final = "Este PDF trae enlaces, firmas, adjuntos o acciones; no lo abro."
 TOO_MANY_ROWS: Final = "Esa hoja pasa de 20.000 filas; no la leo."
 NO_TEXT_IN_IMAGE: Final = "No encontré texto en esa foto."
 TOO_MANY_PIXELS: Final = "Esa foto pasa de 40 megapíxeles; no la leo."
@@ -122,27 +118,31 @@ class FormatRule:
         max_bytes: The largest file read.
         child: Parsed in the child process.
         check: Which bytes prove the file is what its extension says.
-        base_s: The child's time limit once its total is known (plus ``per_unit_s`` each).
-        per_unit_s: Seconds the child is given per page or per minute it reports.
-        max_units: The most pages or minutes that count toward the limit.
+        per_unit: Followed with a deadline per page or minute it reports (a PDF or a recording)
+            instead of a total time limit.
+        max_units: The most pages or minutes (the cap that bounds a ``per_unit`` reading): the
+            parent kills a child that reports a total above it.
     """
 
     stored: DocumentFileFormat
     max_bytes: int
     child: bool
     check: _Check
-    base_s: float = 0.0
-    per_unit_s: float = 0.0
+    per_unit: bool = False
     max_units: int = 0
 
 
+#: The most pages any PDF may have, typed or scanned.
+MAX_PDF_PAGES: Final = 1000
+#: The longest recording read, in minutes.
+MAX_RECORDING_MINUTES: Final = 60
 _TEXT_BYTES: Final = 10 * _MB
-_PDF: Final = FormatRule("pdf", 300 * _MB, True, "pdf", base_s=60.0, per_unit_s=5.0, max_units=1000)
+_PDF: Final = FormatRule("pdf", 300 * _MB, True, "pdf", per_unit=True, max_units=MAX_PDF_PAGES)
 _AUDIO: Final = FormatRule(
-    "audio", 500 * _MB, True, "media", base_s=120.0, per_unit_s=120.0, max_units=60
+    "audio", 500 * _MB, True, "media", per_unit=True, max_units=MAX_RECORDING_MINUTES
 )
 _VIDEO: Final = FormatRule(
-    "video", 500 * _MB, True, "media", base_s=120.0, per_unit_s=120.0, max_units=60
+    "video", 500 * _MB, True, "media", per_unit=True, max_units=MAX_RECORDING_MINUTES
 )
 _JPEG: Final = FormatRule("image", 20 * _MB, True, "jpeg")
 _RULES: Final[Mapping[str, FormatRule]] = {
@@ -179,7 +179,6 @@ CLOSED_REASONS: Final = frozenset(
         NOT_UTF8,
         NO_TEXT,
         TOO_MANY_PAGES,
-        TOO_MANY_SCANNED_PAGES,
         ACTIVE,
         TOO_MANY_ROWS,
         NO_TEXT_IN_IMAGE,
@@ -230,20 +229,6 @@ def rule_for(path: Path) -> FormatRule:
     if rule is None:
         raise DocumentRefusedError(_OWN_REASON.get(suffix, UNKNOWN_FORMAT))
     return rule
-
-
-def time_limit(rule: FormatRule, total: int | None, *, unknown_s: float = 30.0) -> float:
-    """Seconds the child of *rule* may run, from the total of pages or minutes it reported.
-
-    Args:
-        rule: The file's rule.
-        total: The pages of a scanned PDF or the minutes of a recording, once the child knows
-            them; capped at the rule's ``max_units``, so a child cannot buy itself more time.
-        unknown_s: The limit while no total is known, and for every other format.
-    """
-    if total is None or rule.per_unit_s == 0:
-        return unknown_s
-    return rule.base_s + rule.per_unit_s * min(max(total, 0), rule.max_units)
 
 
 def _head(path: Path, size: int) -> bytes:

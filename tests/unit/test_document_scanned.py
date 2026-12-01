@@ -6,27 +6,29 @@ the rendering and the reading are replaced where a test needs a page with ink or
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
+from PIL import Image
 from pypdf import PdfWriter
 import pytest
-from server.memory import document_extract, document_scanned, pdf_inspect
+from server.memory import document_extract, document_scanned
 from server.memory.document_gate import (
     ACTIVE,
     NO_TEXT,
-    TOO_MANY_SCANNED_PAGES,
+    TOO_MANY_PAGES,
     UNREADABLE,
     DocumentRefusedError,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from pathlib import Path
 
 pytestmark = pytest.mark.unit
 
-_TOO_MANY = "Ese PDF escaneado pasa de 1.000 páginas; no lo leo."
+_TOO_MANY = "Ese PDF pasa de 1.000 páginas; no lo leo."
+_GUIDE = Path(__file__).parents[1] / "fixtures" / "documents" / "guia-cuidados-rodilla.pdf"
 
 
 def _blank_pdf(path: Path, pages: int) -> Path:
@@ -124,7 +126,7 @@ def test_a_pdf_over_the_page_cap_is_refused_before_any_page_is_rendered(
             progress=lambda done, total: told.append((done, total)),
         )
 
-    assert raised.value.reason == _TOO_MANY == TOO_MANY_SCANNED_PAGES
+    assert raised.value.reason == _TOO_MANY == TOO_MANY_PAGES
     assert rendered == []
     assert told == []
 
@@ -189,29 +191,6 @@ def test_a_page_is_rendered_at_the_dpi_asked_but_never_past_forty_megapixels() -
     assert 14_400.0 * huge * 14_400.0 * huge <= document_scanned.MAX_RENDER_PIXELS
 
 
-def test_a_scanned_page_with_a_qr_code_is_read_and_never_refused_for_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """ADR 0042 decision 3: no code is ever detected on a scanned page."""
-    path = _blank_pdf(tmp_path / "boleta.pdf", 1)
-    asked: list[Path] = []
-
-    def scanned(source: Path, *, progress: object) -> tuple[str, ...]:
-        asked.append(source)
-        return ("zzcanaryzz",)
-
-    def never(*_args: object, **_kwargs: object) -> bool:
-        raise AssertionError("a scanned page is never searched for a code")
-
-    monkeypatch.setattr(document_scanned, "scanned_pages", scanned)
-    monkeypatch.setattr(pdf_inspect, "holds_codes", never)
-
-    pages = document_extract._pdf_pages(path, lambda _d, _t: None)
-
-    assert list(pages) == ["zzcanaryzz"]
-    assert asked == [path]
-
-
 def test_active_content_refuses_a_scanned_pdf_before_it_is_rendered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -224,11 +203,87 @@ def test_active_content_refuses_a_scanned_pdf_before_it_is_rendered(
     with path.open("wb") as handle:
         writer.write(handle)
 
-    def never(*_args: object, **_kwargs: object) -> tuple[str, ...]:
+    def never(*_args: object, **_kwargs: object) -> np.ndarray:
         raise AssertionError("an active PDF is never rendered")
 
-    monkeypatch.setattr(document_scanned, "scanned_pages", never)
+    monkeypatch.setattr(document_scanned, "_render_page", never)
 
     with pytest.raises(DocumentRefusedError) as raised:
         document_extract._pdf_pages(path, lambda _d, _t: None)
     assert raised.value.reason == ACTIVE
+
+
+# --- a PDF is read page by page (Plan 0092 Task 5, ADR 0043 decision 1) --------------------------
+
+
+def _image_page_pdf(path: Path) -> Path:
+    """One page that is only a picture (ink on white), with no text layer."""
+    frame = np.full((120, 160), 255, dtype=np.uint8)
+    frame[30:60, 30:90] = 0
+    Image.fromarray(frame).convert("RGB").save(path, "PDF")
+    return path
+
+
+def _mixed_pdf(directory: Path) -> Path:
+    """Typed pages 1-3 (the bench guide), image-only pages 4-5, typed page 6 (the guide's first)."""
+    writer = PdfWriter()
+    writer.append(_GUIDE)
+    writer.append(_image_page_pdf(directory / "escaneo-uno.pdf"))
+    writer.append(_image_page_pdf(directory / "escaneo-dos.pdf"))
+    writer.append(_GUIDE, pages=(0, 1))
+    assert len(writer.pages) == 6
+    path = directory / "mixto.pdf"
+    with path.open("wb") as handle:
+        writer.write(handle)
+    return path
+
+
+def test_a_mixed_pdf_reads_each_page_from_its_text_layer_or_the_ocr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked = _read_with(monkeypatch, [["zzcuatro", "linea"], ["zzcinco"]])
+    told: list[tuple[int, int]] = []
+
+    pages = document_extract._pdf_pages(
+        _mixed_pdf(tmp_path), lambda done, total: told.append((done, total))
+    )
+
+    assert len(pages) == 6
+    assert "cada ocho horas" in pages[1]
+    assert pages[3] == "zzcuatro\nlinea"
+    assert pages[4] == "zzcinco"
+    assert pages[5] == pages[0] != ""
+    assert len(asked) == 2  # only the two image-only pages reach the OCR
+    # Progress after every page, typed or scanned.
+    assert told[0] == (0, 6)
+    assert told[1:] == [(done, 6) for done in range(1, 7)]
+
+
+def test_a_pdf_over_one_thousand_pages_is_refused_before_any_page_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rendered = _feed(monkeypatch, [])
+    told: list[tuple[int, int]] = []
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        document_extract._pdf_pages(
+            _blank_pdf(tmp_path / "mil-uno.pdf", 1001), lambda d, t: told.append((d, t))
+        )
+
+    assert raised.value.reason == TOO_MANY_PAGES
+    assert rendered == []
+    assert told == []
+
+
+def test_a_text_pdf_is_never_rendered_nor_read_by_the_ocr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def never(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("a page with a text layer is not rendered")
+
+    monkeypatch.setattr(document_scanned, "_render_page", never)
+    monkeypatch.setattr(document_scanned, "_ocr", never)
+
+    pages = document_extract._pdf_pages(_GUIDE, lambda _d, _t: None)
+
+    assert len(pages) == 3

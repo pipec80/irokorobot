@@ -8,20 +8,22 @@ from __future__ import annotations
 
 from pathlib import Path
 import sys
+import time
 from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
 from PIL import Image
-from pypdf import PdfWriter
+from pypdf import PdfReader, PdfWriter
 from pypdf.annotations import Link
 from pypdf.generic import ArrayObject, DictionaryObject, NameObject, TextStringObject
 import pytest
 from server.memory import document_extract
 from server.memory.document_extract import DocumentRefusedError, extract_text
+from server.settings import settings
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
 
 pytestmark = pytest.mark.integration
@@ -92,20 +94,11 @@ def test_an_encrypted_pdf_is_refused(tmp_path: Path) -> None:
     assert raised.value.reason == _NO_TEXT
 
 
-def test_a_text_layer_pdf_over_the_page_cap_is_refused(tmp_path: Path) -> None:
-    """Plan 0091: 200 pages is the cap of a PDF with text; a blank one is read as a scan."""
-    writer = PdfWriter()
-    guide = _FIXTURES / "guia-cuidados-rodilla.pdf"
-    for _ in range(document_extract.MAX_PAGES // 3 + 1):
-        writer.append(guide)
-    assert len(writer.pages) > document_extract.MAX_PAGES
-    path = tmp_path / "largo.pdf"
-    with path.open("wb") as handle:
-        writer.write(handle)
-
+def test_every_pdf_over_one_thousand_pages_is_refused(tmp_path: Path) -> None:
+    """Plan 0092 (ADR 0043 decision 1): 1,000 pages is the cap of every PDF, typed or scanned."""
     with pytest.raises(DocumentRefusedError) as raised:
-        extract_text(path)
-    assert "200 páginas" in raised.value.reason
+        extract_text(_blank_pdf(tmp_path / "largo.pdf", 1001))
+    assert raised.value.reason == "Ese PDF pasa de 1.000 páginas; no lo leo."
 
 
 def test_an_image_only_pdf_with_a_link_is_refused_before_it_is_scanned(tmp_path: Path) -> None:
@@ -139,6 +132,7 @@ def test_a_parser_that_hangs_is_killed_at_the_limit(
 
     monkeypatch.setattr(document_extract, "_child_command", hanging)
     monkeypatch.setattr(document_extract, "EXTRACT_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(settings, "document_unit_stall_s", 1.0)  # a PDF has no total limit
 
     with pytest.raises(DocumentRefusedError) as raised:
         extract_text(_FIXTURES / "guia-cuidados-rodilla.pdf")
@@ -213,7 +207,7 @@ def test_the_child_s_progress_reaches_the_caller_as_it_goes(
     assert extracted.pages == ("uno", "dos", "tres")
 
 
-def test_the_time_limit_grows_once_the_child_reports_its_pages(
+def test_a_pdf_is_not_bound_by_the_total_limit_once_the_child_reports_its_pages(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _fake_child(
@@ -223,6 +217,7 @@ def test_the_time_limit_grows_once_the_child_reports_its_pages(
         "sys.stdout.write(json.dumps(['zzcanaryzz']))\n",
     )
     monkeypatch.setattr(document_extract, "EXTRACT_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(settings, "document_unit_stall_s", 3.0)
 
     assert extract_text(_FIXTURES / "guia-cuidados-rodilla.pdf").pages == ("zzcanaryzz",)
 
@@ -239,6 +234,7 @@ def test_a_progress_line_without_the_run_s_token_buys_no_time(
         "sys.stdout.write(json.dumps(['zzcanaryzz']))\n",
     )
     monkeypatch.setattr(document_extract, "EXTRACT_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(settings, "document_unit_stall_s", 1.0)
 
     with pytest.raises(DocumentRefusedError) as raised:
         extract_text(
@@ -399,7 +395,7 @@ def test_an_unreadable_file_is_refused_not_raised(
 
 # --- what a file really is, and what a PDF may not carry (Pipec, 2026-11-24) -------------------
 
-_ACTIVE = "Este PDF trae enlaces, firmas, códigos QR o de barras, adjuntos o acciones; no lo abro."
+_ACTIVE = "Este PDF trae enlaces, firmas, adjuntos o acciones; no lo abro."
 _NOT_WHAT_IT_SAYS = "Ese archivo no es lo que dice su extensión; no lo abro."
 
 
@@ -493,63 +489,218 @@ def _image_pdf(image: np.ndarray, path: Path) -> Path:
     return path
 
 
-def test_a_pdf_with_a_qr_code_is_refused(tmp_path: Path) -> None:
+def _qr_picture() -> np.ndarray:
     qr = cv2.QRCodeEncoder.create().encode("http://zz.invalid/script")
     big = cv2.resize(qr, (qr.shape[1] * 8, qr.shape[0] * 8), interpolation=cv2.INTER_NEAREST)
-    padded = cv2.copyMakeBorder(big, 40, 40, 40, 40, cv2.BORDER_CONSTANT, value=255)
-    writer = _text_pdf()
-    writer.append(_image_pdf(padded, tmp_path / "qr-only.pdf"))
+    return cv2.copyMakeBorder(big, 40, 40, 40, 40, cv2.BORDER_CONSTANT, value=255)
 
-    with pytest.raises(DocumentRefusedError) as raised:
-        extract_text(_saved(writer, tmp_path / "qr.pdf"))
-    assert raised.value.reason == _ACTIVE
+
+def _bars_picture() -> np.ndarray:
+    """Black bars of three widths on white, with quiet zones: a barcode, drawn by hand."""
+    widths = [1, 2, 1, 3, 2, 1, 1, 2, 3, 1, 2, 2, 1, 3, 1, 2] * 4
+    bars = np.full((120, 8 * sum(2 * w for w in widths) + 80), 255, dtype=np.uint8)
+    x = 40
+    for width in widths:
+        bars[20:100, x : x + 8 * width] = 0
+        x += 16 * width
+    return bars
+
+
+@pytest.mark.parametrize("picture", [_qr_picture, _bars_picture], ids=["qr", "barcode"])
+def test_a_text_pdf_with_a_code_in_an_image_loads_and_its_pages_are_read(
+    tmp_path: Path, picture: Callable[[], np.ndarray]
+) -> None:
+    """Plan 0092 D-9: a code is never decoded nor followed, and no longer refuses a PDF."""
+    writer = _text_pdf()
+    writer.pages[0].merge_page(PdfReader(_image_pdf(picture(), tmp_path / "imagen.pdf")).pages[0])
+    assert len(PdfReader(_saved(writer, tmp_path / "con-codigo.pdf")).pages[0].images) == 1
+
+    extracted = extract_text(tmp_path / "con-codigo.pdf")
+
+    assert len(extracted.pages) == 3
+    assert all(extracted.pages)
+    assert "cada ocho horas" in extracted.pages[1]
 
 
 def test_the_bench_pdf_carries_nothing_active() -> None:
     assert len(extract_text(_FIXTURES / "guia-cuidados-rodilla.pdf").pages) == 3
 
 
-def test_a_pdf_with_too_many_images_to_inspect_is_refused(tmp_path: Path) -> None:
-    """Security review: images are decoded to look for codes, so their number is bounded."""
-    from pypdf import PdfReader  # noqa: PLC0415
-    from server.memory import pdf_inspect  # noqa: PLC0415
+# --- a deadline per unit, not a total time (Plan 0092 Task 5, ADR 0043 decision 4) ----------------
 
-    blank = np.full((60, 60), 255, dtype=np.uint8)
-    writer = _text_pdf()
-    for index in range(3):
-        writer.append(_image_pdf(blank, tmp_path / f"blank{index}.pdf"))
-    path = _saved(writer, tmp_path / "imagenes.pdf")
-
-    assert not pdf_inspect.holds_codes(PdfReader(path))
-    assert pdf_inspect.holds_codes(PdfReader(path), max_images=2)
+# A fake PDF or recording is only its first bytes: the child that reads it is the script.
+_FAKE_FILES = {"pdf": b"%PDF-1.4 fake", "wav": b"RIFF fake"}
 
 
-def test_an_image_over_the_declared_pixel_budget_is_refused_before_any_decode(
-    tmp_path: Path,
+def _fake_file(tmp_path: Path, suffix: str) -> Path:
+    path = tmp_path / f"falso.{suffix}"
+    path.write_bytes(_FAKE_FILES.get(suffix, b"a,b\n1,2\n"))
+    return path
+
+
+def _stall_at(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
+    monkeypatch.setattr(settings, "document_unit_stall_s", seconds)
+
+
+# The deadline per unit of these tests leaves room for a child's start-up on a busy machine; a
+# unit is a tick of the fake child. The silent children sleep far past the deadline, so a missing
+# kill shows as a slow test, not a hung one.
+_STALL_S = 2.0
+_TICK = "0.15"
+_SILENT = "time.sleep(8)\n"
+_KILLED_BY_S = 6.0
+
+
+@pytest.mark.parametrize("suffix", ["pdf", "wav"])
+def test_a_long_reading_that_reports_every_unit_in_time_is_never_cut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
 ) -> None:
-    from pypdf import PdfReader  # noqa: PLC0415
-    from server.memory import pdf_inspect  # noqa: PLC0415
+    """Twenty units (3 s in all) pass a 2 s deadline per unit and a 1 s total limit."""
+    _fake_child(
+        monkeypatch,
+        "for done in range(21):\n"
+        "    sys.stderr.write(f'{T} progress {done} 20\\n'); sys.stderr.flush()\n"
+        f"    time.sleep({_TICK})\n"
+        "sys.stdout.write(json.dumps(['zzcanaryzz']))\n",
+    )
+    _stall_at(monkeypatch, _STALL_S)
+    monkeypatch.setattr(document_extract, "EXTRACT_TIMEOUT_S", 1.0)
+    seen: list[tuple[int, int]] = []
 
-    writer = _text_pdf()
-    writer.append(_image_pdf(np.full((60, 60), 255, dtype=np.uint8), tmp_path / "blank.pdf"))
-    path = _saved(writer, tmp_path / "grande.pdf")
+    extracted = extract_text(
+        _fake_file(tmp_path, suffix), progress=lambda done, total: seen.append((done, total))
+    )
 
-    assert not pdf_inspect.holds_codes(PdfReader(path))
-    assert pdf_inspect.holds_codes(PdfReader(path), max_pixels=60 * 60 - 1)
+    assert extracted.pages == ("zzcanaryzz",)
+    assert seen[-1] == (20, 20)
 
 
-def test_an_image_the_declared_count_misses_is_still_inspected(
+@pytest.mark.parametrize("suffix", ["pdf", "wav"])
+def test_a_reading_that_stops_reporting_is_killed_at_the_deadline_of_a_unit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    """Three units, then silence: the child is killed about one deadline after the third."""
+    _fake_child(
+        monkeypatch,
+        "for done in range(4):\n"
+        "    sys.stderr.write(f'{T} progress {done} 20\\n'); sys.stderr.flush()\n"
+        f"    time.sleep({_TICK})\n" + _SILENT + "sys.stdout.write(json.dumps(['zzcanaryzz']))\n",
+    )
+    _stall_at(monkeypatch, _STALL_S)
+    seen: list[tuple[int, int]] = []
+    started = time.monotonic()
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        extract_text(
+            _fake_file(tmp_path, suffix), progress=lambda done, total: seen.append((done, total))
+        )
+
+    assert "tardó demasiado" in raised.value.reason
+    assert time.monotonic() - started < _KILLED_BY_S
+    assert seen[-1] == (3, 20)
+
+
+@pytest.mark.parametrize("suffix", ["pdf", "wav"])
+def test_a_child_that_repeats_a_report_without_advancing_buys_no_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    _fake_child(
+        monkeypatch,
+        "for _ in range(80):\n"
+        "    sys.stderr.write(f'{T} progress 1 20\\n'); sys.stderr.flush()\n"
+        f"    time.sleep({_TICK})\n"
+        "sys.stdout.write(json.dumps(['zzcanaryzz']))\n",
+    )
+    _stall_at(monkeypatch, _STALL_S)
+    started = time.monotonic()
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        extract_text(_fake_file(tmp_path, suffix))
+
+    assert "tardó demasiado" in raised.value.reason
+    assert time.monotonic() - started < _KILLED_BY_S
+
+
+def test_a_child_that_never_reports_its_first_unit_is_killed_at_the_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Security review: an image inside a form or inline is not in the page's own XObjects."""
-    from pypdf import PdfReader  # noqa: PLC0415
-    from server.memory import pdf_inspect  # noqa: PLC0415
+    _fake_child(monkeypatch, _SILENT + "sys.stdout.write(json.dumps(['zz']))\n")
+    _stall_at(monkeypatch, _STALL_S)
+    started = time.monotonic()
 
-    qr = cv2.QRCodeEncoder.create().encode("http://zz.invalid/script")
-    big = cv2.resize(qr, (qr.shape[1] * 8, qr.shape[0] * 8), interpolation=cv2.INTER_NEAREST)
-    padded = cv2.copyMakeBorder(big, 40, 40, 40, 40, cv2.BORDER_CONSTANT, value=255)
-    path = _image_pdf(padded, tmp_path / "qr.pdf")
-    monkeypatch.setattr(pdf_inspect, "_declared_images", lambda _reader: [])
+    with pytest.raises(DocumentRefusedError) as raised:
+        extract_text(_fake_file(tmp_path, "pdf"))
 
-    assert pdf_inspect.holds_codes(PdfReader(path))
-    assert pdf_inspect.holds_codes(PdfReader(path), max_images=0)
+    assert "tardó demasiado" in raised.value.reason
+    assert time.monotonic() - started < _KILLED_BY_S
+
+
+# The parent does not trust the child's reports: a report that is not credible kills it, so the
+# page or minute cap bounds the whole reading whatever the child says. Each child here would run
+# for seconds, reporting a unit every tick, so a missing kill shows as DID NOT RAISE.
+_LIAR = (
+    "for done in range(40):\n"
+    "    {report}\n"
+    "    sys.stderr.write(f'{{T}} progress {{done}} {{total}}\\n'); sys.stderr.flush()\n"
+    f"    time.sleep({_TICK})\n"
+    "sys.stdout.write(json.dumps(['zzcanaryzz']))\n"
+)
+
+
+@pytest.mark.parametrize(
+    "suffix, total_expr",
+    [
+        ("pdf", "1"),  # done runs past a total of one
+        ("wav", "1"),
+        ("pdf", "1001"),  # a total over the 1,000-page cap
+        ("wav", "61"),  # a total over the 60-minute cap
+        ("pdf", "done + 10"),  # a total that changes mid-run
+        ("wav", "done + 10"),
+    ],
+)
+def test_a_report_that_is_not_credible_kills_the_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str, total_expr: str
+) -> None:
+    """Every report renews the deadline here (done grows), so only the checks can stop it."""
+    _fake_child(monkeypatch, _LIAR.format(report=f"total = {total_expr}"))
+    _stall_at(monkeypatch, _STALL_S)
+    started = time.monotonic()
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        extract_text(_fake_file(tmp_path, suffix))
+
+    assert "tardó demasiado" in raised.value.reason
+    assert time.monotonic() - started < _KILLED_BY_S
+
+
+def test_a_report_with_done_equal_to_total_is_credible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_child(monkeypatch, _LIAR.format(report="total = 39"))
+    _stall_at(monkeypatch, _STALL_S)
+    seen: list[tuple[int, int]] = []
+
+    extract_text(
+        _fake_file(tmp_path, "pdf"), progress=lambda done, total: seen.append((done, total))
+    )
+
+    assert seen[-1] == (39, 39)
+
+
+def test_a_csv_keeps_its_total_limit_whatever_it_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Text, Office and image files are not followed per unit: 30 s in all (shortened here)."""
+    _fake_child(
+        monkeypatch,
+        "for done in range(21):\n"
+        "    sys.stderr.write(f'{T} progress {done} 20\\n'); sys.stderr.flush()\n"
+        "    time.sleep(0.15)\n"
+        "sys.stdout.write(json.dumps(['zzcanaryzz']))\n",
+    )
+    _stall_at(monkeypatch, 60.0)
+    monkeypatch.setattr(document_extract, "EXTRACT_TIMEOUT_S", 1.0)
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        extract_text(_fake_file(tmp_path, "csv"))
+    assert "tardó demasiado" in raised.value.reason

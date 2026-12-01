@@ -11,7 +11,7 @@ import zipfile
 
 import pytest
 from server.memory import document_gate
-from server.memory.document_gate import DocumentRefusedError, check_file, rule_for, time_limit
+from server.memory.document_gate import DocumentRefusedError, check_file, rule_for
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -263,18 +263,28 @@ def test_media_is_left_to_the_child_s_probe(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "name, total, seconds",
+    "name, per_unit",
     [
-        ("a.docx", None, 30.0),
-        ("a.pdf", None, 30.0),
-        ("a.pdf", 4, 5 * 4 + 60.0),
-        ("a.pdf", 5000, 5 * 1000 + 60.0),
-        ("a.mp3", 10, 2 * 10 * 60 + 120.0),
-        ("a.mp4", 600, 2 * 60 * 60 + 120.0),
-        ("a.jpg", None, 30.0),
+        ("a.pdf", True),
+        ("a.mp3", True),
+        ("a.m4a", True),
+        ("a.ogg", True),
+        ("a.opus", True),
+        ("a.wav", True),
+        ("a.mp4", True),
+        ("a.mov", True),
+        ("a.docx", False),
+        ("a.xlsx", False),
+        ("a.csv", False),
+        ("a.jpg", False),
+        ("a.jpeg", False),
+        ("a.png", False),
+        ("a.md", False),
+        ("a.txt", False),
     ],
 )
-def test_each_child_s_time_limit_follows_its_format(
-    tmp_path: Path, name: str, total: int | None, seconds: float
+def test_a_pdf_and_a_recording_are_followed_per_unit_the_rest_by_a_total_limit(
+    tmp_path: Path, name: str, per_unit: bool
 ) -> None:
-    assert time_limit(rule_for(tmp_path / name), total) == seconds
+    """ADR 0043 decision 4 amends ADR 0042 decision 4: a deadline per page or minute."""
+    assert rule_for(tmp_path / name).per_unit is per_unit

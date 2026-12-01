@@ -217,6 +217,10 @@ class Settings(BaseSettings):
     # confirmed by Pipec on 2026-11-23 (docs/evals/0088-document-bench.md): the words decide.
     document_max_distance: float = Field(default=0.22, gt=0.0, lt=2.0)
     document_word_max_distance: float = Field(default=0.61, gt=0.0, lt=2.0)
+    # ADR 0043 decision 4 (D-20): the seconds a PDF or a recording being read may go without
+    # finishing its next page or minute; silence past it kills the child (the page and minute
+    # caps bound the whole). Pipec, 2026-11-30: one deadline per page, not a total time.
+    document_unit_stall_s: float = Field(default=30.0, gt=0.0)
     robot_character: str = "iroko"
     # Re-read character markdown profiles from disk on every request when
     # they change (prompt-engineering aid). OFF by default: production loads
