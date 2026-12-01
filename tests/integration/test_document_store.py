@@ -5,6 +5,7 @@ Canary rows only.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -159,6 +160,77 @@ async def test_sections_by_id_applies_the_delivery_filter(owners: tuple[int, int
 
     assert [(s.source_id, s.title, s.body) for s in found] == [(kept, "Manual canario", "zzuno")]
     assert "zzuno" not in repr(found[0])
+
+
+async def test_a_section_carries_its_pages_confidence_and_language(
+    owners: tuple[int, int],
+) -> None:
+    owner, _ = owners
+    sections = [
+        NewSection(
+            position=0,
+            heading="",
+            body="zzuno",
+            page_from=2,
+            page_to=3,
+            ocr_confidence=0.75,
+            language="en",
+        ),
+        NewSection(position=1, heading="", body="zzdos"),
+    ]
+    async with db.transaction() as conn:
+        source = await document_store.insert_source(
+            conn, source=_new(owner, "Manual canario"), sections=sections
+        )
+    ids = await _section_ids(source)
+
+    found = await document_store.sections_by_id(ids, owner_entity_id=owner, levels=_NORMAL)
+
+    assert [(s.page_from, s.page_to, s.ocr_confidence, s.language) for s in found] == [
+        (2, 3, 0.75, "en"),
+        (None, None, None, None),
+    ]
+
+
+async def test_the_word_index_reads_the_lexical_body_which_is_the_body_for_now(
+    owners: tuple[int, int],
+) -> None:
+    owner, _ = owners
+    source = await _load(owner, "Manual canario", ["zzfiltro uno"])
+    (section,) = await _section_ids(source)
+    cursor = await db.get_conn().execute(
+        "SELECT lexical_body = body FROM document_sections WHERE id = ?", (section,)
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+
+    assert row is not None
+    assert row[0] == 1
+    assert await document_store.section_lexical_hits(
+        owner_entity_id=owner, terms=["zzfiltro"], levels=_NORMAL, source_ids=None, limit=5
+    ) == [section]
+
+
+@pytest.mark.parametrize("version, expected", [(None, "legacy"), ("p-test-1", "p-test-1")])
+async def test_a_source_stores_its_pipeline_version(
+    owners: tuple[int, int], version: str | None, expected: str
+) -> None:
+    owner, _ = owners
+    new = _new(owner, "Manual canario")
+    if version is not None:
+        new = replace(new, pipeline_version=version)
+    async with db.transaction() as conn:
+        source = await document_store.insert_source(
+            conn, source=new, sections=[NewSection(position=0, heading="", body="zzuno")]
+        )
+    cursor = await db.get_conn().execute(
+        "SELECT pipeline_version FROM document_sources WHERE id = ?", (source,)
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+
+    assert row is not None
+    assert row[0] == expected
 
 
 async def test_the_model_guard_and_the_refused_sections(

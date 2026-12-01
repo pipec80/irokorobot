@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     import aiosqlite
 
 __all__ = [
+    "LEGACY_PIPELINE_VERSION",
     "DocumentExistsError",
     "DocumentFormat",
     "DocumentHit",
@@ -68,6 +69,8 @@ type DocumentFormat = Literal[
 type DocumentChannel = str
 
 _PRIMARY_CODE_MASK: Final = 0xFF
+# The pipeline version of every source stored before migration 025 (and of a caller that sets none).
+LEGACY_PIPELINE_VERSION: Final = "legacy"
 _SOURCE_COLUMNS: Final = "id, title, format, level, loaded_at, sections, characters"
 # The sections to (re-)embed, oldest first: no vector, or a vector of another model; a section the
 # configured model refused as too long (D-10) is not offered to it again.
@@ -96,15 +99,31 @@ class NewSource:
     channel: DocumentChannel
     loaded_at: str
     loaded_by_entity_id: int | None
+    pipeline_version: str = LEGACY_PIPELINE_VERSION
 
 
 @dataclass(frozen=True)
 class NewSection:
-    """One section to insert, at its position; its ``repr`` never shows the text."""
+    """One section to insert, at its position; its ``repr`` never shows the text.
+
+    Attributes:
+        position: Its place in the source, from 0.
+        heading: Its heading path (may be empty).
+        body: Its text.
+        page_from: The first page it came from, or ``None`` (Markdown, text, camera).
+        page_to: The last page it came from; set exactly when ``page_from`` is.
+        ocr_confidence: The lowest OCR line confidence of its text (0 to 1), or ``None`` when no
+            OCR read it.
+        language: ``es``, ``en`` or ``pt``, or ``None`` when unknown.
+    """
 
     position: int
     heading: str = field(repr=False)
     body: str = field(repr=False)
+    page_from: int | None = None
+    page_to: int | None = None
+    ocr_confidence: float | None = None
+    language: str | None = None
 
 
 @dataclass(frozen=True)
@@ -130,6 +149,10 @@ class DocumentSection:
     title: str = field(repr=False)
     heading: str = field(repr=False)
     body: str = field(repr=False)
+    page_from: int | None = None
+    page_to: int | None = None
+    ocr_confidence: float | None = None
+    language: str | None = None
 
 
 @dataclass(frozen=True)
@@ -159,6 +182,14 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def _lexical_body(body: str) -> str:
+    """The text the word index reads for a section: today the body as it is.
+
+    The one place the derivation lives, so the fold of Plan 0092 Task 9 replaces a single call.
+    """
+    return body
+
+
 def _marks(prefix: str, values: Sequence[object]) -> tuple[str, dict[str, object]]:
     """Named placeholders for an ``IN (…)`` list and their parameters."""
     names = [f"{prefix}{index}" for index in range(len(values))]
@@ -184,8 +215,8 @@ async def insert_source(
     try:
         cursor = await conn.execute(
             "INSERT INTO document_sources (owner_entity_id, title, file_sha256, format, level, "
-            "channel, loaded_at, loaded_by_entity_id, sections, characters) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "channel, loaded_at, loaded_by_entity_id, sections, characters, pipeline_version) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 source.owner_entity_id,
                 source.title,
@@ -197,6 +228,7 @@ async def insert_source(
                 source.loaded_by_entity_id,
                 len(sections),
                 sum(len(section.body) for section in sections),
+                source.pipeline_version,
             ),
         )
     except sqlite3.IntegrityError as exc:
@@ -206,9 +238,24 @@ async def insert_source(
     source_id = int(cursor.lastrowid or 0)
     await cursor.close()
     await conn.executemany(
-        "INSERT INTO document_sections (source_id, position, heading, body, body_sha256) "
-        "VALUES (?, ?, ?, ?, ?)",
-        [(source_id, s.position, s.heading, s.body, _sha256(s.body)) for s in sections],
+        "INSERT INTO document_sections (source_id, position, heading, body, body_sha256, "
+        "lexical_body, page_from, page_to, ocr_confidence, language) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                source_id,
+                s.position,
+                s.heading,
+                s.body,
+                _sha256(s.body),
+                _lexical_body(s.body),
+                s.page_from,
+                s.page_to,
+                s.ocr_confidence,
+                s.language,
+            )
+            for s in sections
+        ],
     )
     return source_id
 
@@ -380,7 +427,8 @@ async def sections_by_id(
     id_marks, id_params = _marks("id", list(ids))
     level_marks, level_params = _marks("level", sorted(levels))
     cursor = await db.get_conn().execute(
-        "SELECT c.id, c.source_id, c.position, s.title, c.heading, c.body "  # noqa: S608
+        "SELECT c.id, c.source_id, c.position, s.title, c.heading, c.body, "  # noqa: S608
+        "c.page_from, c.page_to, c.ocr_confidence, c.language "
         "FROM document_sections c JOIN document_sources s ON s.id = c.source_id "
         f"WHERE c.id IN ({id_marks}) AND s.owner_entity_id = :owner "
         f"AND s.level IN ({level_marks})",
@@ -396,6 +444,10 @@ async def sections_by_id(
             title=str(r[3]),
             heading=str(r[4]),
             body=str(r[5]),
+            page_from=None if r[6] is None else int(r[6]),
+            page_to=None if r[7] is None else int(r[7]),
+            ocr_confidence=None if r[8] is None else float(r[8]),
+            language=None if r[9] is None else str(r[9]),
         )
         for r in rows
     }
