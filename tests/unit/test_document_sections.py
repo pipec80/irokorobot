@@ -95,7 +95,17 @@ def test_a_csv_a_photo_and_a_recording_are_cut_by_page(stored: str) -> None:
 def test_a_long_pdf_may_hold_up_to_4000_sections() -> None:
     """Pipec, 2026-11-30: a 750-page scan gives about 2,250 sections; it must not be thrown
     away after its OCR. Every other format keeps 2,000."""
-    pages = tuple(f"zzpagina {n}" for n in range(4000))
+
+    def word(n: int) -> str:
+        """Base-26 letters of *n*: unique per page and with no digit for the cleaner to mask."""
+        letters = ""
+        while True:
+            n, rest = divmod(n, 26)
+            letters = chr(ord("a") + rest) + letters
+            if n == 0:
+                return letters
+
+    pages = tuple(f"zzpagina {word(n)}" for n in range(4000))
 
     assert len(cut_sections(ExtractedText(format="pdf", pages=pages), max_chars=1200)) == 4000
     with pytest.raises(DocumentRefusedError):

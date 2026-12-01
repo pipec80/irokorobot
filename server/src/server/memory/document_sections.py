@@ -13,6 +13,7 @@ from dataclasses import dataclass, field, replace
 import re
 from typing import TYPE_CHECKING, Final
 
+from server.memory.document_clean import clean_document
 from server.memory.document_extract import DocumentRefusedError
 from server.memory.document_store import NewSection
 
@@ -164,7 +165,7 @@ def _blocks(text: ExtractedText) -> Iterator[_Block]:
             for page in text.pages:
                 yield from _markdown_text_blocks(page)
         case "pdf":
-            pages = zip(text.pages, text.confidences, strict=True)
+            pages = zip(clean_document(text).pages, text.confidences, strict=True)
             for number, (page, confidence) in enumerate(pages, start=1):
                 yield _Block("", page, number, confidence)
         case "image":
