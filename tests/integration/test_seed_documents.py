@@ -114,6 +114,10 @@ async def test_the_apply_stores_them_in_the_commissioning_transaction(
             {"manual.md": _MANUAL},
         ),
         ('[[document]]\nfile = "wifi.txt"\ntitle = "Wifi"\n', {"wifi.txt": "clave: zorro4821"}),
+        (  # a secret only the whole text shows: no section and no boundary window holds it
+            '[[document]]\nfile = "wifi.txt"\ntitle = "Wifi"\n',
+            {"wifi.txt": "zzreceta.\n\nla clave\n\ndel\n\nwifi es Zorro4821\n\nzzhorno."},
+        ),
         ('[[document]]\nfile = "../fuera.md"\ntitle = "Fuera"\n', {}),
     ],
 )
@@ -286,3 +290,58 @@ async def test_the_alta_shows_a_long_reading_as_it_goes(
     assert await _command(seed, terminal) == 0
 
     assert "Leyendo… página 2 de 2" in terminal.text
+
+
+_FLAGGED = "zzreceta tibia.\n\nLa clave del wifi: zorro4821.\n\nzzhorno a doscientos grados.\n"
+
+
+async def test_a_flagged_section_is_dropped_and_the_report_shows_before_si(
+    prepared: Path, tmp_path: Path
+) -> None:
+    """Plan 0092 Task 11: the alta drops the section with a code, not the document, and says so."""
+    seed = _alta(
+        tmp_path,
+        '[[document]]\nfile = "receta.txt"\ntitle = "Receta zzcanaria"\n',
+        {"receta.txt": _FLAGGED},
+    )
+    dry = _Terminal()
+
+    assert await _command(seed, dry) == 0  # a dry run asks nothing: the report is shown before SI
+
+    assert "Receta zzcanaria: txt, normal, 2 secciones" in dry.text
+    assert any(
+        line.strip() == "Quité 1 sección porque tenía una clave o un código." for line in dry.lines
+    )
+    assert "Líneas repetidas quitadas: 0." in dry.text
+    assert any(line.strip().startswith("Lectura: ") for line in dry.lines)
+    assert "zorro4821" not in dry.text
+    assert await _count("document_sections") == 0
+
+    applied = _Terminal("SI")
+    assert await _command(seed, applied, apply=True, commissioning=_details()) == 0
+    assert await _count("document_sections") == 2
+
+
+async def test_the_report_counts_the_pages_of_a_scan(
+    prepared: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed = _alta(
+        tmp_path,
+        '[[document]]\nfile = "escaneado.pdf"\ntitle = "Escaneado zzcanario"\n',
+        {"escaneado.pdf": "%PDF-1.7 zz"},
+    )
+    script = (
+        "import sys, json\n"
+        "pages = [('zzpagina uno', None), ('zzpagina dos', 0.30), ('zzpagina tres', 1.0), ('', None)]\n"
+        "sys.stdout.write(json.dumps([{'text': t, 'confidence': c} for t, c in pages]))\n"
+    )
+
+    def child(_path: Path, _stored: str, _token: str) -> Sequence[str]:
+        return [sys.executable, "-c", script]
+
+    monkeypatch.setattr(document_extract, "_child_command", child)
+    terminal = _Terminal()
+
+    assert await _command(seed, terminal) == 0
+
+    assert "Páginas: 1 con texto, 2 leídas por OCR, 1 vacía, 1 dudosa." in terminal.text
