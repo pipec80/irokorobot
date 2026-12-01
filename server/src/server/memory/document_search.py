@@ -11,12 +11,15 @@ its own thresholds, calibrated on the document bench (D-13). Nothing here logs a
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass
 import logging
 from typing import TYPE_CHECKING, Final
 
 from server.cognition.recall_cues import content_words
 from server.llm_transport import ollama_embed
+from server.memory.document_language import Language, detect_language
+from server.memory.document_lexical import fold_lexical, unit_keys
 from server.memory.document_store import (
     DocumentHit,
     DocumentSearch,
@@ -29,6 +32,7 @@ from server.memory.document_store import (
     sections_by_id,
 )
 from server.memory.retrieval import (
+    RRF_K,
     Gate,
     GateSignals,
     capped,
@@ -37,9 +41,10 @@ from server.memory.retrieval import (
     gate_near_or_named,
 )
 from server.settings import settings
+from server.text_keys import normalize_spanish
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
     from datetime import datetime
 
     import httpx
@@ -67,6 +72,43 @@ class _Scope:
     owner: int
     levels: frozenset[DocumentLevel]
     sources: Sequence[int] | None
+    #: The question's language, the tie-breaker among equal hits; ``None`` is no preference.
+    language: Language | None = None
+
+
+def _holds(section: DocumentSection, words: frozenset[str]) -> bool:
+    """Whether the section holds every specific word, as written or as its folded key.
+
+    «500 mg» in the question then reaches a section that says «500mg», and the other way round.
+    A word folds to a key of one or more words («500mg» to «500 mg»); a key of several words
+    must stand together in the folded text, so «250 mg … 500 ml» does not hold «500mg».
+    """
+    text = f"{section.heading} {section.body}"
+    folded = fold_lexical(text)
+    tokens = normalize_spanish(folded).split()
+    return all(
+        covers(text, frozenset([word])) or _key_stands(tokens, folded, word) for word in words
+    )
+
+
+def _key_stands(tokens: list[str], folded: str, word: str) -> bool:
+    """Whether the key of *word* is in the folded text, together when it has several words."""
+    key = fold_lexical(word).split()
+    if len(key) == 1:
+        return covers(folded, frozenset(key))
+    return any(tokens[start : start + len(key)] == key for start in range(len(tokens)))
+
+
+def _terms(query: str) -> tuple[str, ...]:
+    """The words the index is asked for: the question folded, its unit keys, then as written.
+
+    The stored text is folded («diez minutos» is «10 min»), so the folded question and the keys
+    of its long unit words reach it; the question as written still reaches what is not folded
+    (a heading, or a unit word with no number). The index query is an ``OR``, so more terms
+    only add candidates, which the gate then judges.
+    """
+    together = " ".join([fold_lexical(query), *unit_keys(query), query])
+    return content_words(together)[:_MAX_TERMS]
 
 
 def production_document_gate() -> Gate:
@@ -115,6 +157,32 @@ async def _vector_side(
     return vector, ranked
 
 
+def _language_first_among_ties(
+    order: list[int],
+    lexical: Sequence[int],
+    vector: Sequence[int],
+    signals: Mapping[int, GateSignals],
+    gate: Gate,
+    languages: Mapping[int, str | None],
+    wanted: Language,
+) -> list[int]:
+    """Reorder *order* so that, among hits of the same fused score, the *wanted* language leads.
+
+    The score is the Reciprocal Rank Fusion one, rebuilt from the two qualifying rankings that
+    ``gate_and_fuse`` yields on their own; a hit never moves past one of a better score, and none
+    is dropped. Equal scores of the same language keep the fusion's own tie rule (higher id).
+    """
+    score: defaultdict[int, float] = defaultdict(float)
+    for ranking in (
+        gate_and_fuse(lexical, [], signals, gate)[0],
+        gate_and_fuse([], vector, signals, gate)[0],
+    ):
+        for rank, section_id in enumerate(ranking, start=1):
+            # The same arithmetic as ``retrieval.rrf``, whose scores are not returned.
+            score[section_id] += 1.0 / (RRF_K + rank)
+    return sorted(order, key=lambda i: (-score[i], languages[i] != wanted, -i))
+
+
 async def _gated(
     cue: DocumentCue,
     lexical: Sequence[int],
@@ -135,7 +203,7 @@ async def _gated(
         s.id: GateSignals(
             distance=distances.get(s.id),
             by_words=s.id in words,
-            covers_specific=covers(f"{s.heading} {s.body}", cue.specific),
+            covers_specific=_holds(s, cue.specific),
             has_specific=bool(cue.specific),
         )
         for s in sections
@@ -143,6 +211,16 @@ async def _gated(
     order, rejected = gate_and_fuse(
         lexical, [section_id for section_id, _ in ranked], signals, gate
     )
+    if scope.language is not None:
+        order = _language_first_among_ties(
+            order,
+            lexical,
+            [section_id for section_id, _ in ranked],
+            signals,
+            gate,
+            {s.id: s.language for s in sections},
+            scope.language,
+        )
     by_id = {s.id: s for s in sections}
     return [(by_id[section_id], distances.get(section_id)) for section_id in order], rejected
 
@@ -183,8 +261,13 @@ async def search_documents(
         sources = await _sources_named(owner_entity_id, cue, levels)
         if not sources:
             return DocumentSearch(scope_found=False, hits=())
-    scope = _Scope(owner=owner_entity_id, levels=levels, sources=sources)
-    terms = content_words(cue.query)[:_MAX_TERMS]
+    scope = _Scope(
+        owner=owner_entity_id,
+        levels=levels,
+        sources=sources,
+        language=detect_language(cue.query),
+    )
+    terms = _terms(cue.query)
     lexical = await section_lexical_hits(
         owner_entity_id=owner_entity_id,
         terms=terms,

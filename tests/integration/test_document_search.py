@@ -221,6 +221,155 @@ async def test_with_the_model_down_an_exact_code_still_qualifies(owner: int) -> 
     assert len(found.hits) == 1
 
 
+_SPANISH_ASKS = "Según mis documentos, ¿qué dice el zzfiltro?"
+_ENGLISH_ASKS = "Según mis documentos, ¿qué dice sobre the zzfiltro of the unit?"
+
+
+async def _tied_pair(owner: int) -> tuple[int, int]:
+    """A Spanish section found by words alone and an English one found by meaning alone.
+
+    Each ranks first on its own side, so their fused scores are equal; without a preference the
+    higher id (the English one) wins the tie.
+    """
+    spanish, english = await _document(
+        owner,
+        "Manual trilingue",
+        [
+            ("El zzfiltro de la unidad se limpia con agua", 0.35),
+            ("Clean the filter of the unit with water", 0.10),
+        ],
+    )
+    return spanish, english
+
+
+async def test_a_spanish_question_prefers_the_spanish_section_among_equal_hits(
+    owner: int,
+) -> None:
+    spanish, english = await _tied_pair(owner)
+
+    found = await _search(owner, _SPANISH_ASKS)
+
+    assert [hit.section.id for hit in found.hits] == [spanish, english]
+
+
+async def test_an_english_question_prefers_the_english_section_among_equal_hits(
+    owner: int,
+) -> None:
+    spanish, english = await _tied_pair(owner)
+
+    found = await _search(owner, _ENGLISH_ASKS)
+
+    assert [hit.section.id for hit in found.hits] == [english, spanish]
+
+
+async def test_a_question_with_no_language_keeps_the_old_order_of_ties(owner: int) -> None:
+    spanish, english = await _tied_pair(owner)
+
+    found = await _search(owner, "Según mis documentos, ¿qué dice zzfiltro?")
+
+    assert [hit.section.id for hit in found.hits] == [english, spanish]
+
+
+async def test_the_language_never_outranks_a_better_score(owner: int) -> None:
+    spanish, english = await _tied_pair(owner)
+    (best,) = await _document(
+        owner, "Otro manual", [("The zzfiltro of the unit is washable", 0.05)]
+    )
+
+    found = await _search(owner, _SPANISH_ASKS)
+
+    assert [hit.section.id for hit in found.hits] == [best, spanish, english]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Según mis documentos, ¿qué dice sobre quinientos miligramos?",
+        "Según mis documentos, ¿qué dice sobre 500 mg?",
+        "Según mis documentos, ¿qué dice sobre 500mg c/8 h?",
+        "Según mis documentos, ¿qué dice sobre quinientos miligramos cada ocho horas?",
+    ],
+)
+async def test_a_dose_question_finds_the_section_however_the_dose_is_written(
+    owner: int, message: str
+) -> None:
+    (section, _) = await _document(
+        owner,
+        "Receta canaria",
+        [("Tome Canarina 500mg c/8h con agua", 0.35), ("zzotro asunto", 0.60)],
+    )
+
+    found = await _search(owner, message)
+
+    assert [hit.section.id for hit in found.hits] == [section]
+
+
+@pytest.mark.parametrize(
+    "body, message",
+    [
+        ("Hervir durante diez minutos", "Según mis documentos, ¿qué dice sobre cuántos minutos?"),
+        ("Hervir durante 10 min", "Según mis documentos, ¿qué dice sobre cuántos minutos?"),
+        ("Añadir dos litros de agua", "Según mis documentos, ¿qué dice sobre cuántos litros?"),
+        ("La batería tarda 4 horas", "Según mis documentos, ¿qué dice sobre cuántas horas?"),
+        ("Tome quinientos miligramos", "Según mis documentos, ¿qué dice sobre los miligramos?"),
+    ],
+)
+async def test_a_question_of_only_a_unit_word_finds_the_body_that_holds_the_unit(
+    owner: int, body: str, message: str
+) -> None:
+    (section, _) = await _document(
+        owner, "Receta canaria", [(body, 0.35), ("zzotro asunto distinto", 0.60)]
+    )
+
+    found = await _search(owner, message)
+
+    assert [hit.section.id for hit in found.hits] == [section]
+
+
+async def test_a_heading_that_names_the_unit_is_still_found_by_the_unit_word(owner: int) -> None:
+    source = NewSource(
+        owner_entity_id=owner,
+        title="Receta canaria",
+        file_sha256=hashlib.sha256(b"heading").hexdigest(),
+        format="md",
+        level="normal",
+        channel="admin_local",
+        loaded_at=_NOW_ISO,
+        loaded_by_entity_id=owner,
+    )
+    async with db.transaction() as conn:
+        source_id = await document_store.insert_source(
+            conn,
+            source=source,
+            sections=[NewSection(0, "Tiempo en minutos", "Revuelva con calma")],
+        )
+    cursor = await db.get_conn().execute(
+        "SELECT id FROM document_sections WHERE source_id = ?", (source_id,)
+    )
+    (row,) = await cursor.fetchall()
+    await cursor.close()
+    await document_store.store_section_vector(int(row[0]), _at(0.35), model="canary-embed")
+
+    found = await _search(owner, "Según mis documentos, ¿qué dice sobre los minutos?")
+
+    assert [hit.section.id for hit in found.hits] == [int(row[0])]
+
+
+async def test_a_glued_quantity_must_be_found_as_one_key_not_as_two_scattered_words(
+    owner: int,
+) -> None:
+    scattered, together = await _document(
+        owner,
+        "Receta canaria",
+        [("Canarina 250 mg de A y 500 ml de B", 0.35), ("Canarina 500mg de A", 0.35)],
+    )
+
+    found = await _search(owner, "Según mis documentos, ¿qué dice sobre Canarina 500mg?")
+
+    assert [hit.section.id for hit in found.hits] == [together]
+    assert scattered not in [hit.section.id for hit in found.hits]
+
+
 async def test_the_delivery_filter_holds_when_a_source_goes_between_search_and_read(
     owner: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:

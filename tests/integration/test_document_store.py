@@ -192,23 +192,61 @@ async def test_a_section_carries_its_pages_confidence_and_language(
     ]
 
 
-async def test_the_word_index_reads_the_lexical_body_which_is_the_body_for_now(
+async def test_the_word_index_reads_the_folded_lexical_body_and_the_body_stays(
     owners: tuple[int, int],
 ) -> None:
     owner, _ = owners
-    source = await _load(owner, "Manual canario", ["zzfiltro uno"])
+    body = "Zzcanarina quinientos miligramos c/8h"
+    source = await _load(owner, "Manual canario", [body])
     (section,) = await _section_ids(source)
     cursor = await db.get_conn().execute(
-        "SELECT lexical_body = body FROM document_sections WHERE id = ?", (section,)
+        "SELECT body, lexical_body FROM document_sections WHERE id = ?", (section,)
     )
     row = await cursor.fetchone()
     await cursor.close()
 
     assert row is not None
-    assert row[0] == 1
-    assert await document_store.section_lexical_hits(
-        owner_entity_id=owner, terms=["zzfiltro"], levels=_NORMAL, source_ids=None, limit=5
-    ) == [section]
+    assert row[0] == body
+    assert row[1] == "Zzcanarina 500 mg cada 8 h"
+    for term in ("500", "mg", "zzcanarina"):
+        assert await document_store.section_lexical_hits(
+            owner_entity_id=owner, terms=[term], levels=_NORMAL, source_ids=None, limit=5
+        ) == [section]
+    assert not await document_store.section_lexical_hits(
+        owner_entity_id=owner, terms=["quinientos"], levels=_NORMAL, source_ids=None, limit=5
+    )
+
+
+async def test_the_store_marks_each_section_with_its_language(owners: tuple[int, int]) -> None:
+    owner, _ = owners
+    bodies = [
+        "Vacíe el depósito de polvo cuando esté lleno y limpie los filtros.",
+        "Empty the dust bin when it is full and clean the filters of the unit.",
+        "Esvazie o depósito de pó quando estiver cheio e limpe os filtros da unidade.",
+        "zzcanario qqfiltro",
+    ]
+    source = await _load(owner, "Manual trilingue", bodies)
+
+    found = await document_store.sections_by_id(
+        await _section_ids(source), owner_entity_id=owner, levels=_NORMAL
+    )
+
+    assert [s.language for s in found] == ["es", "en", "pt", None]
+
+
+async def test_a_language_given_by_the_caller_is_kept(owners: tuple[int, int]) -> None:
+    owner, _ = owners
+    sections = [NewSection(position=0, heading="", body="Empty the dust bin.", language="pt")]
+    async with db.transaction() as conn:
+        source = await document_store.insert_source(
+            conn, source=_new(owner, "Manual canario"), sections=sections
+        )
+
+    (found,) = await document_store.sections_by_id(
+        await _section_ids(source), owner_entity_id=owner, levels=_NORMAL
+    )
+
+    assert found.language == "pt"
 
 
 @pytest.mark.parametrize("version, expected", [(None, "legacy"), ("p-test-1", "p-test-1")])

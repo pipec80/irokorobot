@@ -17,6 +17,8 @@ import sqlite_vec
 
 from server import db
 from server.exceptions import BrainMemoryError
+from server.memory.document_language import detect_language
+from server.memory.document_lexical import fold_lexical
 from server.memory.embeddings import EMBEDDING_DIM
 from server.memory.export_model import StoredRows, fetch_count, fetch_stored_rows
 from server.memory.recall_store import count_rows
@@ -114,7 +116,8 @@ class NewSection:
         page_to: The last page it came from; set exactly when ``page_from`` is.
         ocr_confidence: The lowest OCR line confidence of its text (0 to 1), or ``None`` when no
             OCR read it.
-        language: ``es``, ``en`` or ``pt``, or ``None`` when unknown.
+        language: ``es``, ``en`` or ``pt``, or ``None`` to let the store detect it from the body
+            (``detect_language``); it stays ``None`` when the body shows no language.
     """
 
     position: int
@@ -182,14 +185,6 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def _lexical_body(body: str) -> str:
-    """The text the word index reads for a section: today the body as it is.
-
-    The one place the derivation lives, so the fold of Plan 0092 Task 9 replaces a single call.
-    """
-    return body
-
-
 def _marks(prefix: str, values: Sequence[object]) -> tuple[str, dict[str, object]]:
     """Named placeholders for an ``IN (…)`` list and their parameters."""
     names = [f"{prefix}{index}" for index in range(len(values))]
@@ -248,11 +243,11 @@ async def insert_source(
                 s.heading,
                 s.body,
                 _sha256(s.body),
-                _lexical_body(s.body),
+                fold_lexical(s.body),
                 s.page_from,
                 s.page_to,
                 s.ocr_confidence,
-                s.language,
+                s.language or detect_language(s.body),
             )
             for s in sections
         ],
