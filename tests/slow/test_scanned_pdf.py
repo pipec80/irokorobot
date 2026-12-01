@@ -56,5 +56,7 @@ def test_the_real_ocr_reads_both_pages_of_a_scanned_pdf(tmp_path: Path) -> None:
     assert "12345" in first
     assert "QQLAVAQQ" in second
     assert "67890" in second
+    assert len(extracted.confidences) == len(_PAGES)
+    assert all(c is not None and 0.0 <= c <= 1.0 for c in extracted.confidences)
     assert told[0] == (0, 2)
     assert told[-1] == (2, 2)

@@ -27,6 +27,8 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.unit
 
 _CANARY = ["Garantía qqlavaqq", "hasta 2027"]
+_SCORES = [0.93, 0.71]
+_PAGE = ("\n".join(_CANARY), min(_SCORES))
 _PIXEL_CAP = 40_000_000
 
 
@@ -39,14 +41,14 @@ def _restore_process_limits(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def seen(monkeypatch: pytest.MonkeyPatch) -> list[np.ndarray]:
-    """A fake engine: every frame it is given is kept, and it reads the canary lines."""
+    """A fake engine: every frame it is given is kept, and it reads the canary lines, scored."""
     frames: list[np.ndarray] = []
 
-    def fake(frame: np.ndarray) -> list[str]:
+    def fake(frame: np.ndarray) -> list[tuple[str, float]]:
         frames.append(frame)
-        return list(_CANARY)
+        return list(zip(_CANARY, _SCORES, strict=True))
 
-    monkeypatch.setattr(ocr_reader, "_read_lines", fake)
+    monkeypatch.setattr(ocr_reader, "_read_scored_lines", fake)
     return frames
 
 
@@ -78,7 +80,8 @@ def test_a_canary_photo_gives_the_engine_lines_as_one_page(
 ) -> None:
     pages = image_pages(_png(tmp_path / "card.png"))
 
-    assert pages == ("\n".join(_CANARY),)
+    # One page: its text and the lowest line score the OCR gave (Plan 0092 Task 7).
+    assert pages == (_PAGE,)
     (frame,) = seen
     assert frame.shape == (60, 120, 3)  # colour, as decoded
 
@@ -119,7 +122,7 @@ def test_an_image_at_the_cap_is_read(
 ) -> None:
     monkeypatch.setattr(document_image, "_MAX_PIXELS", 60 * 120)
 
-    assert image_pages(_png(tmp_path / "card.png")) == ("\n".join(_CANARY),)
+    assert image_pages(_png(tmp_path / "card.png")) == (_PAGE,)
 
 
 def test_an_undecodable_jpg_is_unreadable(tmp_path: Path, seen: list[np.ndarray]) -> None:
@@ -159,12 +162,14 @@ def test_an_image_holding_a_qr_code_is_read_not_refused(
     photo = tmp_path / "warranty.png"
     photo.write_bytes(bytes(encoded))
 
-    assert image_pages(photo) == ("\n".join(_CANARY),)
+    assert image_pages(photo) == (_PAGE,)
     assert len(seen) == 1
 
 
 def test_nothing_read_is_no_text_in_image(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(ocr_reader, "_read_lines", lambda _frame: ["  ", "单车"])
+    monkeypatch.setattr(
+        ocr_reader, "_read_scored_lines", lambda _frame: [("  ", 0.9), ("单车", 0.9)]
+    )
 
     with pytest.raises(DocumentRefusedError) as refused:
         image_pages(_png(tmp_path / "blank.png"))

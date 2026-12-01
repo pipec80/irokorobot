@@ -65,13 +65,17 @@ def _feed(monkeypatch: pytest.MonkeyPatch, frames: list[np.ndarray]) -> list[int
 
 
 def _read_with(monkeypatch: pytest.MonkeyPatch, answers: list[list[str]]) -> list[np.ndarray]:
-    """Make the OCR answer *answers* in turn; returns the frames it was asked to read."""
-    asked: list[np.ndarray] = []
-    queue: Iterator[list[str]] = iter(answers)
+    """Make the OCR answer *answers* in turn; returns the frames it was asked to read.
 
-    def ocr(frame: np.ndarray) -> list[str]:
+    The nth answer is read with a confidence of 0.9 - 0.1 * n (none when it has no line).
+    """
+    asked: list[np.ndarray] = []
+    queue: Iterator[tuple[int, list[str]]] = iter(enumerate(answers))
+
+    def ocr(frame: np.ndarray) -> tuple[str, float | None]:
         asked.append(frame)
-        return next(queue)
+        turn, lines = next(queue)
+        return "\n".join(lines), (round(0.9 - 0.1 * turn, 1) if lines else None)
 
     monkeypatch.setattr(document_scanned, "_ocr", ocr)
     return asked
@@ -249,14 +253,28 @@ def test_a_mixed_pdf_reads_each_page_from_its_text_layer_or_the_ocr(
     )
 
     assert len(pages) == 6
-    assert "cada ocho horas" in pages[1]
-    assert pages[3] == "zzcuatro\nlinea"
-    assert pages[4] == "zzcinco"
-    assert pages[5] == pages[0] != ""
+    assert "cada ocho horas" in pages[1][0]
+    assert pages[3] == ("zzcuatro\nlinea", 0.9)
+    assert pages[4] == ("zzcinco", 0.8)
+    assert pages[5] == pages[0] != ("", None)
     assert len(asked) == 2  # only the two image-only pages reach the OCR
+    # A text layer has no OCR confidence; the OCR's pages carry theirs.
+    assert [confidence for _text, confidence in pages] == [None, None, None, 0.9, 0.8, None]
     # Progress after every page, typed or scanned.
     assert told[0] == (0, 6)
     assert told[1:] == [(done, 6) for done in range(1, 7)]
+
+
+def test_a_blank_page_has_no_confidence_and_a_page_with_no_line_neither(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _feed(monkeypatch, [_white(), _inked(), _inked()])
+    _read_with(monkeypatch, [[], ["zzcanaryzz"]])
+
+    with document_scanned.ScannedPages(_blank_pdf(tmp_path / "tres.pdf", 3)) as scanned:
+        read = [scanned.read(index) for index in range(3)]
+
+    assert read == [("", None), ("", None), ("zzcanaryzz", 0.8)]
 
 
 def test_a_pdf_over_one_thousand_pages_is_refused_before_any_page_is_read(

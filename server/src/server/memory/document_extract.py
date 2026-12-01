@@ -11,7 +11,9 @@ deadline per page or minute instead, bounded as a whole by their page or minute 
 decision 4). Every refusal carries a closed Spanish reason for the person at the terminal;
 nothing here logs a text.
 
-The child's protocol: the pages' text as JSON on stdout; on stderr, ``<token> progress <done>
+The child's protocol: the pages as JSON on stdout, a list of exactly ``{"text": <str>,
+"confidence": <null or a number from 0 to 1>}`` objects (the confidence is the lowest OCR line
+score of the page, null where no OCR read it); anything else is refused as unreadable. On stderr, ``<token> progress <done>
 <total>`` lines as it goes (pages, or minutes of a recording) and, on a refusal, ``<token>
 refused <reason>`` and the exit code ``_EXIT_REFUSED``. The token is random for each run, so a
 line a parser library prints (which may carry a file's words) can never pass for the protocol
@@ -60,6 +62,7 @@ __all__ = [
     "DocumentRefusedError",
     "ExtractedText",
     "Extractor",
+    "ReadPage",
     "extract_text",
     "progress_printer",
 ]
@@ -80,6 +83,9 @@ _KEPT_CONTROLS: Final = frozenset("\n\t")
 _EXIT_REFUSED: Final = 6
 _PROGRESS: Final = "progress"
 _REFUSED: Final = "refused"
+# The two keys of each page the child writes on stdout, and no other.
+_TEXT_KEY: Final = "text"
+_CONFIDENCE_KEY: Final = "confidence"
 # The child's output read at most: far above a 1,000-page text, far below the laptop's memory.
 _MAX_CHILD_OUTPUT: Final = 64_000_000
 _MAX_LINE: Final = 4096
@@ -89,12 +95,32 @@ _MINUTES: Final = frozenset({"audio", "video"})
 _READ_CHUNK: Final = 65_536
 
 
+#: One page as the child reads it: its text and the lowest OCR line score (0 to 1), or ``None``
+#: when no OCR read it (a text layer, Markdown, text, Office, CSV, a recording).
+type ReadPage = tuple[str, float | None]
+
+
 @dataclass(frozen=True)
 class ExtractedText:
-    """The text of one file: one entry per page (a single one for Markdown and text)."""
+    """The text of one file: one entry per page (a single one for Markdown and text).
+
+    Attributes:
+        format: The stored format.
+        pages: The text of each page.
+        confidences: One per page, the lowest OCR line score of that page (0 to 1), or ``None``
+            where no OCR read it. Left out, every page has none.
+    """
 
     format: DocumentFileFormat
     pages: tuple[str, ...] = field(repr=False)
+    confidences: tuple[float | None, ...] = field(default=(), repr=False)
+
+    def __post_init__(self) -> None:
+        """Give every page no confidence when none were given; refuse a count that differs."""
+        if not self.confidences:
+            object.__setattr__(self, "confidences", (None,) * len(self.pages))
+        elif len(self.confidences) != len(self.pages):
+            raise ValueError("one confidence per page")
 
 
 type Extractor = Callable[[Path, FormatRule, Progress | None], ExtractedText]
@@ -261,13 +287,39 @@ def _follow(
     return run
 
 
-def _pages_of(output: bytes) -> list[str]:
+def _read_page(entry: object) -> ReadPage | None:
+    """*entry* as a page when it is exactly ``{"text": <str>, "confidence": <null or 0..1>}``."""
+    if not isinstance(entry, dict) or entry.keys() != {_TEXT_KEY, _CONFIDENCE_KEY}:
+        return None
+    text, confidence = entry[_TEXT_KEY], entry[_CONFIDENCE_KEY]
+    if not isinstance(text, str):
+        return None
+    if confidence is None:
+        return text, None
+    is_number = isinstance(confidence, int | float) and not isinstance(confidence, bool)
+    if is_number and 0 <= confidence <= 1:  # false for a NaN and an infinity
+        return text, float(confidence)
+    return None
+
+
+def _pages_of(output: bytes) -> list[ReadPage]:
+    """The child's pages from its JSON: a list of exactly ``{"text", "confidence"}`` objects.
+
+    Raises:
+        DocumentRefusedError: ``UNREADABLE`` for anything else; the child is never trusted.
+    """
     try:
-        pages = json.loads(output.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
+        entries = json.loads(output.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise DocumentRefusedError(UNREADABLE) from exc
-    if not isinstance(pages, list) or not all(isinstance(page, str) for page in pages):
+    if not isinstance(entries, list):
         raise DocumentRefusedError(UNREADABLE)
+    pages: list[ReadPage] = []
+    for entry in entries:
+        page = _read_page(entry)
+        if page is None:
+            raise DocumentRefusedError(UNREADABLE)
+        pages.append(page)
     return pages
 
 
@@ -292,7 +344,11 @@ def _in_child(path: Path, rule: FormatRule, progress: Progress | None) -> Extrac
     if child.returncode != 0 or len(output) > _MAX_CHILD_OUTPUT:
         raise DocumentRefusedError(UNREADABLE)
     pages = _pages_of(bytes(output))
-    return ExtractedText(format=rule.stored, pages=tuple(clean_text(p).strip() for p in pages))
+    return ExtractedText(
+        format=rule.stored,
+        pages=tuple(clean_text(text).strip() for text, _confidence in pages),
+        confidences=tuple(confidence for _text, confidence in pages),
+    )
 
 
 #: The closed table of formats: a lower-case extension to its extractor.
@@ -381,8 +437,15 @@ def _report(done: int, total: int) -> None:
     _tell_parent(f"{_PROGRESS} {done} {total}")
 
 
-def _pdf_pages(path: Path, progress: Progress) -> Sequence[str]:
+def _plain(texts: Sequence[str]) -> list[ReadPage]:
+    """Pages no OCR read: their text, and no confidence."""
+    return [(text, None) for text in texts]
+
+
+def _pdf_pages(path: Path, progress: Progress) -> Sequence[ReadPage]:
     """A PDF's pages, each from its text layer or else read by the OCR (ADR 0043 decision 1).
+
+    A text-layer page has no confidence; a page the OCR read has its lowest line score.
 
     The checks run in this order: encrypted; more than 1,000 pages; active content, always. Then
     each page keeps its text when it has any; a page with none is rendered and read by the OCR.
@@ -411,41 +474,42 @@ def _pdf_pages(path: Path, progress: Progress) -> Sequence[str]:
     progress(0, total)
     if holds_active_content(reader):
         raise DocumentRefusedError(ACTIVE)
-    texts: list[str] = []
+    pages: list[ReadPage] = []
     with ScannedPages(path) as scanned:
         for index, page in enumerate(reader.pages):
-            texts.append((page.extract_text() or "").strip() or scanned.text(index))
+            layer = (page.extract_text() or "").strip()
+            pages.append((layer, None) if layer else scanned.read(index))
             progress(index + 1, total)
-    if not any(texts):
+    if not any(text for text, _confidence in pages):
         raise DocumentRefusedError(NO_TEXT)
-    return texts
+    return pages
 
 
-def _office_pages(path: Path, _progress: Progress) -> Sequence[str]:
+def _office_pages(path: Path, _progress: Progress) -> Sequence[ReadPage]:
     from server.memory import document_office  # noqa: PLC0415 - only the child parses
 
     match path.suffix.lower():
         case ".docx":
-            return document_office.docx_pages(path)
+            return _plain(document_office.docx_pages(path))
         case ".xlsx":
-            return document_office.xlsx_pages(path)
+            return _plain(document_office.xlsx_pages(path))
         case _:
-            return document_office.csv_pages(path)
+            return _plain(document_office.csv_pages(path))
 
 
-def _image_pages(path: Path, _progress: Progress) -> Sequence[str]:
+def _image_pages(path: Path, _progress: Progress) -> Sequence[ReadPage]:
     from server.memory.document_image import image_pages  # noqa: PLC0415 - loads the OCR
 
     return image_pages(path)
 
 
-def _media_pages(path: Path, progress: Progress) -> Sequence[str]:
+def _media_pages(path: Path, progress: Progress) -> Sequence[ReadPage]:
     from server.memory.document_media import media_pages  # noqa: PLC0415 - loads Whisper
 
-    return media_pages(path, progress=progress)
+    return _plain(media_pages(path, progress=progress))
 
 
-type _ChildReader = Callable[[Path, Progress], Sequence[str]]
+type _ChildReader = Callable[[Path, Progress], Sequence[ReadPage]]
 
 #: What the child runs for each stored format.
 _CHILD_READERS: Final[Mapping[str, _ChildReader]] = {
@@ -473,7 +537,8 @@ def _child(argv: Sequence[str]) -> int:
     except DocumentRefusedError as exc:
         _tell_parent(f"{_REFUSED} {exc.reason}")
         return _EXIT_REFUSED
-    sys.stdout.buffer.write(json.dumps(list(pages)).encode("utf-8"))
+    entries = [{_TEXT_KEY: text, _CONFIDENCE_KEY: confidence} for text, confidence in pages]
+    sys.stdout.buffer.write(json.dumps(entries).encode("utf-8"))
     return 0
 
 

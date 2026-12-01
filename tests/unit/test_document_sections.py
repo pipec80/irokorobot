@@ -134,6 +134,69 @@ def test_a_pdf_is_cut_by_page() -> None:
     ]
 
 
+# --- pages and OCR confidence reach every section (Plan 0092 Task 7, ADR 0043 decision 2) ------
+
+
+def test_extracted_text_holds_one_confidence_per_page_none_by_default() -> None:
+    assert ExtractedText(format="pdf", pages=("zzuno", "zzdos")).confidences == (None, None)
+    with_scores = ExtractedText(format="pdf", pages=("zzuno", "zzdos"), confidences=(None, 0.5))
+    assert with_scores.confidences == (None, 0.5)
+    with pytest.raises(ValueError, match="one confidence per page"):
+        ExtractedText(format="pdf", pages=("zzuno", "zzdos"), confidences=(0.5,))
+
+
+def test_every_pdf_section_names_its_page_and_never_spans_two() -> None:
+    text = ExtractedText(
+        format="pdf",
+        pages=("zzpagina uno", "", "zzpagina tres\n\nzzotro párrafo"),
+        confidences=(None, None, 0.62),
+    )
+
+    sections = cut_sections(text, max_chars=SECTION_MAX_CHARS)
+
+    assert [(s.body, s.page_from, s.page_to, s.ocr_confidence) for s in sections] == [
+        ("zzpagina uno", 1, 1, None),
+        ("zzpagina tres\n\nzzotro párrafo", 3, 3, 0.62),
+    ]
+
+
+def test_a_long_pdf_page_cut_in_pieces_keeps_its_page_and_confidence_on_each() -> None:
+    sentence = "zzfrase canaria que se repite."
+    text = ExtractedText(
+        format="pdf",
+        pages=(" ".join([sentence] * 10), "zzsiguiente"),
+        confidences=(0.7, 0.9),
+    )
+
+    sections = cut_sections(text, max_chars=100)
+
+    assert len(sections) > 2
+    assert {(s.page_from, s.page_to, s.ocr_confidence) for s in sections[:-1]} == {(1, 1, 0.7)}
+    assert (sections[-1].page_from, sections[-1].page_to, sections[-1].ocr_confidence) == (
+        2,
+        2,
+        0.9,
+    )
+
+
+def test_a_photo_has_a_confidence_but_no_page() -> None:
+    text = ExtractedText(format="image", pages=("zzboleta qqlavaqq",), confidences=(0.81,))
+
+    (section,) = cut_sections(text, max_chars=SECTION_MAX_CHARS)
+
+    assert (section.page_from, section.page_to, section.ocr_confidence) == (None, None, 0.81)
+
+
+@pytest.mark.parametrize("stored", ["md", "txt", "docx", "xlsx", "csv", "audio", "video"])
+def test_the_other_formats_keep_no_page_and_no_confidence(stored: str) -> None:
+    text = ExtractedText(format=stored, pages=("## zzuno\nzzcuerpo",))  # type: ignore[arg-type]  # the parametrized literal
+
+    sections = cut_sections(text, max_chars=SECTION_MAX_CHARS)
+
+    assert sections
+    assert {(s.page_from, s.page_to, s.ocr_confidence) for s in sections} == {(None, None, None)}
+
+
 def test_no_section_exceeds_the_cap_and_no_word_is_lost() -> None:
     sentence = "zzfrase canaria que se repite muchas veces."
     long_paragraph = " ".join([sentence] * 80)

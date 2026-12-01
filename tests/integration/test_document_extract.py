@@ -155,7 +155,11 @@ def test_a_crashing_child_is_refused_with_its_reason(
 # --- the child's protocol: pages on stdout, progress and refusals on stderr (Plan 0091) ---------
 
 # A fake child receives the run's token as its first argument, as the real one gets `--token`.
-_SAY = "import sys, json, time\nT = sys.argv[1]\n"
+# ``P(*texts)`` is the pages as the child writes them: ``{"text", "confidence"}`` objects.
+_SAY = (
+    "import sys, json, time\nT = sys.argv[1]\n"
+    "P = lambda *texts: json.dumps([{'text': t, 'confidence': None} for t in texts])\n"
+)
 
 
 def _fake_child(monkeypatch: pytest.MonkeyPatch, script: str) -> list[str]:
@@ -194,7 +198,7 @@ def test_the_child_s_progress_reaches_the_caller_as_it_goes(
         "for done in range(4):\n"
         "    sys.stderr.write(f'{T} progress {done} 3\\n'); sys.stderr.flush()\n"
         "sys.stderr.write('a library warning that is ignored\\n')\n"
-        "sys.stdout.write(json.dumps(['uno', 'dos\\u200b', 'tres']))\n",
+        "sys.stdout.write(P('uno', 'dos\\u200b', 'tres'))\n",
     )
     seen: list[tuple[int, int]] = []
 
@@ -214,7 +218,7 @@ def test_a_pdf_is_not_bound_by_the_total_limit_once_the_child_reports_its_pages(
         monkeypatch,
         "sys.stderr.write(f'{T} progress 0 4\\n'); sys.stderr.flush()\n"
         "time.sleep(2)\n"
-        "sys.stdout.write(json.dumps(['zzcanaryzz']))\n",
+        "sys.stdout.write(P('zzcanaryzz'))\n",
     )
     monkeypatch.setattr(document_extract, "EXTRACT_TIMEOUT_S", 1.0)
     monkeypatch.setattr(settings, "document_unit_stall_s", 3.0)
@@ -231,7 +235,7 @@ def test_a_progress_line_without_the_run_s_token_buys_no_time(
         monkeypatch,
         "sys.stderr.write('progress 0 1000\\n'); sys.stderr.flush()\n"
         "time.sleep(3)\n"
-        "sys.stdout.write(json.dumps(['zzcanaryzz']))\n",
+        "sys.stdout.write(P('zzcanaryzz'))\n",
     )
     monkeypatch.setattr(document_extract, "EXTRACT_TIMEOUT_S", 1.0)
     monkeypatch.setattr(settings, "document_unit_stall_s", 1.0)
@@ -281,6 +285,63 @@ def test_a_child_s_reason_outside_the_closed_set_is_never_shown(
     with pytest.raises(DocumentRefusedError) as raised:
         extract_text(_FIXTURES / "guia-cuidados-rodilla.pdf")
     assert raised.value.reason == "No pude leer ese archivo."
+
+
+# --- the confidence of each page crosses the protocol, closed (Plan 0092 Task 7) ----------------
+
+
+def test_each_page_s_confidence_reaches_the_caller_with_its_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fake_child(
+        monkeypatch,
+        "sys.stdout.write(json.dumps([\n"
+        "    {'text': 'uno', 'confidence': 0.42},\n"
+        "    {'text': 'dos\\u200b', 'confidence': None},\n"
+        "    {'text': 'tres', 'confidence': 1},\n"
+        "    {'text': 'cuatro', 'confidence': 0.0},\n"
+        "]))\n",
+    )
+
+    extracted = extract_text(_FIXTURES / "guia-cuidados-rodilla.pdf")
+
+    assert extracted.pages == ("uno", "dos", "tres", "cuatro")
+    assert extracted.confidences == (0.42, None, 1, 0.0)
+
+
+def test_a_text_layer_pdf_has_no_confidence_on_any_page() -> None:
+    extracted = extract_text(_FIXTURES / "guia-cuidados-rodilla.pdf")
+
+    assert extracted.confidences == (None, None, None)
+
+
+_REFUSED_READING = "No pude leer ese archivo."
+_MALFORMED = [
+    ('["uno"]', "the old protocol, a bare list of texts"),
+    ('[{"text": "uno"}]', "no confidence key"),
+    ('[{"confidence": 0.5}]', "no text key"),
+    ('[{"text": "uno", "confidence": null, "extra": 1}]', "a key outside the closed set"),
+    ('[{"text": 1, "confidence": null}]', "a text that is not a string"),
+    ('[["uno", 0.5]]', "an entry that is not an object"),
+    ('{"text": "uno", "confidence": null}', "not a list"),
+    ('[{"text": "uno", "confidence": 1.5}]', "over one"),
+    ('[{"text": "uno", "confidence": -0.1}]', "under zero"),
+    ('[{"text": "uno", "confidence": "0.9"}]', "a string"),
+    ('[{"text": "uno", "confidence": true}]', "a boolean"),
+    ('[{"text": "uno", "confidence": NaN}]', "not a number"),
+    ('[{"text": "uno", "confidence": Infinity}]', "infinite"),
+]
+
+
+@pytest.mark.parametrize("payload, why", _MALFORMED, ids=[why for _p, why in _MALFORMED])
+def test_a_malformed_page_from_the_child_is_refused_never_trusted(
+    monkeypatch: pytest.MonkeyPatch, payload: str, why: str
+) -> None:
+    _fake_child(monkeypatch, f"sys.stdout.write({payload!r})\n")
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        extract_text(_FIXTURES / "guia-cuidados-rodilla.pdf")
+    assert raised.value.reason == _REFUSED_READING, why
 
 
 # --- the whole table (Plan 0091 Task 8) -------------------------------------------------------
@@ -561,7 +622,7 @@ def test_a_long_reading_that_reports_every_unit_in_time_is_never_cut(
         "for done in range(21):\n"
         "    sys.stderr.write(f'{T} progress {done} 20\\n'); sys.stderr.flush()\n"
         f"    time.sleep({_TICK})\n"
-        "sys.stdout.write(json.dumps(['zzcanaryzz']))\n",
+        "sys.stdout.write(P('zzcanaryzz'))\n",
     )
     _stall_at(monkeypatch, _STALL_S)
     monkeypatch.setattr(document_extract, "EXTRACT_TIMEOUT_S", 1.0)
@@ -584,7 +645,7 @@ def test_a_reading_that_stops_reporting_is_killed_at_the_deadline_of_a_unit(
         monkeypatch,
         "for done in range(4):\n"
         "    sys.stderr.write(f'{T} progress {done} 20\\n'); sys.stderr.flush()\n"
-        f"    time.sleep({_TICK})\n" + _SILENT + "sys.stdout.write(json.dumps(['zzcanaryzz']))\n",
+        f"    time.sleep({_TICK})\n" + _SILENT + "sys.stdout.write(P('zzcanaryzz'))\n",
     )
     _stall_at(monkeypatch, _STALL_S)
     seen: list[tuple[int, int]] = []
@@ -609,7 +670,7 @@ def test_a_child_that_repeats_a_report_without_advancing_buys_no_time(
         "for _ in range(80):\n"
         "    sys.stderr.write(f'{T} progress 1 20\\n'); sys.stderr.flush()\n"
         f"    time.sleep({_TICK})\n"
-        "sys.stdout.write(json.dumps(['zzcanaryzz']))\n",
+        "sys.stdout.write(P('zzcanaryzz'))\n",
     )
     _stall_at(monkeypatch, _STALL_S)
     started = time.monotonic()
@@ -624,7 +685,7 @@ def test_a_child_that_repeats_a_report_without_advancing_buys_no_time(
 def test_a_child_that_never_reports_its_first_unit_is_killed_at_the_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _fake_child(monkeypatch, _SILENT + "sys.stdout.write(json.dumps(['zz']))\n")
+    _fake_child(monkeypatch, _SILENT + "sys.stdout.write(P('zz'))\n")
     _stall_at(monkeypatch, _STALL_S)
     started = time.monotonic()
 
@@ -643,7 +704,7 @@ _LIAR = (
     "    {report}\n"
     "    sys.stderr.write(f'{{T}} progress {{done}} {{total}}\\n'); sys.stderr.flush()\n"
     f"    time.sleep({_TICK})\n"
-    "sys.stdout.write(json.dumps(['zzcanaryzz']))\n"
+    "sys.stdout.write(P('zzcanaryzz'))\n"
 )
 
 
@@ -696,7 +757,7 @@ def test_a_csv_keeps_its_total_limit_whatever_it_reports(
         "for done in range(21):\n"
         "    sys.stderr.write(f'{T} progress {done} 20\\n'); sys.stderr.flush()\n"
         "    time.sleep(0.15)\n"
-        "sys.stdout.write(json.dumps(['zzcanaryzz']))\n",
+        "sys.stdout.write(P('zzcanaryzz'))\n",
     )
     _stall_at(monkeypatch, 60.0)
     monkeypatch.setattr(document_extract, "EXTRACT_TIMEOUT_S", 1.0)

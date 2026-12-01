@@ -245,7 +245,10 @@ async def test_the_alta_loads_a_word_file_and_a_photo(
     def child(path: Path, stored: str, token: str) -> Sequence[str]:
         if stored != "image":
             return real(path, stored, token)
-        script = "import sys, json; sys.stdout.write(json.dumps(['zzboleta total 9990']))"
+        script = (
+            "import sys, json; "
+            "sys.stdout.write(json.dumps([{'text': 'zzboleta total 9990', 'confidence': 0.9}]))"
+        )
         return [sys.executable, "-c", script]
 
     monkeypatch.setattr(document_extract, "_child_command", child)
@@ -270,7 +273,8 @@ async def test_the_alta_shows_a_long_reading_as_it_goes(
         "import sys, json\nT = sys.argv[1]\n"
         "for done in range(3):\n"
         "    sys.stderr.write(f'{T} progress {done} 2\\n'); sys.stderr.flush()\n"
-        "sys.stdout.write(json.dumps(['zzpagina uno', 'zzpagina dos']))\n"
+        "sys.stdout.write(json.dumps([{'text': t, 'confidence': None}"
+        " for t in ('zzpagina uno', 'zzpagina dos')]))\n"
     )
 
     def child(_path: Path, _stored: str, token: str) -> Sequence[str]:

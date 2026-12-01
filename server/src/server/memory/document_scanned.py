@@ -1,8 +1,8 @@
 """A scanned page's text: rendered, then read by the OCR (Plan 0091 Task 6, Plan 0092 Task 5).
 
 A PDF page with no text layer is an image. ``pypdfium2`` renders it (200 DPI, never past 40
-megapixels) and the OCR (``server.vision.ocr_reader.ocr_lines``) reads it; a blank page is empty
-text without asking the OCR. Printed characters are all that is read: no code on a page is ever
+megapixels) and the OCR (``server.vision.ocr_reader.ocr_page``) reads it, giving the page's text
+and its lowest line score; a blank page is empty text without asking the OCR. Printed characters are all that is read: no code on a page is ever
 detected, decoded or followed (ADR 0042 decision 3, ADR 0043 decision 1). ``ScannedPages`` reads
 one page at a time, for the PDF read page by page (``document_extract``), and ``scanned_pages``
 reads a whole PDF that way. Run only inside the extraction's child process, which reports its
@@ -30,6 +30,8 @@ if TYPE_CHECKING:
     from types import TracebackType
 
     import pypdfium2 as pdfium
+
+    from server.memory.document_extract import ReadPage
 
 __all__ = [
     "MAX_RENDER_PIXELS",
@@ -77,11 +79,11 @@ def _is_blank(frame: np.ndarray) -> bool:
     return bool(frame.min() == frame.max())
 
 
-def _ocr(frame: np.ndarray) -> list[str]:
-    """The lines of text the OCR reads in a BGR frame."""
-    from server.vision.ocr_reader import ocr_lines  # noqa: PLC0415 - loads the OCR models
+def _ocr(frame: np.ndarray) -> ReadPage:
+    """The text the OCR reads in a BGR frame, with its lowest line score (``None``: no line)."""
+    from server.vision.ocr_reader import ocr_page  # noqa: PLC0415 - loads the OCR models
 
-    return ocr_lines(frame)
+    return ocr_page(frame)
 
 
 class ScannedPages:
@@ -133,11 +135,12 @@ class ScannedPages:
         """
         return len(self._open())
 
-    def text(self, index: int) -> str:
-        """The text of the page at *index* (from zero): its lines joined by a line break.
+    def read(self, index: int) -> ReadPage:
+        """The page at *index* (from zero) read by the OCR: its lines joined by a line break.
 
         Returns:
-            The OCR's text; empty for a blank page, which the OCR is never asked to read.
+            ``(text, confidence)``: the OCR's text and the lowest score among its lines. A blank
+            page, which the OCR is never asked to read, is ``("", None)``.
 
         Raises:
             DocumentRefusedError: ``UNREADABLE`` when PDFium cannot open or render it.
@@ -153,7 +156,7 @@ class ScannedPages:
                 page.close()
         except pdfium.PdfiumError as exc:
             raise DocumentRefusedError(UNREADABLE) from exc
-        return "" if _is_blank(frame) else "\n".join(_ocr(frame))
+        return ("", None) if _is_blank(frame) else _ocr(frame)
 
     def close(self) -> None:
         """Close the document, if it was opened."""
@@ -192,7 +195,7 @@ def scanned_pages(
         progress(0, total)
         texts: list[str] = []
         for index in range(total):
-            texts.append(pages.text(index))
+            texts.append(pages.read(index)[0])
             progress(index + 1, total)
     if not any(texts):
         raise DocumentRefusedError(NO_TEXT)

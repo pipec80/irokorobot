@@ -1,7 +1,7 @@
 """Cutting a document's text into sections under the embedding window (Plan 0088 D-10).
 
 A block is a Markdown heading's text (with its heading path), a paragraph of plain text, or a page
-of a PDF. A block within the cap is one section; a longer one is cut at its blank lines, a
+of a PDF (which then names its page number; a section never spans two pages). A block within the cap is one section; a longer one is cut at its blank lines, a
 paragraph still too long at its sentence ends, a sentence still too long at its spaces, and the
 pieces are packed in order up to the cap. Whitespace inside a paragraph is collapsed; no word is
 lost. Pure: no I/O.
@@ -9,6 +9,7 @@ lost. Pure: no I/O.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field, replace
 import re
 from typing import TYPE_CHECKING, Final
 
@@ -134,24 +135,53 @@ def _markdown_blocks(text: str) -> Iterator[tuple[str, str]]:
     yield heading(), "\n".join(lines)
 
 
-def _blocks(text: ExtractedText) -> Iterator[tuple[str, str]]:
+@dataclass(frozen=True)
+class _Block:
+    """One block of text and where it came from: its heading path, its PDF page (1-based, or
+    ``None``) and the lowest OCR line score of its page (or ``None`` when no OCR read it)."""
+
+    heading: str
+    text: str = field(repr=False)
+    page: int | None = None
+    confidence: float | None = None
+
+
+def _markdown_text_blocks(text: str) -> Iterator[_Block]:
+    for heading, block in _markdown_blocks(text):
+        yield _Block(heading, block)
+
+
+def _blocks(text: ExtractedText) -> Iterator[_Block]:
+    """The blocks of a document, in reading order. A PDF block is one page, never two."""
     match text.format:
         case "md":
-            yield from _markdown_blocks(text.pages[0])
+            yield from _markdown_text_blocks(text.pages[0])
         case "txt":
             for paragraph in _BLANK_LINES.split(text.pages[0]):
-                yield "", paragraph
+                yield _Block("", paragraph)
         case "docx" | "xlsx":
             # A Word body keeps its headings as Markdown; each sheet starts with `## <title>`.
             for page in text.pages:
-                yield from _markdown_blocks(page)
-        case "pdf" | "csv" | "image" | "audio" | "video":
+                yield from _markdown_text_blocks(page)
+        case "pdf":
+            pages = zip(text.pages, text.confidences, strict=True)
+            for number, (page, confidence) in enumerate(pages, start=1):
+                yield _Block("", page, number, confidence)
+        case "image":
+            for page, confidence in zip(text.pages, text.confidences, strict=True):
+                yield _Block("", page, None, confidence)
+        case "csv" | "audio" | "video":
             for page in text.pages:
-                yield "", page
+                yield _Block("", page)
 
 
 def cut_sections(text: ExtractedText, *, max_chars: int) -> list[NewSection]:
     """Cut a document's text into sections, positions from 0.
+
+    A PDF's sections never span pages: each holds one page's text and carries that page as its
+    ``page_from`` and ``page_to``. A section read by the OCR (a scanned PDF page, a photograph)
+    carries the lowest line score of its page as ``ocr_confidence``; every other section has no
+    page and no confidence.
 
     Args:
         text: The extracted text.
@@ -167,10 +197,17 @@ def cut_sections(text: ExtractedText, *, max_chars: int) -> list[NewSection]:
     if text.format in _TABLES:
         max_chars = min(max_chars, TABLE_SECTION_MAX_CHARS)
     sections = [
-        NewSection(position=0, heading=heading, body=body)
-        for heading, block in _blocks(text)
-        for body in split_body(block, max_chars, by_line=by_line)
+        NewSection(
+            position=0,
+            heading=block.heading,
+            body=body,
+            page_from=block.page,
+            page_to=block.page,
+            ocr_confidence=block.confidence,
+        )
+        for block in _blocks(text)
+        for body in split_body(block.text, max_chars, by_line=by_line)
     ]
     if len(sections) > max_sections(text.format):
         raise DocumentRefusedError(_TOO_LONG)
-    return [NewSection(position=i, heading=s.heading, body=s.body) for i, s in enumerate(sections)]
+    return [replace(section, position=i) for i, section in enumerate(sections)]
