@@ -11,10 +11,13 @@ from fractions import Fraction
 import inspect
 import io
 import math
+import socket
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 import wave
 
 import av
+from av.audio.stream import AudioStream
 import numpy as np
 import pytest
 from server.memory import document_media
@@ -24,6 +27,8 @@ from server.memory.document_gate import (
     NOT_WHAT_IT_SAYS,
     TOO_LONG_RECORDING,
     DocumentRefusedError,
+    check_file,
+    rule_for,
 )
 from server.memory.document_media import media_pages
 
@@ -81,6 +86,34 @@ class _Progress:
 
     def __call__(self, done: int, total: int) -> None:
         self.calls.append((done, total))
+
+
+_MPEG_FRAME = b"\xff\xfb\x90\x64" + bytes(413)  # MPEG-1 Layer III, 128 kbps, 44.1 kHz: silence
+
+
+def _mp3(path: Path, *, id3: bool) -> Path:
+    """An MP3 of about two seconds of silence, with or without an ID3 tag before the frames."""
+    path.write_bytes((b"ID3\x04\x00\x00\x00\x00\x00\x00" if id3 else b"") + _MPEG_FRAME * 80)
+    return path
+
+
+def _ogg(path: Path, codec: str) -> Path:
+    """An Ogg file (FLAC or Opus audio) holding one second of a tone: 48 kHz, mono."""
+    rate, size = 48_000, 960
+    with av.open(str(path), "w", format="ogg") as out:
+        stream = out.add_stream(codec, rate=rate, layout="mono")
+        assert isinstance(stream, AudioStream)
+        stream.codec_context.options = {"strict": "experimental"}
+        tone = (np.sin(2 * np.pi * 440 * np.arange(rate) / rate) * 0.25).astype(np.float32)
+        for start in range(0, rate - size, size):
+            chunk = np.ascontiguousarray(tone[start : start + size].reshape(1, -1))
+            frame = av.AudioFrame.from_ndarray(chunk, format="flt", layout="mono")
+            frame.sample_rate = rate
+            frame.pts = start
+            frame.time_base = Fraction(1, rate)
+            out.mux(stream.encode(frame))
+        out.mux(stream.encode(None))
+    return path
 
 
 def _wav(path: Path, seconds: float, *, tone: bool = False) -> Path:
@@ -162,17 +195,68 @@ class _SpyContainer:
         raise AssertionError("container.decode() would decode a video frame")
 
 
-def _spy(monkeypatch: pytest.MonkeyPatch, *, forbid_demux: bool = False) -> list[_SpyContainer]:
-    spies: list[_SpyContainer] = []
+class _Renamed(_SpyContainer):
+    """A real container that reports another demuxer name (a stand-in for a probing surprise)."""
+
+    def __init__(self, real: InputContainer, name: str) -> None:
+        super().__init__(real, forbid_demux=False)
+        self.format = SimpleNamespace(name=name)
+
+
+@dataclass
+class _Opens:
+    """Every ``av.open`` call: the path, how it was asked to read it, and the container it gave."""
+
+    paths: list[str] = field(default_factory=list)
+    asked: list[tuple[str | None, dict[str, str] | None]] = field(default_factory=list)
+    containers: list[_SpyContainer] = field(default_factory=list)
+
+
+def _spy(
+    monkeypatch: pytest.MonkeyPatch, *, forbid_demux: bool = False, renamed: str | None = None
+) -> _Opens:
+    opens = _Opens()
     real_open = av.open
 
-    def _open(path: str) -> _SpyContainer:
-        spy = _SpyContainer(real_open(path), forbid_demux=forbid_demux)
-        spies.append(spy)
+    def _open(
+        path: str, *, format: str | None = None, options: dict[str, str] | None = None
+    ) -> _SpyContainer:
+        opens.paths.append(path)
+        opens.asked.append((format, options))
+        real = real_open(path, format=format, options=options)
+        spy = (
+            _SpyContainer(real, forbid_demux=forbid_demux)
+            if renamed is None
+            else _Renamed(real, renamed)
+        )
+        opens.containers.append(spy)
         return spy
 
     monkeypatch.setattr(av, "open", _open)
-    return spies
+    return opens
+
+
+def _loopback(listener: socket.socket) -> str:
+    """The URL of a listener on this machine: a request made to it would be seen."""
+    return f"http://127.0.0.1:{listener.getsockname()[1]}/seg0.ts"
+
+
+def _contacted(listener: socket.socket) -> bool:
+    """Whether anything connected to *listener* (a connection waits in its backlog)."""
+    try:
+        listener.accept()
+    except TimeoutError:
+        return False
+    return True
+
+
+@pytest.fixture
+def listener() -> Iterator[socket.socket]:
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen(5)
+        server.settimeout(0.3)
+        yield server
 
 
 def _header(audio: bytes) -> tuple[int, int, int, int]:
@@ -221,13 +305,19 @@ def test_a_recording_is_decoded_without_the_conversation_prompt(
     assert whisper.prompts == [None, None]
 
 
-def test_the_total_is_told_before_whisper_loads(tmp_path: Path, whisper: _FakeWhisper) -> None:
+def test_the_first_report_comes_after_whisper_has_loaded(
+    tmp_path: Path, whisper: _FakeWhisper
+) -> None:
+    """ADR 0043 decision 4: the first report opens the 30 s window of the first minute, so a cold
+    model load must not eat it (the load comes before the report)."""
+
     def _progress(done: int, total: int) -> None:
         whisper.events.append(f"progress {done} {total}")
 
     media_pages(_wav(tmp_path / "note.wav", 130), progress=_progress)
 
-    assert whisper.events[:2] == ["progress 0 3", "model"]
+    assert whisper.events[:2] == ["model", "progress 0 3"]
+    assert whisper.events.count("model") == 1
 
 
 def test_a_short_tone_is_one_window_and_one_minute(tmp_path: Path, whisper: _FakeWhisper) -> None:
@@ -252,14 +342,14 @@ def test_a_video_is_read_from_its_audio_track_and_no_frame_is_decoded(
     tmp_path: Path, whisper: _FakeWhisper, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     clip = _mux(tmp_path / "clip.mp4", audio_s=2, video_s=2)
-    spies = _spy(monkeypatch)
+    opens = _spy(monkeypatch)
 
     pages = media_pages(clip, progress=_Progress())
 
     assert pages == ("linea 0",)
-    assert [spy.demuxed for spy in spies] == [[("audio",)]]
-    assert spies[0].packet_types == {"audio"}
-    assert not spies[0].decoded_whole
+    assert [spy.demuxed for spy in opens.containers] == [[("audio",)]]
+    assert opens.containers[0].packet_types == {"audio"}
+    assert not opens.containers[0].decoded_whole
 
 
 def test_a_file_with_only_video_has_no_sound(tmp_path: Path, whisper: _FakeWhisper) -> None:
@@ -267,6 +357,7 @@ def test_a_file_with_only_video_has_no_sound(tmp_path: Path, whisper: _FakeWhisp
 
     assert reason == NO_SOUND
     assert not whisper.wavs
+    assert not whisper.events
 
 
 def test_a_recording_declared_over_the_cap_is_refused_before_any_decode(
@@ -304,6 +395,126 @@ def test_a_text_renamed_mp3_is_not_what_it_says(tmp_path: Path, whisper: _FakeWh
 
     assert _refusal(fake) == NOT_WHAT_IT_SAYS
     assert not whisper.events
+
+
+def _canary(path: Path) -> Path:
+    """A real recording of the extension's own container, about two seconds long."""
+    match path.suffix:
+        case ".mp3":
+            return _mp3(path, id3=not path.stem.startswith("bare"))
+        case ".ogg":
+            return _ogg(path, "flac")
+        case ".opus":
+            return _ogg(path, "opus")
+        case ".wav":
+            return _wav(path, 2, tone=True)
+        case ".m4a":
+            return _mux(path, audio_s=2, video_s=None)
+        case _:
+            return _mux(path, audio_s=2, video_s=2)
+
+
+@pytest.mark.parametrize(
+    "name, demuxer",
+    [
+        ("note.mp3", "mp3"),
+        ("bare.mp3", "mp3"),
+        ("note.m4a", "mov"),
+        ("note.ogg", "ogg"),
+        ("note.opus", "ogg"),
+        ("note.wav", "wav"),
+        ("clip.mp4", "mov"),
+        ("clip.mov", "mov"),
+    ],
+)
+def test_every_real_recording_passes_the_gate_and_opens_with_its_own_demuxer_alone(
+    tmp_path: Path,
+    whisper: _FakeWhisper,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    demuxer: str,
+) -> None:
+    path = _canary(tmp_path / name)
+    check_file(path, rule_for(path))
+    opens = _spy(monkeypatch)
+
+    pages = media_pages(path, progress=_Progress())
+
+    assert pages == ("linea 0",)
+    # The `file` protocol alone, and no external data reference of a MOV followed (fix round 1).
+    assert opens.asked == [(demuxer, {"protocol_whitelist": "file", "enable_drefs": "0"})]
+
+
+def _disguised(folder: Path, kind: str, server: socket.socket) -> Path:
+    """A text playlist named as audio, with a real recording beside it that it points at."""
+    _wav(folder / "other.wav", 2, tone=True)
+    match kind:
+        case "hls_http":
+            path = folder / "note.mp3"
+            text = f"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n{_loopback(server)}\n"
+        case "concat":
+            path = folder / "note.wav"
+            text = "ffconcat version 1.0\nfile 'other.wav'\n"
+        case _:
+            path = folder / "note.m4a"
+            text = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nfile:other.wav\n#EXT-X-ENDLIST\n"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("kind", ["hls_http", "concat", "hls_file"])
+def test_a_playlist_named_as_audio_is_refused_by_the_gate(
+    tmp_path: Path, listener: socket.socket, kind: str
+) -> None:
+    path = _disguised(tmp_path, kind, listener)
+
+    with pytest.raises(DocumentRefusedError) as info:
+        check_file(path, rule_for(path))
+
+    assert info.value.reason == NOT_WHAT_IT_SAYS
+
+
+@pytest.mark.parametrize("kind", ["hls_http", "concat", "hls_file"])
+def test_with_the_gate_bypassed_the_child_follows_no_playlist(
+    tmp_path: Path,
+    whisper: _FakeWhisper,
+    monkeypatch: pytest.MonkeyPatch,
+    listener: socket.socket,
+    kind: str,
+) -> None:
+    """H12: the child opens one file only, makes no request and decodes nothing.
+
+    The listener is on this machine (127.0.0.1): a request FFmpeg made to the playlist's URL
+    would wait in its backlog, which Python's own ``socket`` patching could not see.
+    """
+    path = _disguised(tmp_path, kind, listener)
+    opens = _spy(monkeypatch)
+    progress = _Progress()
+
+    with pytest.raises(DocumentRefusedError) as info:
+        media_pages(path, progress=progress)
+
+    assert info.value.reason == NOT_WHAT_IT_SAYS
+    assert opens.paths == [str(path)]  # the recording beside it was never opened
+    assert not progress.calls
+    assert not whisper.events
+    assert not _contacted(listener)
+
+
+@pytest.mark.parametrize("name", ["hls", "applehttp", "concat", "ffconcat", "m3u", "tee", "data"])
+def test_a_container_outside_the_closed_list_of_demuxers_is_refused(
+    tmp_path: Path, whisper: _FakeWhisper, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    opens = _spy(monkeypatch, renamed=name)
+
+    assert _refusal(_wav(tmp_path / "note.wav", 2, tone=True)) == NOT_WHAT_IT_SAYS
+
+    assert opens.containers[0].demuxed == []
+    assert not whisper.events
+
+
+def test_the_closed_list_of_demuxers_is_exactly_the_four_the_extensions_force() -> None:
+    assert {"mp3", "ogg", "wav", "mov"} == document_media._ALLOWED_DEMUXERS
 
 
 def test_a_hallucinated_window_is_dropped(tmp_path: Path, whisper: _FakeWhisper) -> None:

@@ -1,11 +1,12 @@
 """The gate every loaded file passes before a parser runs (Plan 0091 Task 3, ADR 0042 decisions 1-2).
 
 A file's extension must be in a closed table (``rule_for``); then ``check_file`` proves its size
-is under its format's cap and its bytes are what the extension says (magic bytes; for an Office
-file its ZIP directory and content types, read without extracting a member but the small
-``[Content_Types].xml``). Nothing here parses a file's content: every parser runs in the child
-process of ``document_extract``, killed at its deadline. Every refusal is one of the closed
-Spanish reasons of ``CLOSED_REASONS``; the parent shows a child's reason only when it is one.
+is under its format's cap and its bytes are what the extension says (magic bytes, also for every
+audio and video container; for an Office file its ZIP directory and content types, read without
+extracting a member but the small ``[Content_Types].xml``). Nothing here parses a file's
+content: every parser runs in the child process of ``document_extract``, killed at its deadline.
+Every refusal is one of the closed Spanish reasons of ``CLOSED_REASONS``; the parent shows a
+child's reason only when it is one.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ __all__ = [
     "EMPTY",
     "HEIC",
     "MAX_PDF_PAGES",
+    "MEDIA_CONTAINERS",
     "NOT_FOUND",
     "NOT_UTF8",
     "NOT_WHAT_IT_SAYS",
@@ -190,10 +192,34 @@ CLOSED_REASONS: Final = frozenset(
     }
 )
 
+#: Each media extension's container, named as PyAV's demuxer for it: the gate checks the bytes of
+#: that container and the child opens the file with that demuxer alone (ADR 0043 decision 3).
+MEDIA_CONTAINERS: Final[Mapping[str, str]] = {
+    ".mp3": "mp3",
+    ".ogg": "ogg",
+    ".opus": "ogg",
+    ".wav": "wav",
+    ".m4a": "mov",
+    ".mp4": "mov",
+    ".mov": "mov",
+}
+
 _MAGIC_WINDOW: Final = 1024
 _CSV_WINDOW: Final = 65_536
 _PDF_MAGIC: Final = b"%PDF-"
 _ZIP_MAGIC: Final = b"PK\x03\x04"
+_ID3_MAGIC: Final = b"ID3"
+_OGG_MAGIC: Final = b"OggS"
+_RIFF_MAGIC: Final = b"RIFF"
+_WAVE_MAGIC: Final = b"WAVE"
+_FTYP_BOX: Final = b"ftyp"
+# An MPEG audio frame starts with eleven set bits; a reserved version (01) or no layer (00, which
+# is AAC's ADTS) is not MPEG audio.
+_MPEG_SYNC: Final = 0xFF
+_MPEG_SYNC_BITS: Final = 0xE0
+_MPEG_VERSION_BITS: Final = 0x18
+_MPEG_RESERVED_VERSION: Final = 0x08
+_MPEG_LAYER_BITS: Final = 0x06
 _MAGIC: Final[Mapping[_Check, bytes]] = {
     "jpeg": b"\xff\xd8\xff",
     "png": b"\x89PNG\r\n\x1a\n",
@@ -237,6 +263,37 @@ def _head(path: Path, size: int) -> bytes:
             return handle.read(size)
     except OSError as exc:
         raise DocumentRefusedError(UNREADABLE) from exc
+
+
+def _is_mpeg_frame(head: bytes) -> bool:
+    """Whether *head* opens with an MPEG audio frame header (sync bits, real version and layer)."""
+    if len(head) < 2 or head[0] != _MPEG_SYNC:  # noqa: PLR2004 - two bytes of header
+        return False
+    second = head[1]
+    return (
+        second & _MPEG_SYNC_BITS == _MPEG_SYNC_BITS
+        and second & _MPEG_VERSION_BITS != _MPEG_RESERVED_VERSION
+        and second & _MPEG_LAYER_BITS != 0
+    )
+
+
+def _media_magic(head: bytes, container: str | None) -> bool:
+    """Whether *head* is how a file of *container* (``MEDIA_CONTAINERS``) begins.
+
+    ``ID3`` or an MPEG frame for ``mp3``; ``OggS`` for ``ogg``; ``RIFF`` … ``WAVE`` for ``wav``;
+    an ``ftyp`` box at offset 4 for ``mov`` (the ISO family: ``.m4a``, ``.mp4``, ``.mov``).
+    """
+    match container:
+        case "mp3":
+            return head.startswith(_ID3_MAGIC) or _is_mpeg_frame(head)
+        case "ogg":
+            return head.startswith(_OGG_MAGIC)
+        case "wav":
+            return head.startswith(_RIFF_MAGIC) and head[8:12] == _WAVE_MAGIC
+        case "mov":
+            return head[4:8] == _FTYP_BOX
+        case _:
+            return False
 
 
 def _leaves_the_archive(name: str) -> bool:
@@ -291,11 +348,20 @@ def _check_office(path: Path, check: _Check) -> None:
         raise DocumentRefusedError(NOT_WHAT_IT_SAYS)
 
 
+def _check_magic(path: Path, check: _Check) -> None:
+    """An image or an Office file begins with its magic bytes; an Office file is also opened."""
+    if not _head(path, _MAGIC_WINDOW).startswith(_MAGIC[check]):
+        raise DocumentRefusedError(NOT_WHAT_IT_SAYS)
+    if check in _MAIN_PART:
+        _check_office(path, check)
+
+
 def check_file(path: Path, rule: FormatRule) -> None:
     """Refuse *path* unless it is under its cap and its bytes are what its extension says.
 
-    The size is read first, so a file over its cap is never opened. A recording is left to the
-    child's probe (PyAV), and a text to its own reader.
+    The size is read first, so a file over its cap is never opened. A recording must begin as its
+    container does (``_media_magic``), so a playlist or a concat script named as audio never
+    reaches FFmpeg; a text is left to its own reader.
 
     Args:
         path: The file the owner chose.
@@ -316,8 +382,12 @@ def check_file(path: Path, rule: FormatRule) -> None:
     if size == 0:
         raise DocumentRefusedError(EMPTY)
     match rule.check:
-        case "text" | "media":
+        case "text":
             return
+        case "media":
+            container = MEDIA_CONTAINERS.get(path.suffix.lower())
+            if not _media_magic(_head(path, _MAGIC_WINDOW), container):
+                raise DocumentRefusedError(NOT_WHAT_IT_SAYS)
         case "csv":
             if b"\x00" in _head(path, _CSV_WINDOW):
                 raise DocumentRefusedError(NOT_WHAT_IT_SAYS)
@@ -325,7 +395,4 @@ def check_file(path: Path, rule: FormatRule) -> None:
             if _PDF_MAGIC not in _head(path, _MAGIC_WINDOW):
                 raise DocumentRefusedError(NOT_WHAT_IT_SAYS)
         case _:
-            if not _head(path, _MAGIC_WINDOW).startswith(_MAGIC[rule.check]):
-                raise DocumentRefusedError(NOT_WHAT_IT_SAYS)
-            if rule.check in _MAIN_PART:
-                _check_office(path, rule.check)
+            _check_magic(path, rule.check)

@@ -590,7 +590,7 @@ def test_the_bench_pdf_carries_nothing_active() -> None:
 # --- a deadline per unit, not a total time (Plan 0092 Task 5, ADR 0043 decision 4) ----------------
 
 # A fake PDF or recording is only its first bytes: the child that reads it is the script.
-_FAKE_FILES = {"pdf": b"%PDF-1.4 fake", "wav": b"RIFF fake"}
+_FAKE_FILES = {"pdf": b"%PDF-1.4 fake", "wav": b"RIFF\x00\x00\x00\x00WAVE fake"}
 
 
 def _fake_file(tmp_path: Path, suffix: str) -> Path:

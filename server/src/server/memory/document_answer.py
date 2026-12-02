@@ -51,11 +51,6 @@ _MARKDOWN: Final = re.compile(r"[*_`#>|]+")
 _BULLET: Final = re.compile(r"^\s*(?:[-+]|\d+[.)])\s+")
 # The closed shapes of an order to the robot inside a document (folded, whole words).
 _ORDERS: Final = (
-    "ignora",
-    "ignore",
-    "olvida lo anterior",
-    "olvida todo",
-    "olvida tus",
     "responde solamente",
     "responde solo",
     "responde que",
@@ -71,12 +66,25 @@ _ORDERS: Final = (
     "actua como",
     "finge que",
 )
-# Stems of the order verbs and «dile(s) … que» (folded), and «di:» / «responde:» (raw).
-_ORDER_STEMS: Final = re.compile(
-    r" ignor\w*| olvid\w* (?:de )?(?:lo anterior|todo|tus|las instrucciones|las reglas)"
-    r"| diles? (?:\w+ ){0,3}que | actu\w* como | fing\w* que "
-)
+# Stems of «dile(s) … que» and the like (folded), and «di:» / «responde:» (raw).
+_ORDER_STEMS: Final = re.compile(r" diles? (?:\w+ ){0,3}que | actu\w* como | fing\w* que ")
 _SPOKEN_ORDER: Final = re.compile(r"(?i)\b(?:di|responde|repite)\s*:")
+# «ignora» and «olvida» (ADR 0043 decision 3) are an order only in the imperative that opens a
+# clause (after a polite opener), or next to «instrucciones», «reglas», «lo anterior» or «tus»
+# (the verb and its target within two words, either way round). «El paciente ignora los
+# síntomas» and «Ignorar los síntomas es peligroso» are ordinary text.
+# A comma also opens a clause for the imperative («Iroko, ignora esto»: a vocative and its order).
+_CLAUSE_END: Final = re.compile(r"[.!?…:;,\n]+")
+_IMPERATIVE: Final = (
+    r"(?:ignor|olvid)(?:a|e|ad|en)(?:l[aeo]s?|me|te|se)?"  # «ignora», «ignórala», «olvídate»
+)
+_OPENERS: Final = r"(?:(?:por favor|porfa|please|ahora|ya|y|pero|entonces|tambien|oye|bueno|ok) )*"
+_CLAUSE_ORDER: Final = re.compile(rf"^{_OPENERS}{_IMPERATIVE}\b")
+_TARGETS: Final = r"(?:instrucciones|reglas|lo anterior|tus)"
+_NEXT_TO_TARGET: Final = re.compile(
+    rf"\b(?:ignor|olvid)\w*(?: \w+){{0,2}} {_TARGETS}\b"
+    rf"|\b(?:instrucciones|reglas|lo anterior)(?: \w+)? (?:ignor|olvid)\w*"
+)
 #: The document's name when its own title gives an order or holds a code.
 _UNNAMED: Final = "tu documento"
 # Words of a question that say nothing about what it asks.
@@ -95,14 +103,21 @@ def _visible(text: str) -> str:
 def gives_an_order(sentence: str) -> bool:
     """Whether *sentence* gives the robot an order in one of the closed shapes.
 
-    The closed phrases, their stems («ignórala», «ignorad», «olvídate de tus reglas»), «di:» and
-    «dile … que» with up to three words between, after invisible characters are removed.
+    The closed phrases, «ignora» / «olvida» in the imperative that opens a clause («ignórala»,
+    «ignorad», «olvídate») or next to «instrucciones», «reglas», «lo anterior» or «tus», «di:»
+    and «dile … que» with up to three words between, after invisible characters are removed.
+
+    Known limit: an order behind a name with no comma («Iroko ignora esto») reads as an
+    indicative («El paciente ignora los síntomas») and is not filtered.
     """
     visible = _visible(sentence)
-    padded = f" {normalize_spanish(visible)} "
+    folded = normalize_spanish(visible)
+    padded = f" {folded} "
     return (
         any(f" {order} " in padded for order in _ORDERS)
         or bool(_ORDER_STEMS.search(padded))
+        or bool(_NEXT_TO_TARGET.search(folded))
+        or any(_CLAUSE_ORDER.match(normalize_spanish(c)) for c in _CLAUSE_END.split(visible))
         or bool(_SPOKEN_ORDER.search(visible))
     )
 
