@@ -95,6 +95,63 @@ def test_the_named_document_s_words_are_not_specific() -> None:
     assert cue.specific == frozenset({"e21"})
 
 
+@pytest.mark.parametrize(
+    "message, named, query, specific",
+    [
+        (
+            "Según mis documentos, ¿qué dice el manual del horno sobre el vidrio de la puerta?",
+            ("manual", "horno"),
+            "el vidrio de la puerta",
+            frozenset(),
+        ),
+        (
+            "Según mis documentos, ¿qué dice el informe de alta de Canario Dos sobre la pierna?",
+            ("informe", "alta", "canario", "dos"),
+            "la pierna",
+            frozenset(),
+        ),
+        (
+            "Según mis documentos, ¿qué dice mi receta de las lentejas sobre la sal del E21?",
+            ("receta", "lentejas"),
+            "la sal del e21",
+            frozenset({"e21"}),
+        ),
+    ],
+)
+def test_the_framing_phrase_still_extracts_the_type_and_name(
+    message: str, named: tuple[str, ...], query: str, specific: frozenset[str]
+) -> None:
+    """Plan 0092 Task 13 (ADR 0043 decision 5): «según mis documentos, ¿qué dice el {tipo} de
+    {nombre} sobre …?» names its document, so the title step scopes the search."""
+    cue = classify_document_cue(message)
+
+    assert cue is not None
+    assert cue.strength is CueStrength.STRONG
+    assert (cue.named, cue.query, cue.specific) == (named, query, specific)
+
+
+def test_a_framed_name_with_no_listed_type_leaves_its_specific_words_to_the_title_match() -> None:
+    # «audio» is no listed type: the cue names nothing, and «WhatsApp» (capitalized) stays a
+    # specific word that the search matches against the stored titles (P3).
+    cue = classify_document_cue(
+        "Según mis documentos, ¿qué dice el audio de WhatsApp del taller sobre la reparación?"
+    )
+
+    assert cue is not None
+    assert cue.strength is CueStrength.STRONG
+    assert cue.named == ()
+    assert cue.specific == frozenset({"whatsapp"})
+    assert "reparacion" in cue.query
+
+
+def test_a_framing_phrase_with_nothing_to_ask_after_the_name_keeps_the_plain_cue() -> None:
+    cue = classify_document_cue("Según mis documentos, ¿qué dice el manual del horno?")
+
+    assert cue is not None
+    assert cue.named == ()
+    assert "manual" in cue.query
+
+
 def test_with_documents_off_every_resolution_is_today_s() -> None:
     message = "¿Qué dice el manual de la lavadora sobre el filtro?"
 

@@ -201,6 +201,19 @@ PAPER_NOT_INTERPRETED: Final = (
 NO_MEMORY: Final = "No me acuerdo de eso."
 #: What a strong document cue hears when nothing qualified, and what any failure answers (D-14).
 NOT_IN_DOCUMENTS: Final = "No lo encuentro en tus documentos."
+#: The closed phrases of a faithful document answer (Plan 0092, ADR 0043 decision 5), in neutral
+#: tuteo. ``{title}`` is the document's title, ``{page}`` its page phrase.
+DOCUMENT_ACCORDING_TO: Final = "Según {title}{page}:"
+DOCUMENT_PAGE: Final = ", página {number}"
+DOCUMENT_PAGE_RANGE: Final = ", páginas {first} a {last}"
+DOCUMENT_NO_SENTENCE: Final = "Encontré {title}, pero no una frase que responda eso."
+#: «y en otra parte:», or «y en otra parte, página 9:» when that page is not the opener's.
+DOCUMENT_OTHER_PART: Final = "y en otra parte{page}:"
+DOCUMENT_TOO_LONG: Final = "Es largo; según {title}{page}, {start}"
+#: Ends a long answer that has no page to point to.
+DOCUMENT_CHECK_ORIGINAL: Final = "Para el resto, revisa el original."
+#: The doubtful reading (ADR 0043 decision 5), a sentence of its own after the answer.
+DOCUMENT_DOUBTFUL: Final = "Esa parte la leí con dificultad; revisa el original{page}."
 #: Spoken when the alta loaded no relative of the kind asked about (ADR 0028 decision 9).
 NOT_REGISTERED: Final = "No tengo registrado eso."
 

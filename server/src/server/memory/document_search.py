@@ -44,7 +44,7 @@ from server.settings import settings
 from server.text_keys import normalize_spanish
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Hashable, Mapping, Sequence
     from datetime import datetime
 
     import httpx
@@ -55,6 +55,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "DOCUMENT_MAX_HITS_PER_PAGE",
     "DOCUMENT_MAX_RESULTS",
     "DOCUMENT_VECTOR_K",
     "production_document_gate",
@@ -64,6 +65,8 @@ __all__ = [
 #: Neighbours asked of the vector index, and sections returned at most.
 DOCUMENT_VECTOR_K: Final = 20
 DOCUMENT_MAX_RESULTS: Final = 3
+#: Hits of one page at most (ADR 0043 decision 5): a page never fills the answer on its own.
+DOCUMENT_MAX_HITS_PER_PAGE: Final = 2
 _MAX_TERMS: Final = 8
 
 
@@ -82,12 +85,20 @@ def _holds(section: DocumentSection, words: frozenset[str]) -> bool:
     «500 mg» in the question then reaches a section that says «500mg», and the other way round.
     A word folds to a key of one or more words («500mg» to «500 mg»); a key of several words
     must stand together in the folded text, so «250 mg … 500 ml» does not hold «500mg».
+
+    A word that the document's title holds is held too (ADR 0043 decision 5: «el audio de
+    WhatsApp del taller» names a title, not a sentence): the title or the body satisfies a word,
+    so a name in one title never hides the document whose body holds it, and a word that no
+    title and no body holds still excludes the section (a wrong document finds nothing).
     """
     text = f"{section.heading} {section.body}"
     folded = fold_lexical(text)
     tokens = normalize_spanish(folded).split()
     return all(
-        covers(text, frozenset([word])) or _key_stands(tokens, folded, word) for word in words
+        covers(section.title, frozenset([word]))
+        or covers(text, frozenset([word]))
+        or _key_stands(tokens, folded, word)
+        for word in words
     )
 
 
@@ -129,6 +140,15 @@ async def _sources_named(
         for source_id, title in await readable_titles(owner_entity_id=owner, levels=levels)
         if covers(title, named)
     ]
+
+
+def _page_key(pair: tuple[DocumentSection, float | None]) -> Hashable:
+    """What the per-page cap counts by: a section's source and page; a section with no page (a
+    text document, a camera photo) is alone in its key, so it is never capped."""
+    section = pair[0]
+    if section.page_from is None:
+        return (section.source_id, None, section.id)
+    return (section.source_id, section.page_from)
 
 
 async def _vector_side(
@@ -280,10 +300,7 @@ async def search_documents(
         cue, lexical, side, scope, production_document_gate() if gate is None else gate
     )
     kept = capped(
-        qualified,
-        key=lambda pair: pair[0].source_id,
-        total=DOCUMENT_MAX_RESULTS,
-        per_key=DOCUMENT_MAX_RESULTS,
+        qualified, key=_page_key, total=DOCUMENT_MAX_RESULTS, per_key=DOCUMENT_MAX_HITS_PER_PAGE
     )
     return DocumentSearch(
         scope_found=True,

@@ -112,6 +112,21 @@ def _cue(message: str, strength: CueStrength, named: str, query: str) -> Documen
     )
 
 
+def _framed(message: str, query: str) -> DocumentCue | None:
+    """The cue of «el {tipo} de {nombre} sobre …» asked inside «según mis documentos», or None.
+
+    The framing says the owner's possession, so the cue is strong; the type and the name find
+    the document by its title (ADR 0043 decision 5). A name with no listed type («el audio de
+    WhatsApp») names nothing here: the search matches its specific words with the titles.
+    """
+    if not (match := _WHAT_IT_SAYS.search(query)):
+        return None
+    parts = _split_about(match.group("rest"))
+    if parts is None or not content_words(parts[0]):
+        return None
+    return _cue(message, CueStrength.STRONG, f"{match.group('type')} {parts[0]}", parts[1])
+
+
 def classify_document_cue(message: str) -> DocumentCue | None:
     """Return the document question *message* asks, or ``None`` when it asks none.
 
@@ -119,12 +134,14 @@ def classify_document_cue(message: str) -> DocumentCue | None:
         message: Raw transcript or chat text in Spanish.
 
     Returns:
-        The cue; ``None`` for no cue, or a cue with nothing to look for.
+        The cue; ``None`` for no cue, or a cue with nothing to look for. «Según mis documentos,
+        ¿qué dice el manual del horno sobre …?» still names its document («manual horno»).
     """
     normalized = normalize_spanish(message)
     for pattern in _ALL_SOURCES:
         if match := pattern.search(normalized):
-            return _cue(message, CueStrength.STRONG, "", match.group("query"))
+            query = match.group("query")
+            return _framed(message, query) or _cue(message, CueStrength.STRONG, "", query)
     if match := _WHAT_IT_SAYS.search(normalized):
         parts = _split_about(match.group("rest"))
     elif match := _INSIDE.match(normalized):

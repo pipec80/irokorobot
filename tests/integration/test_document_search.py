@@ -17,6 +17,7 @@ from server.cognition.document_cues import DocumentCue, classify_document_cue
 from server.cognition.recall_cues import CueStrength
 from server.memory import document_store
 from server.memory.declarative import upsert_entity
+from server.memory.document_answer import word_document
 from server.memory.document_search import search_documents
 from server.memory.document_store import DocumentLevel, NewSection, NewSource
 from server.memory.retrieval import gate_near_or_named
@@ -75,6 +76,7 @@ async def _document(
     bodies: list[tuple[str, float | None]],
     *,
     level: DocumentLevel = "normal",
+    pages: list[int | None] | None = None,
 ) -> list[int]:
     source = NewSource(
         owner_entity_id=owner,
@@ -86,7 +88,11 @@ async def _document(
         loaded_at=_NOW_ISO,
         loaded_by_entity_id=owner,
     )
-    sections = [NewSection(i, "", body) for i, (body, _) in enumerate(bodies)]
+    page_of = pages or [None] * len(bodies)
+    sections = [
+        NewSection(i, "", body, page_from=page_of[i], page_to=page_of[i])
+        for i, (body, _) in enumerate(bodies)
+    ]
     async with db.transaction() as conn:
         source_id = await document_store.insert_source(conn, source=source, sections=sections)
     cursor = await db.get_conn().execute(
@@ -388,6 +394,150 @@ async def test_the_delivery_filter_holds_when_a_source_goes_between_search_and_r
     found = await _search(owner, "¿Qué dice el manual de la lavadora sobre el zzfiltro?")
 
     assert found.hits == ()
+
+
+_VOICE_NOTE = "Hola, te escribo desde el taller. La reparación del motor queda lista el viernes."
+_P3 = "Según mis documentos, ¿qué dice el audio de WhatsApp del taller sobre la reparación?"
+
+
+async def test_a_word_of_a_stored_title_selects_that_document_not_its_body(owner: int) -> None:
+    """Plan 0092 Task 13 (P3): «WhatsApp» is in the title, not in the transcript."""
+    (voice,) = await _document(owner, "Audio de WhatsApp del taller", [(_VOICE_NOTE, 0.10)])
+    await _document(owner, "Manual del horno", [("La reparación del horno es del servicio", 0.10)])
+
+    found = await _search(owner, _P3)
+
+    assert found.scope_found
+    assert [hit.section.id for hit in found.hits] == [voice]
+
+
+async def test_the_voice_note_answers_the_p3_question_end_to_end(owner: int) -> None:
+    await _document(owner, "Audio de WhatsApp del taller", [(_VOICE_NOTE, 0.10)])
+    found = await _search(owner, _P3)
+
+    async with _client() as http:
+        text = await word_document(http, _P3, found)
+
+    assert text == (
+        "Según Audio de WhatsApp del taller: La reparación del motor queda lista el viernes."
+    )
+
+
+async def test_a_name_in_one_title_and_in_another_body_never_hides_the_body(owner: int) -> None:
+    """Fix round 1 (I3): a title word is satisfied by the title OR the body, never exclusive."""
+    (manual,) = await _document(
+        owner,
+        "Manual de la lavadora",
+        [("Canario dice que el filtro está detrás de la tapa", 0.10)],
+    )
+    await _document(owner, "Carta Canario", [("Hola, te escribo por la fiesta", 0.10)])
+
+    found = await _search(owner, "Según mis documentos, ¿qué dijo Canario sobre el filtro?")
+
+    assert found.hits[0].section.id == manual
+
+
+async def test_a_title_word_selects_only_the_documents_that_hold_it(owner: int) -> None:
+    (voice,) = await _document(owner, "Audio de WhatsApp del taller", [(_VOICE_NOTE, 0.10)])
+    await _document(
+        owner, "Contrato del taller", [("La reparación del taller corre por el dueño", 0.10)]
+    )
+
+    found = await _search(owner, _P3)
+
+    assert [hit.section.id for hit in found.hits] == [voice]
+
+
+async def test_a_specific_word_that_matches_no_title_is_still_required_in_the_body(
+    owner: int,
+) -> None:
+    """The *wrong document* class keeps its correct zero."""
+    await _document(owner, "Audio de WhatsApp del taller", [(_VOICE_NOTE, 0.10)])
+
+    found = await _search(owner, _P3.replace("WhatsApp", "Telegram"))
+
+    assert found.hits == ()
+
+
+async def test_a_specific_word_in_a_title_and_one_in_no_title_both_hold(owner: int) -> None:
+    await _document(owner, "Audio de WhatsApp del taller", [(_VOICE_NOTE, 0.10)])
+
+    found = await _search(owner, f"{_P3[:-1]} de Zzmotor?")
+
+    assert found.hits == ()
+
+
+async def test_the_words_of_a_framed_type_and_name_scope_the_search(owner: int) -> None:
+    (oven,) = await _document(owner, "Manual del horno", [("zzvidrio: límpielo con agua", 0.10)])
+    await _document(owner, "Manual de la aspiradora", [("zzvidrio de la boquilla", 0.10)])
+
+    found = await _search(
+        owner, "Según mis documentos, ¿qué dice el manual del horno sobre el zzvidrio?"
+    )
+
+    assert [hit.section.id for hit in found.hits] == [oven]
+
+
+async def test_a_framed_type_and_name_that_no_title_holds_finds_no_scope(owner: int) -> None:
+    await _document(owner, "Manual del horno", [("zzvidrio: límpielo con agua", 0.10)])
+
+    found = await _search(
+        owner, "Según mis documentos, ¿qué dice el manual del microondas sobre el zzvidrio?"
+    )
+
+    assert not found.scope_found
+
+
+async def test_at_most_two_hits_per_page(owner: int) -> None:
+    """ADR 0043 decision 5: a page never crowds out the rest with three of its sections."""
+    ids = await _document(
+        owner,
+        "Manual de la lavadora",
+        [(f"zzfiltro {i}", 0.05 * (i + 1)) for i in range(4)],
+        pages=[3, 3, 3, 5],
+    )
+
+    found = await _search(owner, "¿Qué dice el manual de la lavadora sobre el zzfiltro?")
+
+    assert {hit.section.id for hit in found.hits} == {ids[0], ids[1], ids[3]}
+    assert [hit.section.page_from for hit in found.hits].count(3) == 2
+
+
+async def test_sections_with_no_page_are_not_capped_per_page(owner: int) -> None:
+    await _document(
+        owner, "Manual de la lavadora", [(f"zzfiltro {i}", 0.05 * (i + 1)) for i in range(3)]
+    )
+
+    found = await _search(owner, "¿Qué dice el manual de la lavadora sobre el zzfiltro?")
+
+    assert len(found.hits) == 3
+
+
+async def test_a_hit_carries_its_page_and_confidence(owner: int) -> None:
+    source = NewSource(
+        owner_entity_id=owner,
+        title="Manual de la lavadora",
+        file_sha256=hashlib.sha256(b"scan").hexdigest(),
+        format="pdf",
+        level="normal",
+        channel="admin_local",
+        loaded_at=_NOW_ISO,
+        loaded_by_entity_id=owner,
+    )
+    section = NewSection(0, "", "zzfiltro: gírelo", page_from=6, page_to=6, ocr_confidence=0.71)
+    async with db.transaction() as conn:
+        source_id = await document_store.insert_source(conn, source=source, sections=[section])
+    cursor = await db.get_conn().execute(
+        "SELECT id FROM document_sections WHERE source_id = ?", (source_id,)
+    )
+    (section_id,) = [int(row[0]) for row in await cursor.fetchall()]
+    await cursor.close()
+    assert await document_store.store_section_vector(section_id, _at(0.10), model="canary-embed")
+
+    found = await _search(owner, "¿Qué dice el manual de la lavadora sobre el zzfiltro?")
+
+    (hit,) = found.hits
+    assert (hit.section.page_from, hit.section.page_to, hit.section.ocr_confidence) == (6, 6, 0.71)
 
 
 def test_the_cue_strength_is_carried() -> None:
