@@ -22,9 +22,11 @@ from server.memory.document_language import Language, detect_language
 from server.memory.document_lexical import fold_lexical, unit_keys
 from server.memory.document_store import (
     DocumentHit,
+    DocumentOutline,
     DocumentSearch,
     DocumentSection,
     count_sections_of_another_model,
+    outline_entries,
     readable_titles,
     section_distances_of,
     section_lexical_hits,
@@ -58,6 +60,7 @@ __all__ = [
     "DOCUMENT_MAX_HITS_PER_PAGE",
     "DOCUMENT_MAX_RESULTS",
     "DOCUMENT_VECTOR_K",
+    "outline_document",
     "production_document_gate",
     "search_documents",
 ]
@@ -140,6 +143,42 @@ async def _sources_named(
         for source_id, title in await readable_titles(owner_entity_id=owner, levels=levels)
         if covers(title, named)
     ]
+
+
+async def outline_document(
+    owner_entity_id: int, cue: DocumentCue, *, levels: frozenset[DocumentLevel]
+) -> DocumentOutline:
+    """Read the sections of the one document an outline question names (Plan 0092 Task 14).
+
+    The same title step as ``search_documents`` under the same owner and level filters; no
+    ranking and no embedding, since an outline question has nothing to rank by. When several
+    readable titles hold the named words, the one with the fewest words is outlined (the exact
+    «Manual de la lavadora» before «Manual de la lavadora Samsung 2019»), then the oldest.
+
+    Args:
+        owner_entity_id: The owner whose documents are read (already authorized).
+        cue: The outline question; its ``named`` words find the document by its title.
+        levels: The levels the speaker may hear (``document_access.readable_levels``).
+
+    Returns:
+        ``scope_found=False`` when no readable title holds the named words; else the title and
+        the sections in position order (``document_store.OUTLINE_MAX_ENTRIES`` at most).
+
+    Raises:
+        aiosqlite.Error: If the database fails; the caller answers that it does not find it.
+    """
+    named = frozenset(cue.named)
+    titles = await readable_titles(owner_entity_id=owner_entity_id, levels=levels)
+    holding = [
+        (len(normalize_spanish(title).split()), source_id, title)
+        for source_id, title in titles
+        if covers(title, named)
+    ]
+    if not holding:
+        return DocumentOutline(scope_found=False)
+    _, source_id, title = min(holding)
+    entries = await outline_entries(source_id, owner_entity_id=owner_entity_id, levels=levels)
+    return DocumentOutline(scope_found=True, title=title, entries=tuple(entries))
 
 
 def _page_key(pair: tuple[DocumentSection, float | None]) -> Hashable:

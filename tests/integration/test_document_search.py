@@ -18,7 +18,7 @@ from server.cognition.recall_cues import CueStrength
 from server.memory import document_store
 from server.memory.declarative import upsert_entity
 from server.memory.document_answer import word_document
-from server.memory.document_search import search_documents
+from server.memory.document_search import outline_document, search_documents
 from server.memory.document_store import DocumentLevel, NewSection, NewSource
 from server.memory.retrieval import gate_near_or_named
 from server.settings import settings
@@ -77,6 +77,7 @@ async def _document(
     *,
     level: DocumentLevel = "normal",
     pages: list[int | None] | None = None,
+    headings: list[str] | None = None,
 ) -> list[int]:
     source = NewSource(
         owner_entity_id=owner,
@@ -90,7 +91,9 @@ async def _document(
     )
     page_of = pages or [None] * len(bodies)
     sections = [
-        NewSection(i, "", body, page_from=page_of[i], page_to=page_of[i])
+        NewSection(
+            i, headings[i] if headings else "", body, page_from=page_of[i], page_to=page_of[i]
+        )
         for i, (body, _) in enumerate(bodies)
     ]
     async with db.transaction() as conn:
@@ -538,6 +541,102 @@ async def test_a_hit_carries_its_page_and_confidence(owner: int) -> None:
 
     (hit,) = found.hits
     assert (hit.section.page_from, hit.section.page_to, hit.section.ocr_confidence) == (6, 6, 0.71)
+
+
+async def _outline(
+    owner: int, message: str, *, levels: frozenset[DocumentLevel] = _BOTH, who: int | None = None
+) -> document_store.DocumentOutline:
+    return await outline_document(owner if who is None else who, _cue(message), levels=levels)
+
+
+_ASK = "¿Qué temas trae el manual de la lavadora?"
+
+
+async def test_the_outline_reads_every_section_of_the_named_document_in_order(owner: int) -> None:
+    """Plan 0092 Task 14: all the sections, not the three best hits, and only that document's."""
+    headings = ["Instalación", "Instalación > Filtro", "Uso", "Uso > Carga", "Garantía"]
+    await _document(
+        owner,
+        "Manual de la lavadora",
+        [(f"Texto {number}", None) for number in range(5)],
+        headings=headings,
+    )
+    await _document(owner, "Receta del pan", [("Harina", None)], headings=["Masa"])
+
+    outline = await _outline(owner, _ASK)
+
+    assert outline.scope_found
+    assert outline.title == "Manual de la lavadora"
+    assert [entry.heading for entry in outline.entries] == headings
+    assert [entry.lead for entry in outline.entries][:2] == ["Texto 0", "Texto 1"]
+
+
+async def test_the_outline_carries_the_page_and_the_start_of_the_body(owner: int) -> None:
+    await _document(
+        owner,
+        "Informe Canario Uno",
+        [("Resumen del caso\n\n" + "x" * 500, None), ("Resultados", None)],
+        pages=[1, 2],
+    )
+
+    outline = await _outline(owner, "¿Qué contiene el informe de Canario Uno?")
+
+    assert [entry.page_from for entry in outline.entries] == [1, 2]
+    assert outline.entries[0].lead.startswith("Resumen del caso")
+    assert len(outline.entries[0].lead) <= 200
+
+
+async def test_the_outline_of_a_document_no_title_names_finds_no_scope(owner: int) -> None:
+    await _document(owner, "Receta del pan", [("Harina", None)])
+
+    outline = await _outline(owner, _ASK)
+
+    assert not outline.scope_found
+    assert outline.entries == ()
+
+
+async def test_a_sensitive_document_is_outlined_only_at_the_sensitive_level(owner: int) -> None:
+    await _document(owner, "Manual de la lavadora", [("Texto", None)], level="sensitive")
+
+    hidden = await _outline(owner, _ASK, levels=_NORMAL)
+    shown = await _outline(owner, _ASK, levels=_BOTH)
+
+    assert not hidden.scope_found
+    assert hidden.entries == ()
+    assert shown.scope_found
+
+
+async def test_another_owner_s_document_is_never_outlined(owner: int) -> None:
+    other = await upsert_entity(name="Canary Other", type="person")
+    await _document(other, "Manual de la lavadora", [("Texto ajeno", None)])
+
+    outline = await _outline(owner, _ASK)
+
+    assert not outline.scope_found
+    assert outline.entries == ()
+
+
+async def test_the_outline_prefers_the_title_with_the_fewest_extra_words(owner: int) -> None:
+    """The older «Manual de la lavadora Samsung 2019» holds the named words too, but the exact
+    «Manual de la lavadora» is the document that was asked for."""
+    await _document(
+        owner, "Manual de la lavadora Samsung 2019", [("Uno", None)], headings=["Ajeno"]
+    )
+    await _document(owner, "Manual de la lavadora", [("Dos", None)], headings=["Pedido"])
+
+    outline = await _outline(owner, _ASK)
+
+    assert outline.title == "Manual de la lavadora"
+    assert [entry.heading for entry in outline.entries] == ["Pedido"]
+
+
+async def test_titles_with_as_many_words_outline_the_oldest(owner: int) -> None:
+    await _document(owner, "Lavadora manual azul", [("Uno", None)], headings=["Primero"])
+    await _document(owner, "Manual lavadora roja", [("Dos", None)], headings=["Segundo"])
+
+    outline = await _outline(owner, _ASK)
+
+    assert [entry.heading for entry in outline.entries] == ["Primero"]
 
 
 def test_the_cue_strength_is_carried() -> None:

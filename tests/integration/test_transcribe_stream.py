@@ -426,6 +426,37 @@ async def test_stream_response_plan_defaults_consumed_false() -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("need", [InformationNeed.DOCUMENT, InformationNeed.PAPER_QUESTION])
+async def test_stream_speaks_the_units_in_words_and_carries_the_written_text(
+    need: InformationNeed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Plan 0092 Task 14: the audio is synthesized from the spoken string; the NDJSON `text`
+    stays the plan's response (the API contract does not change)."""
+    tts_mock = AsyncMock(return_value=("AAAA", 42))
+    monkeypatch.setattr(tts, "synthesize", tts_mock)
+    plan = ResponsePlan(
+        need=need,
+        status=KnowledgeStatus.KNOWN,
+        source=ResponseSource.DETERMINISTIC,
+        response="Según Canario Uno: tome 500 mg c/8 h VO.",
+    )
+
+    events = [
+        json.loads(line)
+        async for line in streaming.stream_response_plan(
+            text_heard="¿cuánto tomo?", plan=plan, stt_ms=5, request_start=time.perf_counter()
+        )
+    ]
+
+    tts_mock.assert_awaited_once_with(
+        "Según Canario Uno: tome quinientos miligramos cada ocho horas por vía oral."
+    )
+    audio = next(event for event in events if event["type"] == "audio")
+    assert audio["text"] == "Según Canario Uno: tome 500 mg c/8 h VO."
+
+
+@pytest.mark.integration
 def test_stream_denies_private_household_request_before_legacy_generation(
     client: TestClient,
     silence_wav_bytes: bytes,

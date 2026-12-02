@@ -68,6 +68,7 @@ from server.cognition.response_plan import (
     scene_failed_plan,
     scene_unavailable_plan,
     spoken_log_text,
+    spoken_text,
     unclear_speech_plan,
 )
 from server.cognition.sensitive_questions import SensitiveQuery
@@ -905,15 +906,16 @@ async def _synthesize_reply(plan: ResponsePlan) -> tuple[str, int, int]:
     """
     # A profile summary carries stored values: the opt-in spoken-text log shows a marker instead.
     logged_text = spoken_log_text(plan)
+    # A document or paper answer is spoken with its units in words; what the client gets stays
+    # as written (Plan 0092 Task 14).
+    spoken = spoken_text(plan)
     if plan.offer is None:
-        return await _run_tts(plan.response, logged_text=logged_text)
+        return await _run_tts(spoken, logged_text=logged_text)
     try:
-        return await _run_tts(
-            f"{plan.response} {plan.offer}", logged_text=logged_text or plan.response
-        )
+        return await _run_tts(f"{spoken} {plan.offer}", logged_text=logged_text or plan.response)
     except HTTPException:
         logger.warning("Memory offer not synthesized; speaking the reply alone")
-        return await _run_tts(plan.response, logged_text=logged_text)
+        return await _run_tts(spoken, logged_text=logged_text)
 
 
 async def _transcribe_turn(audio_bytes: bytes, hotwords: list[str]) -> tuple[str, int, bool]:

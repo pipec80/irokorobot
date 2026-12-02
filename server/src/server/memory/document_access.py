@@ -26,7 +26,8 @@ from server.cognition.identity_fusion import FusionReason
 from server.cognition.models import AuthorizationAction, AuthorizationStatus
 from server.cognition.response_plan import NOT_IN_DOCUMENTS, DocumentReply
 from server.memory.document_answer import word_document
-from server.memory.document_search import search_documents
+from server.memory.document_outline import word_outline
+from server.memory.document_search import outline_document, search_documents
 from server.memory.household_authorization import record_authorization_decision
 from server.memory.profile_card_access import may_read_own_memory
 from server.memory.retrieval import GATE_ID
@@ -40,7 +41,7 @@ if TYPE_CHECKING:
     from server.cognition.document_cues import DocumentCue
     from server.cognition.identity import ActivePersonContext
     from server.memory.candidate_policy import AuditWriter, PolicyEvaluator
-    from server.memory.document_store import DocumentLevel, DocumentSearch
+    from server.memory.document_store import DocumentLevel, DocumentOutline, DocumentSearch
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +49,7 @@ __all__ = ["NOT_IN_DOCUMENTS", "document_reply", "readable_levels"]
 
 type DocumentSearcher = Callable[..., Awaitable[DocumentSearch]]
 type DocumentAnswerer = Callable[..., Awaitable[str]]
+type DocumentOutliner = Callable[..., Awaitable[DocumentOutline]]
 
 _NORMAL_ONLY: Final[frozenset[DocumentLevel]] = frozenset({"normal"})
 _BOTH: Final[frozenset[DocumentLevel]] = frozenset({"normal", "sensitive"})
@@ -99,6 +101,24 @@ def _request(
     )
 
 
+async def _outline_reply(
+    person_id: int, cue: DocumentCue, levels: frozenset[DocumentLevel], outline: DocumentOutliner
+) -> DocumentReply:
+    """The outline of the named document, after the policy and the audit row (a failing read
+    answers the fixed phrase; no named document is no scope, as a search that finds none)."""
+    try:
+        read = await outline(person_id, cue, levels=levels)
+    except Exception as exc:  # a database error answers that it does not find it
+        logger.warning("Document outline failed (%s)", type(exc).__name__)
+        _logged(cue, "search_failed")
+        return DocumentReply(text=NOT_IN_DOCUMENTS)
+    if not read.scope_found:
+        _logged(cue, "no_document")
+        return DocumentReply(text=None, scope_found=False)
+    _logged(cue, "outline")
+    return DocumentReply(text=word_outline(read), found=True)
+
+
 async def document_reply(  # noqa: PLR0911 - one logged return per outcome, as recall_reply
     actor: ActivePersonContext,
     cue: DocumentCue,
@@ -110,6 +130,7 @@ async def document_reply(  # noqa: PLR0911 - one logged return per outcome, as r
     client: httpx.AsyncClient,
     search: DocumentSearcher = search_documents,
     answer: DocumentAnswerer = word_document,
+    outline: DocumentOutliner = outline_document,
     policy: PolicyEvaluator = evaluate_authorization,
     audit: AuditWriter = record_authorization_decision,
 ) -> DocumentReply:
@@ -125,13 +146,16 @@ async def document_reply(  # noqa: PLR0911 - one logged return per outcome, as r
         client: Shared, lifecycle-owned HTTP client (Plan 0039).
         search: The search (``document_search.search_documents``); tests inject doubles.
         answer: The wording (``document_answer.word_document``); tests inject doubles.
+        outline: The outline reader (``document_search.outline_document``) for a cue with
+            ``outline`` set, read after the same policy and audit row; tests inject doubles.
         policy: The pure evaluator; tests inject doubles.
         audit: The audit writer; tests inject doubles.
 
     Returns:
         ``denied`` when the speaker was not asked or the policy refused; the fixed phrase when the
         audit or the search failed; ``scope_found=False`` when no document holds the named words;
-        ``text=None`` when nothing qualified; the worded answer with ``found`` otherwise.
+        ``text=None`` when nothing qualified; the worded answer with ``found`` otherwise. An
+        outline question answers the named document's outline (``word_outline``), with no search.
     """
     person_id = actor.person_id
     if person_id is None or not may_read_own_memory(actor):
@@ -149,6 +173,8 @@ async def document_reply(  # noqa: PLR0911 - one logged return per outcome, as r
     if decision.decision is not AuthorizationStatus.ALLOWED:
         _logged(cue, "denied")
         return DocumentReply(text=None, denied=True)
+    if cue.outline:
+        return await _outline_reply(person_id, cue, levels, outline)
     try:
         found = await search(person_id, cue, levels=levels, client=client, now=now)
     except Exception as exc:  # a database error answers that it does not find it

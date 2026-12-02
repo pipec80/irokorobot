@@ -5,8 +5,15 @@ from __future__ import annotations
 
 import pytest
 from server.cognition.document_cues import PaperAsk, classify_paper_question
+from server.cognition.models import KnowledgeStatus
 from server.cognition.paper_answer import word_paper
-from server.cognition.response_plan import NOT_IN_PAPER
+from server.cognition.response_plan import (
+    NOT_IN_PAPER,
+    InformationNeed,
+    ResponsePlan,
+    ResponseSource,
+    spoken_text,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -136,6 +143,23 @@ def test_a_planted_order_wrapped_over_lines_is_never_quoted_in_part() -> None:
     content = word_paper(paper, PaperAsk.CONTENT)
     assert "transferir" not in content
     assert word_paper(paper, PaperAsk.AMOUNT) == "Según el papel: Total a pagar: $3.210"
+
+
+def test_the_quoted_amount_stays_as_written_and_is_spoken_in_pesos() -> None:
+    """Plan 0092 Task 14: the answer quotes «$12.345»; only the voice says it in words."""
+    quoted = word_paper(_BILL, PaperAsk.AMOUNT)
+    plan = ResponsePlan(
+        need=InformationNeed.PAPER_QUESTION,
+        status=KnowledgeStatus.KNOWN,
+        source=ResponseSource.DETERMINISTIC,
+        response=quoted,
+    )
+
+    assert quoted == "Según el papel: Total a pagar: $12.345"
+    assert plan.response == quoted
+    assert spoken_text(plan) == (
+        "Según el papel: Total a pagar: doce mil trescientos cuarenta y cinco pesos"
+    )
 
 
 def test_the_answer_is_capped() -> None:

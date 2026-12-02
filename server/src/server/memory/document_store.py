@@ -32,16 +32,20 @@ if TYPE_CHECKING:
 
 __all__ = [
     "LEGACY_PIPELINE_VERSION",
+    "OUTLINE_LEAD_CHARS",
+    "OUTLINE_MAX_ENTRIES",
     "DocumentExistsError",
     "DocumentFormat",
     "DocumentHit",
     "DocumentIndexHealth",
     "DocumentLevel",
+    "DocumentOutline",
     "DocumentSearch",
     "DocumentSection",
     "DocumentSource",
     "NewSection",
     "NewSource",
+    "OutlineEntry",
     "SectionContext",
     "count_sections_of_another_model",
     "current_pipeline_version",
@@ -50,6 +54,7 @@ __all__ = [
     "document_index_health",
     "insert_source",
     "mark_section_refused",
+    "outline_entries",
     "projection_counts",
     "readable_titles",
     "section_contexts",
@@ -209,6 +214,40 @@ class DocumentSearch:
     scope_found: bool
     hits: tuple[DocumentHit, ...]
     rejected: int = 0
+
+
+#: Characters of a section's body that an outline entry keeps (its first line is cut from them).
+OUTLINE_LEAD_CHARS: Final = 200
+#: Sections read for an outline at most: the answer holds a handful of topics, so a very long
+#: document is never read whole for it.
+OUTLINE_MAX_ENTRIES: Final = 500
+
+
+@dataclass(frozen=True)
+class OutlineEntry:
+    """What an outline reads of one section: its heading path, the start of its body and its page.
+
+    Its ``repr`` never shows the text.
+    """
+
+    heading: str = field(repr=False)
+    lead: str = field(repr=False)
+    page_from: int | None = None
+
+
+@dataclass(frozen=True)
+class DocumentOutline:
+    """The sections of the one document an outline question names (Plan 0092 Task 14).
+
+    Attributes:
+        scope_found: ``False`` when no readable title holds the named words.
+        title: The document's title.
+        entries: Its sections in position order, at most ``OUTLINE_MAX_ENTRIES``.
+    """
+
+    scope_found: bool
+    title: str = field(default="", repr=False)
+    entries: tuple[OutlineEntry, ...] = ()
 
 
 def _sha256(text: str) -> str:
@@ -477,6 +516,41 @@ async def sections_by_id(
         for r in rows
     }
     return [found[section_id] for section_id in ids if section_id in found]
+
+
+async def outline_entries(
+    source_id: int, *, owner_entity_id: int, levels: frozenset[DocumentLevel]
+) -> list[OutlineEntry]:
+    """Return the sections of one readable source, in position order, for its outline.
+
+    The statement applies the owner and level filters itself, so a source that is not the
+    owner's or not at a readable level yields nothing (ADR 0031 decision 2). Only the heading,
+    the first ``OUTLINE_LEAD_CHARS`` characters of the body and the page are read.
+    """
+    if not levels:
+        return []
+    level_marks, level_params = _marks("level", sorted(levels))
+    cursor = await db.get_conn().execute(
+        "SELECT c.heading, substr(c.body, 1, :lead), c.page_from "  # noqa: S608
+        "FROM document_sections c JOIN document_sources s ON s.id = c.source_id "
+        "WHERE c.source_id = :source AND s.owner_entity_id = :owner "
+        f"AND s.level IN ({level_marks}) ORDER BY c.position LIMIT :limit",
+        {
+            "lead": OUTLINE_LEAD_CHARS,
+            "source": source_id,
+            "owner": owner_entity_id,
+            "limit": OUTLINE_MAX_ENTRIES,
+            **level_params,
+        },
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return [
+        OutlineEntry(
+            heading=str(r[0]), lead=str(r[1]), page_from=None if r[2] is None else int(r[2])
+        )
+        for r in rows
+    ]
 
 
 async def delete_source_row(conn: aiosqlite.Connection, source_id: int) -> int:

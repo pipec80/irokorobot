@@ -88,6 +88,73 @@ def test_the_traps_are_no_cue(message: str) -> None:
     assert classify_document_cue(message) is None
 
 
+@pytest.mark.parametrize(
+    "message, strength, named",
+    [
+        ("¿Qué temas trae el manual de la lavadora?", CueStrength.WEAK, ("manual", "lavadora")),
+        ("¿Qué temas tiene el manual de la lavadora?", CueStrength.WEAK, ("manual", "lavadora")),
+        ("¿De qué trata el manual de la lavadora?", CueStrength.WEAK, ("manual", "lavadora")),
+        ("¿Qué contiene el manual de la lavadora?", CueStrength.WEAK, ("manual", "lavadora")),
+        ("¿Qué contiene mi receta del pan?", CueStrength.STRONG, ("receta", "pan")),
+        (
+            "Iroko, ¿qué temas trae la guía del horno, por favor?",
+            CueStrength.WEAK,
+            ("guia", "horno"),
+        ),
+    ],
+)
+def test_the_outline_question_names_its_document_and_asks_for_no_sentence(
+    message: str, strength: CueStrength, named: tuple[str, ...]
+) -> None:
+    """Plan 0092 Task 14 (Q12): a closed list of outline questions (ADR 0043 decision 5)."""
+    cue = classify_document_cue(message)
+
+    assert cue is not None
+    assert cue.outline
+    assert (cue.strength, cue.named, cue.query, cue.specific) == (
+        strength,
+        named,
+        "",
+        frozenset(),
+    )
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "¿Qué temas trae la televisión hoy?",
+        "¿Qué temas trae el manual?",
+        "¿Qué contiene el manual de la lavadora sobre el filtro?",
+        "¿Qué contiene el manual de la lavadora para el filtro?",
+        "¿De qué trata el manual de la lavadora cuando se atasca?",
+        "¿De qué trata la película?",
+        "¿Qué contiene esta caja?",
+        "El manual de la lavadora trae muchos temas.",
+    ],
+)
+def test_a_question_that_is_not_an_outline_question_never_triggers_the_outline(
+    message: str,
+) -> None:
+    cue = classify_document_cue(message)
+
+    assert cue is None or not cue.outline
+
+
+def test_the_ordinary_cue_is_no_outline_cue() -> None:
+    cue = classify_document_cue("¿Qué dice el manual de la lavadora sobre el filtro?")
+
+    assert cue is not None
+    assert not cue.outline
+
+
+def test_an_outline_question_resolves_to_the_document_need() -> None:
+    resolution = resolve_information_need(
+        "¿Qué temas trae el manual de la lavadora?", documents=True
+    )
+
+    assert resolution.need is InformationNeed.DOCUMENT
+
+
 def test_the_named_document_s_words_are_not_specific() -> None:
     cue = classify_document_cue("¿Qué dice la guía de Santiago sobre el error E21?")
 

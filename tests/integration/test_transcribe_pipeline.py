@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock
 from fastapi.testclient import TestClient
 import httpx
 import pytest
+from server.cognition.models import KnowledgeStatus
+from server.cognition.response_plan import InformationNeed, ResponsePlan, ResponseSource
 from server.exceptions import LLMError, TranscriptionError, TTSError
 from server.routers import transcribe as transcribe_module
 from server.settings import settings
@@ -362,3 +364,50 @@ def test_transcribe_uses_distinct_internal_scopes_per_request(
     assert all(scope not in response.text for scope in scopes for response in responses)
     assert tts_mock.await_count == 2
     assert all(response.json()["llm_response"] == "shared reply" for response in responses)
+
+
+_DOSE_ANSWER = "Según Canario Uno: tome 500 mg c/8 h VO."
+_DOSE_SPOKEN = "Según Canario Uno: tome quinientos miligramos cada ocho horas por vía oral."
+
+
+def _document_plan(need: InformationNeed, offer: str | None = None) -> ResponsePlan:
+    return ResponsePlan(
+        need=need,
+        status=KnowledgeStatus.KNOWN,
+        source=ResponseSource.DETERMINISTIC,
+        response=_DOSE_ANSWER,
+        offer=offer,
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("need", [InformationNeed.DOCUMENT, InformationNeed.PAPER_QUESTION])
+async def test_the_classic_voice_speaks_the_units_in_words_and_returns_the_written_text(
+    need: InformationNeed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Plan 0092 Task 14: the synthesis gets the spoken string; the reply stays as written."""
+    tts_mock = AsyncMock(return_value=("AAAA", 42))
+    monkeypatch.setattr(tts, "synthesize", tts_mock)
+    plan = _document_plan(need)
+
+    await transcribe_module._synthesize_reply(plan)
+
+    tts_mock.assert_awaited_once_with(_DOSE_SPOKEN)
+    assert plan.response == _DOSE_ANSWER
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_the_classic_voice_speaks_the_offer_after_the_spoken_reply_and_falls_back_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tts_mock = AsyncMock(side_effect=[TTSError("down"), ("AAAA", 42)])
+    monkeypatch.setattr(tts, "synthesize", tts_mock)
+
+    await transcribe_module._synthesize_reply(_document_plan(InformationNeed.DOCUMENT, "¿Sí?"))
+
+    assert [call.args[0] for call in tts_mock.await_args_list] == [
+        f"{_DOSE_SPOKEN} ¿Sí?",
+        _DOSE_SPOKEN,
+    ]

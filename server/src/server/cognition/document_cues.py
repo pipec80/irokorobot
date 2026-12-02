@@ -4,7 +4,9 @@ A **strong** cue says the owner's possession: «según mis documentos / papeles 
 documentos …», «¿qué dice mi {tipo} de {nombre} sobre …?», «en mi {tipo} de {nombre}, …». A
 **weak** one does not: «¿qué dice el/la {tipo} de {nombre} sobre …?», «en el/la {tipo} de
 {nombre}, ¿…?». ``{tipo}`` is a closed list. The cue's ``named`` words find the document by its
-title; ``query`` is what to look for inside it. Pure: no I/O.
+title; ``query`` is what to look for inside it. A closed outline question («¿qué temas trae el
+{tipo} de {nombre}?», «¿de qué trata …?», «¿qué contiene …?») has no query: its cue sets
+``outline`` and asks for the document's outline (Plan 0092). Pure: no I/O.
 """
 
 from __future__ import annotations
@@ -59,6 +61,21 @@ _ASKING: Final = re.compile(
 )
 
 
+# The closed outline questions (Plan 0092 Task 14, ADR 0043 decision 5): «¿qué temas trae el manual
+# de la lavadora?», «¿de qué trata …?», «¿qué contiene …?». The name ends the question: a name
+# that goes on with a question word or a preposition («sobre el filtro», «para …», «cuando …») is a
+# question about a sentence of the document, not about its outline.
+_OUTLINE: Final = re.compile(
+    r"^(?:(?:iroko|oye|a ver|por favor) )*"
+    r"(?:que temas (?:trae|tiene)|de que trata|que contiene) "
+    rf"(?P<det>mi|el|la) (?P<type>{_TYPES}) (?:de|del) (?P<name>.+?)(?: (?:iroko|por favor))*$"
+)
+_NOT_AN_OUTLINE_NAME: Final = re.compile(
+    r" (?:sobre|acerca|para|que|cual|cuales|cuanto|cuanta|cuantos|cuantas|como|cuando|donde"
+    r"|con|en|si|por) "
+)
+
+
 @dataclass(frozen=True)
 class DocumentCue:
     """A document question.
@@ -66,15 +83,18 @@ class DocumentCue:
     Attributes:
         strength: Strong when the owner's possession is said, else weak.
         named: The content words of «{tipo} {nombre}» (folded); empty for «mis documentos».
-        query: What to look for, folded.
+        query: What to look for, folded; empty for an outline question.
         specific: The query's specific words (``recall_cues.specific_words``), the named
             document's words left out.
+        outline: ``True`` for «¿qué temas trae el {tipo} de {nombre}?»: the answer is the
+            document's outline, not a quoted sentence.
     """
 
     strength: CueStrength
     named: tuple[str, ...]
     query: str
     specific: frozenset[str] = frozenset()
+    outline: bool = False
 
 
 def _split_about(rest: str) -> tuple[str, str] | None:
@@ -127,6 +147,18 @@ def _framed(message: str, query: str) -> DocumentCue | None:
     return _cue(message, CueStrength.STRONG, f"{match.group('type')} {parts[0]}", parts[1])
 
 
+def _outline_cue(normalized: str) -> DocumentCue | None:
+    """The cue of an outline question («¿qué temas trae el manual de la lavadora?»), or None."""
+    if not (match := _OUTLINE.match(normalized)):
+        return None
+    name = match.group("name")
+    if _NOT_AN_OUTLINE_NAME.search(f" {name} ") or not content_words(name):
+        return None
+    strength = CueStrength.STRONG if match.group("det") == "mi" else CueStrength.WEAK
+    named = content_words(f"{match.group('type')} {name}")
+    return DocumentCue(strength=strength, named=named, query="", outline=True)
+
+
 def classify_document_cue(message: str) -> DocumentCue | None:
     """Return the document question *message* asks, or ``None`` when it asks none.
 
@@ -136,8 +168,12 @@ def classify_document_cue(message: str) -> DocumentCue | None:
     Returns:
         The cue; ``None`` for no cue, or a cue with nothing to look for. «Según mis documentos,
         ¿qué dice el manual del horno sobre …?» still names its document («manual horno»).
+        «¿Qué temas trae el manual de la lavadora?» (and «¿de qué trata …?», «¿qué contiene …?»)
+        is the outline cue: ``outline`` is set and there is no query.
     """
     normalized = normalize_spanish(message)
+    if outline := _outline_cue(normalized):
+        return outline
     for pattern in _ALL_SOURCES:
         if match := pattern.search(normalized):
             query = match.group("query")
