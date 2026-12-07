@@ -64,7 +64,9 @@ questions:
   - {id: n05, klass: named_document, half: tune, raw: "¿Qué dice el manual de la cafetera sobre el depósito de agua?", expect: [{doc: d01, holds: "vacíe el depósito de agua después de cada uso"}]}
   - {id: n06, klass: named_document, half: tune, raw: "¿Qué dice el informe de inventario del taller sobre el esmeril?", expect: [{doc: inventario, holds: "esmeril de banco"}]}
   - {id: n07, klass: named_document, half: check, raw: "¿Qué dice el manual del horno sobre la perilla de programas?", expect: [{doc: horno, page: 22, holds: "se confirman con el botón central"}]}
-  - {id: n08, klass: named_document, half: check, raw: "¿Qué dice el informe de salud de Canario Uno sobre la facturación?", expect: [{doc: informe_uno, page: 30, holds: "titular de la cuenta"}]}
+  # n08 asked for the billing page (page 30), the page with the invented IBAN that the loading
+  # guard now drops on purpose (plan 0092, Task 11); it was moved to page 1, which no other question uses.
+  - {id: n08, klass: named_document, half: check, raw: "¿Qué dice el informe de salud de Canario Uno sobre el documento confidencial?", expect: [{doc: informe_uno, page: 1, holds: "es un documento confidencial"}]}
   - {id: n09, klass: named_document, half: check, raw: "¿Qué dice la receta de las lentejas sobre el remojo?", expect: [{doc: d06, holds: "remoje las lentejas durante una hora"}]}
   - {id: n10, klass: named_document, half: check, raw: "¿Qué dice el folleto de precios del taller sobre la alineación?", expect: [{doc: precios, holds: "alineación de ruedas"}]}
   - {id: n11, klass: named_document, half: check, raw: "¿Qué dice el manual del ventilador sobre las aspas?", expect: [{doc: d05, holds: "limpie las aspas del ventilador con un paño húmedo"}]}

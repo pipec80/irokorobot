@@ -1,26 +1,44 @@
-"""Units and abbreviations in words, before the voice (Plan 0092, ADR 0043 decision 5).
+"""Units and Spanish numerals: one table for the voice and the lexical search (Plan 0092, ADR 0043).
 
 A closed dictionary: «Tome 500 mg c/8 h VO» is spoken «Tome quinientos miligramos cada ocho horas
 por vía oral» and «$12.345» is spoken in pesos. Only the string handed to the voice changes; the
-stored and quoted text stays as written. Pure: no I/O, no model, nothing logged.
+stored and quoted text stays as written. Pure: no I/O, no model, nothing logged, the standard
+library only (the core's voice and the memory's search both import it, so it imports neither).
 
-The dictionary is closed on purpose and covers what the canaries need: the units ``mg``, ``g``,
-``kg``, ``ml``, ``l``, ``h``, ``min``, ``km`` and ``°C`` after a whole number, ``c/N h`` («cada N
-horas»), ``$`` before a whole amount, and the routes ``VO``, ``IM`` and ``IV`` right after a dose
-(so «Tomo IV» stays as written). A decimal («2,5 mg»), a number above 999 999 and any other unit
-are left exactly as written, and so is anything that a rendering could turn into another meaning
-(a signed number, a range, a ratio, a fraction, a product, a number grouped by a space, another
-currency): when in doubt the whole expression stays as written. No text is changed that the
-dictionary does not name.
+This module holds the **one** table of units (``UNITS``: written forms, spoken singular and
+plural, gender, lexical key) and the **one** set of Spanish numerals. The voice
+(``render_spoken``) derives from them; so does the lexical fold of ``memory.document_lexical``
+(«cinco kilómetros» and «5 km» are one key), so a unit the voice speaks folds back to the key of
+its written form and every abbreviation the search folds is spoken.
+
+The dictionary is closed on purpose and covers what the canaries need: the units of ``UNITS``
+after a whole number, ``c/N h`` («cada N horas»), ``$`` before a whole amount, and the routes
+``VO``, ``IM`` and ``IV`` right after a dose (so «Tomo IV» stays as written). A decimal
+(«2,5 mg»), a number above 999 999 and any other unit are left exactly as written, and so is
+anything that a rendering could turn into another meaning (a signed number, a range, a ratio, a
+fraction, a product, a number grouped by a space, another currency): when in doubt the whole
+expression stays as written. No text is changed that the dictionary does not name.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import re
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
-__all__ = ["MAX_SPOKEN_NUMBER", "number_words", "render_spoken"]
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+__all__ = [
+    "HUNDREDS",
+    "MAX_SPOKEN_NUMBER",
+    "TENS",
+    "UNDER_THIRTY",
+    "UNITS",
+    "Unit",
+    "number_words",
+    "render_spoken",
+]
 
 #: The largest number put in words (a larger one stays in digits).
 MAX_SPOKEN_NUMBER: Final = 999_999
@@ -80,27 +98,86 @@ _TWENTY: Final = 20
 _THIRTY: Final = 30
 
 
-@dataclass(frozen=True)
-class _Unit:
-    """How a unit is spoken: its singular and plural, and whether its noun is feminine."""
+def _feminine_hundred(word: str) -> str:
+    """«doscientos» as «doscientas»."""
+    return f"{word.removesuffix('os')}as"
 
+
+#: Every Spanish word that is a number from 0 to 29, with its value: the masculine and feminine
+#: «un» and «una» and the apocopated «veintiún» too. The numbers the lexical fold reads come from
+#: here, so a number the voice speaks is a number the search reads.
+UNDER_THIRTY: Final[Mapping[str, int]] = {
+    **{word: value for value, word in enumerate((*_ONES, *_TEENS, *_TWENTIES))},
+    _ONE_MASCULINE: 1,
+    _ONE_FEMININE: 1,
+    f"{_TWENTY_ONE_STEM}ún": 21,
+    f"{_TWENTY_ONE_STEM}{_ONE_FEMININE}": 21,
+}
+#: The words for 30, 40 … 90, with their value.
+TENS: Final[Mapping[str, int]] = {word: 10 * tens for tens, word in _TENS.items()}
+#: The words for 100 («cien» and «ciento») to 900, masculine and feminine, with their value.
+HUNDREDS: Final[Mapping[str, int]] = {
+    "cien": _PER_HUNDRED,
+    **{word: _PER_HUNDRED * hundreds for hundreds, word in _HUNDREDS.items()},
+    **{
+        _feminine_hundred(word): _PER_HUNDRED * hundreds
+        for hundreds, word in _HUNDREDS.items()
+        if hundreds > 1
+    },
+}
+
+
+@dataclass(frozen=True)
+class Unit:
+    """One row of the table: how a unit is written, spoken and keyed.
+
+    Attributes:
+        key: The lexical key (the short form the search folds every spelling into).
+        singular: The spoken noun for one («miligramo»).
+        plural: The spoken noun for any other amount («miligramos»).
+        written: The abbreviations as written after a number («mg»), each spoken in words.
+        words: Other spellings in words the search folds but the voice has no need to speak
+            («kilo»); the singular and the plural are folded too.
+        feminine: Whether the noun is feminine («una hora»).
+        dose: Whether a route («VO», «IM», «IV») may follow it as a dose.
+    """
+
+    key: str
     singular: str
     plural: str
+    written: tuple[str, ...] = ()
+    words: tuple[str, ...] = ()
     feminine: bool = False
+    dose: bool = True
+
+    @property
+    def spellings(self) -> tuple[str, ...]:
+        """Every spelling of the unit: the abbreviations, the key, the nouns and the other words."""
+        return tuple(
+            dict.fromkeys((self.key, *self.written, self.singular, self.plural, *self.words))
+        )
 
 
-_UNITS: Final = {
-    "mg": _Unit("miligramo", "miligramos"),
-    "kg": _Unit("kilogramo", "kilogramos"),
-    "g": _Unit("gramo", "gramos"),
-    "ml": _Unit("mililitro", "mililitros"),
-    "l": _Unit("litro", "litros"),
-    "h": _Unit("hora", "horas", feminine=True),
-    "min": _Unit("minuto", "minutos"),
-    "km": _Unit("kilómetro", "kilómetros"),
-    "°C": _Unit("grado Celsius", "grados Celsius"),
-}
-_PESOS: Final = _Unit("peso", "pesos")
+#: The closed table of units: the voice and the lexical fold both read it and no other.
+UNITS: Final[tuple[Unit, ...]] = (
+    Unit("mg", "miligramo", "miligramos", written=("mg",)),
+    Unit(
+        "mcg",
+        "microgramo",
+        "microgramos",
+        written=("mcg", "\N{MICRO SIGN}g", "\N{GREEK SMALL LETTER MU}g"),
+    ),
+    Unit("g", "gramo", "gramos", written=("g", "gr")),
+    Unit("kg", "kilogramo", "kilogramos", written=("kg",), words=("kilo", "kilos")),
+    Unit("ml", "mililitro", "mililitros", written=("ml",)),
+    Unit("l", "litro", "litros", written=("l",)),
+    Unit("h", "hora", "horas", written=("h", "hr", "hrs"), feminine=True),
+    Unit("min", "minuto", "minutos", written=("min",)),
+    Unit("km", "kilómetro", "kilómetros", written=("km",), dose=False),
+    Unit("°C", "grado Celsius", "grados Celsius", written=("°C",), dose=False),
+)
+_BY_WRITTEN: Final = {written: unit for unit in UNITS for written in unit.written}
+_PESOS: Final = Unit("$", "peso", "pesos")
 _ROUTES: Final = {
     "VO": "por vía oral",
     "IM": "por vía intramuscular",
@@ -110,7 +187,8 @@ _ROUTES: Final = {
 # signed number, a range, a ratio, a fraction, a product, a number grouped by a space, and a
 # currency code are all left alone. Only escapes are used for the marks that look alike
 # (hyphen, en dash, minus sign, multiplication sign, no-break space), so the source holds none.
-_DIGITS: Final = r"\d{1,3}(?:\.\d{3})+|\d+"
+# The first group of a thousands number never starts with a zero: «0.125» is a decimal.
+_DIGITS: Final = r"[1-9]\d{0,2}(?:\.\d{3})+|\d+"
 # A whole number as written: thousands with a point («12.345») or plain digits.
 _NUMBER: Final = rf"(?P<n>{_DIGITS})"
 _WHOLE: Final = re.compile(_DIGITS)
@@ -129,7 +207,7 @@ _LEFT: Final = (
     rf"(?<!\d{_SPACE}[x{_TIMES}]{_SPACE})"
 )
 _NOT_BEFORE_DIGIT: Final = r"(?![.,]?\d)"
-_UNIT_CODES: Final = "mg|kg|km|ml|min|°C|g|h|l"
+_UNIT_CODES: Final = "|".join(sorted(map(re.escape, _BY_WRITTEN), key=len, reverse=True))
 # «8 y 10 h»: a bare number (or a quantity, or a signed one that is then left whole) joined to a
 # quantity by «y», «a» or «o» is spoken with it, never half. A unit followed by «/» («mg/kg»,
 # «km/h») or by a dash and a number or «$» («8 h-10 h») is a ratio or a range: it is matched only
@@ -148,7 +226,11 @@ _CURRENCY: Final = re.compile(
     rf"(?!{_GAP}[A-Z]{{2,4}}\b)(?!{_GAP}[{_OPERATORS}]{_GAP}[$\d])"
 )
 _AFTER_A_DOSE: Final = "|".join(
-    ("miligramos?", "kilogramos?", "gramos?", "mililitros?", "litros?", "horas?", "minutos?")
+    sorted(
+        (re.escape(noun) for unit in UNITS if unit.dose for noun in (unit.singular, unit.plural)),
+        key=len,
+        reverse=True,
+    )
 )
 _ROUTE: Final = re.compile(rf"\b(?P<dose>{_AFTER_A_DOSE}) (?P<route>VO|IM|IV)\b")
 _EVERY_ONE: Final = "cada hora"
@@ -185,7 +267,7 @@ def _below_thousand(number: int, *, feminine: bool, bare: bool) -> str:
     parts: list[str] = []
     if hundreds:
         word = _HUNDREDS[hundreds]
-        parts.append(f"{word.removesuffix('os')}as" if feminine and hundreds > 1 else word)
+        parts.append(_feminine_hundred(word) if feminine and hundreds > 1 else word)
     if rest:
         parts.append(_below_hundred(rest, feminine=feminine, bare=bare))
     return " ".join(parts)
@@ -227,7 +309,7 @@ def _amount(digits: str) -> int | None:
     return number if number <= MAX_SPOKEN_NUMBER else None
 
 
-def _words(digits: str, unit: _Unit, *, with_noun: bool = True) -> str | None:
+def _words(digits: str, unit: Unit, *, with_noun: bool = True) -> str | None:
     """«{number in words} {unit}» (the number alone without the noun), or ``None`` above the limit."""
     number = _amount(digits)
     if number is None:
@@ -238,21 +320,21 @@ def _words(digits: str, unit: _Unit, *, with_noun: bool = True) -> str | None:
     return f"{spoken} {unit.singular if number == 1 else unit.plural}"
 
 
-def _lead(match: re.Match[str], unit: _Unit) -> str | None:
+def _lead(match: re.Match[str], unit: Unit) -> str | None:
     """The spoken lead of «8 y 10 h» («ocho»; with its own unit when it has one), or ``None``
     when it is signed or not a whole number: the expression is then left whole."""
     lead = match.group("lead")
     if not _WHOLE.fullmatch(lead):
         return None
     if code := match.group("lead_unit"):
-        return _words(lead, _UNITS[code])
+        return _words(lead, _BY_WRITTEN[code])
     return _words(lead, unit, with_noun=False)
 
 
 def _quantity(match: re.Match[str]) -> str:
     if match.group("joined"):
         return match.group(0)
-    unit = _UNITS[match.group("unit")]
+    unit = _BY_WRITTEN[match.group("unit")]
     spoken = _words(match.group("n"), unit)
     if match.group("lead") is None:
         return match.group(0) if spoken is None else spoken

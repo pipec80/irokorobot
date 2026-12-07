@@ -2,10 +2,10 @@
 
 A PDF page with no text layer is an image. ``pypdfium2`` renders it (200 DPI, never past 40
 megapixels) and the OCR (``server.vision.ocr_reader.ocr_page``) reads it, giving the page's text
-and its lowest line score; a blank page is empty text without asking the OCR. Printed characters are all that is read: no code on a page is ever
-detected, decoded or followed (ADR 0042 decision 3, ADR 0043 decision 1). ``ScannedPages`` reads
-one page at a time, for the PDF read page by page (``document_extract``), and ``scanned_pages``
-reads a whole PDF that way. Run only inside the extraction's child process, which reports its
+and its lowest line score; a blank page is empty text without asking the OCR. Printed characters
+are all that is read: no code on a page is ever detected, decoded or followed (ADR 0042 decision
+3, ADR 0043 decision 1). ``ScannedPages`` reads one page at a time, for the PDF read page by page
+(``document_extract``). Run only inside the extraction's child process, which reports its
 progress after every page so the parent can follow its deadline per page.
 """
 
@@ -14,14 +14,7 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Final, Self
 
-from server.memory.document_gate import (
-    MAX_PDF_PAGES,
-    NO_TEXT,
-    TOO_MANY_PAGES,
-    UNREADABLE,
-    DocumentRefusedError,
-    Progress,
-)
+from server.memory.document_gate import MAX_PDF_PAGES, UNREADABLE, DocumentRefusedError
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -37,7 +30,6 @@ __all__ = [
     "MAX_SCANNED_PAGES",
     "RENDER_DPI",
     "ScannedPages",
-    "scanned_pages",
 ]
 
 #: The most pages any PDF may have, typed or scanned (the gate's cap, which the parent enforces).
@@ -170,40 +162,3 @@ class ScannedPages:
         if self._document is not None:
             self._document.close()
             self._document = None
-
-
-def scanned_pages(
-    path: Path,
-    *,
-    max_pages: int = MAX_SCANNED_PAGES,
-    dpi: int = RENDER_DPI,
-    progress: Progress,
-) -> tuple[str, ...]:
-    """The text of each page of a PDF, every page read by the OCR.
-
-    Args:
-        path: A PDF the gate has accepted and whose active content was already refused.
-        max_pages: The most pages read; a longer PDF is refused before any is rendered.
-        dpi: The resolution a page is rendered at (lowered for a page past 40 megapixels).
-        progress: Told ``(0, total)`` before the first page is rendered, then ``(i, total)`` after
-            each page.
-
-    Returns:
-        One text per page (empty for a blank page); lines are joined by a line break.
-
-    Raises:
-        DocumentRefusedError: ``TOO_MANY_PAGES``, ``UNREADABLE`` when pdfium cannot open
-            or render it, or ``NO_TEXT`` when no page holds any text.
-    """
-    with ScannedPages(path, dpi) as pages:
-        total = len(pages)
-        if total > max_pages:
-            raise DocumentRefusedError(TOO_MANY_PAGES)
-        progress(0, total)
-        texts: list[str] = []
-        for index in range(total):
-            texts.append(pages.read(index)[0])
-            progress(index + 1, total)
-    if not any(texts):
-        raise DocumentRefusedError(NO_TEXT)
-    return tuple(texts)

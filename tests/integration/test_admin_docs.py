@@ -236,7 +236,8 @@ async def test_the_report_before_si_counts_what_the_reading_found_and_never_a_te
 
     assert code == 0, lines
     assert "Páginas: 100 con texto, 48 leídas por OCR, 2 vacías, 3 dudosas." in lines
-    assert "Líneas repetidas quitadas: 148." in lines
+    # The exact header keeps its first page: 147 of its 148 copies go (F4a).
+    assert "Líneas repetidas quitadas: 147." in lines
     assert "Quité 1 sección porque tenía una clave o un código." in lines
     assert any(line.startswith("Lectura: ") for line in lines)
     assert any("147 secciones" in line for line in lines)

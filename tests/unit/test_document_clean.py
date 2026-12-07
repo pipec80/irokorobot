@@ -39,13 +39,14 @@ def _manual() -> ExtractedText:
     return ExtractedText(format="pdf", pages=pages, confidences=(0.9, None, 0.8, 0.7))
 
 
-def test_the_running_header_and_footer_reach_no_stored_section() -> None:
+def test_the_page_footer_reaches_no_section_and_the_exact_header_only_the_first() -> None:
     sections = cut_sections(_manual(), max_chars=1200)
 
     assert len(sections) == _PAGES
     for section in sections:
-        assert "Manual Canario" not in section.body
         assert "Página" not in section.body
+    # F4a: an exact repeat keeps its first occurrence and loses the later ones.
+    assert [("Manual Canario" in s.body) for s in sections] == [True, False, False, False]
     assert [s.page_from for s in sections] == [1, 2, 3, 4]
     assert [s.ocr_confidence for s in sections] == [0.9, None, 0.8, 0.7]
 
@@ -54,8 +55,8 @@ def test_a_footer_that_repeats_only_after_masking_its_digits_is_dropped() -> Non
     cleaned = clean_document(_manual())
 
     assert all("Página" not in page for page in cleaned.pages)
-    assert all(_HEADER not in page for page in cleaned.pages)
-    assert cleaned.dropped_lines == 2 * _PAGES
+    assert [_HEADER in page for page in cleaned.pages] == [True, False, False, False]
+    assert cleaned.dropped_lines == (_PAGES - 1) + _PAGES
 
 
 def test_a_body_line_with_its_own_number_unit_or_code_is_kept() -> None:
@@ -138,7 +139,8 @@ def test_page_count_order_and_confidences_survive() -> None:
 
     assert len(cleaned.pages) == len(text.pages)
     assert zipped.confidences == (0.9, None, 0.8, 0.7)
-    assert [p.splitlines()[0] for p in cleaned.pages] == [
+    # Four body lines on every page, the first page also keeping the header above them.
+    assert [p.splitlines()[-4] for p in cleaned.pages] == [
         f"zzcapitulo {word} del filtro canario." for word in _OPENINGS
     ]
 
@@ -161,13 +163,13 @@ def test_a_line_on_two_of_three_pages_is_kept() -> None:
     assert cleaned.dropped_lines == 0
 
 
-def test_a_header_on_all_three_of_three_pages_is_dropped() -> None:
+def test_a_header_on_all_three_of_three_pages_keeps_its_first_occurrence() -> None:
     pages = tuple(f"{_HEADER}\nzzcuerpo {word}" for word in ("alfa", "beta", "gamma"))
 
     cleaned = clean_document(ExtractedText(format="pdf", pages=pages))
 
-    assert cleaned.pages == ("zzcuerpo alfa", "zzcuerpo beta", "zzcuerpo gamma")
-    assert cleaned.dropped_lines == 3
+    assert cleaned.pages == (f"{_HEADER}\nzzcuerpo alfa", "zzcuerpo beta", "zzcuerpo gamma")
+    assert cleaned.dropped_lines == 2
 
 
 def test_a_header_and_footer_with_trailing_spaces_are_still_dropped() -> None:
@@ -178,8 +180,8 @@ def test_a_header_and_footer_with_trailing_spaces_are_still_dropped() -> None:
 
     cleaned = clean_document(ExtractedText(format="pdf", pages=pages))
 
-    assert cleaned.pages == ("zzcuerpo alfa", "zzcuerpo beta", "zzcuerpo gamma")
-    assert cleaned.dropped_lines == 6
+    assert cleaned.pages == (f"{_HEADER}  \nzzcuerpo alfa", "zzcuerpo beta", "zzcuerpo gamma")
+    assert cleaned.dropped_lines == 2 + 3
 
 
 def test_a_page_made_only_of_repeated_lines_stays_a_page() -> None:
@@ -187,4 +189,136 @@ def test_a_page_made_only_of_repeated_lines_stays_a_page() -> None:
 
     cleaned = clean_document(ExtractedText(format="pdf", pages=pages))
 
-    assert cleaned.pages == ("", "", "", "texto propio")
+    assert cleaned.pages == (_HEADER, "", "", "texto propio")
+
+
+# --- Final review F3/F4: a figure of its own is never a page counter ----------------------------
+
+
+def _pdf(*pages: str) -> ExtractedText:
+    return ExtractedText(format="pdf", pages=pages)
+
+
+def test_a_running_header_with_a_page_label_is_dropped_on_every_page() -> None:
+    pages = tuple(
+        f"Clínica Canario — Confidencial — Pág. {n} de {_PAGES}\nzzcuerpo {word} del informe."
+        for n, word in enumerate(_OPENINGS, start=1)
+    )
+
+    cleaned = clean_document(_pdf(*pages))
+
+    assert cleaned.pages == tuple(f"zzcuerpo {word} del informe." for word in _OPENINGS)
+    assert cleaned.dropped_lines == _PAGES
+
+
+def test_a_footer_whose_number_is_the_page_plus_a_constant_is_dropped() -> None:
+    pages = tuple(f"zzcuerpo {word}\nFolio interno {n + 10}" for n, word in enumerate(_OPENINGS, 1))
+
+    cleaned = clean_document(_pdf(*pages))
+
+    assert cleaned.pages == tuple(f"zzcuerpo {word}" for word in _OPENINGS)
+
+
+@pytest.mark.parametrize("label", ["Pág. {n}", "Pag {n} de 9", "PÁGINA {n}", "pagina {n}"])
+def test_a_page_label_that_skips_numbers_is_still_a_page_label(label: str) -> None:
+    # The numbers skip (no constant offset from the page), so only the label itself tells.
+    pages = tuple(
+        f"zzcuerpo {word}\n{label.format(n=n)}"
+        for word, n in zip(_OPENINGS, (1, 2, 4, 7), strict=True)
+    )
+
+    cleaned = clean_document(_pdf(*pages))
+
+    assert cleaned.pages == tuple(f"zzcuerpo {word}" for word in _OPENINGS)
+
+
+def test_the_dose_on_the_last_line_of_each_page_is_kept() -> None:
+    doses = (250, 500, 750, 1000, 125, 50)
+    pages = tuple(
+        "\n".join(
+            [
+                f"Informe diario {n}",
+                *(f"Linea propia {k} del dia {n} sin cifras" for k in range(8)),
+                f"Dosis indicada: {dose} mg",
+            ]
+        )
+        for n, dose in enumerate(doses, start=1)
+    )
+
+    cleaned = clean_document(_pdf(*pages))
+
+    for dose, page in zip(doses, cleaned.pages, strict=True):
+        assert page.splitlines()[-1] == f"Dosis indicada: {dose} mg"
+
+
+def test_a_total_with_thousands_on_the_last_line_of_each_page_is_kept() -> None:
+    totals = ("12.345", "9.870", "15.002", "11.111")
+    pages = tuple(
+        f"Boleta de luz\nConsumo del mes en kWh {word}.\nTotal a pagar: ${total}"
+        for word, total in zip(_OPENINGS, totals, strict=True)
+    )
+
+    cleaned = clean_document(_pdf(*pages))
+
+    for total, page in zip(totals, cleaned.pages, strict=True):
+        assert page.splitlines()[-1] == f"Total a pagar: ${total}"
+
+
+def test_an_exact_warning_on_every_page_stays_on_the_first_only() -> None:
+    warning = "No mezclar con alcohol."
+    pages = tuple(
+        f"Capítulo {word}\nzzcuerpo {word}.\n{warning}\nPág. {n}"
+        for n, word in enumerate(_OPENINGS, start=1)
+    )
+
+    cleaned = clean_document(_pdf(*pages))
+
+    assert [warning in page for page in cleaned.pages] == [True, False, False, False]
+    assert all("Pág." not in page for page in cleaned.pages)
+
+
+@pytest.mark.parametrize(
+    "footer",
+    ["Página {n} de 120", "Rev. 2024 | {n}", "Manual WM12 · {n}", "{n}/120", "- {n} -"],
+)
+def test_a_counter_whose_other_numbers_never_change_is_still_dropped(footer: str) -> None:
+    pages = tuple(
+        f"zzcuerpo {word}.\n{footer.format(n=n)}" for n, word in enumerate(_OPENINGS, start=1)
+    )
+
+    cleaned = clean_document(_pdf(*pages))
+
+    assert cleaned.pages == tuple(f"zzcuerpo {word}." for word in _OPENINGS)
+
+
+def test_a_day_diary_with_a_dose_that_changes_per_day_is_kept() -> None:
+    doses = (40, 30, 20, 10)
+    pages = tuple(
+        f"zzcuerpo {word}.\nDía {n}: tomar {dose} mg de prednisona"
+        for n, (word, dose) in enumerate(zip(_OPENINGS, doses, strict=True), start=1)
+    )
+
+    cleaned = clean_document(_pdf(*pages))
+
+    assert cleaned.pages == pages
+    assert cleaned.dropped_lines == 0
+
+
+def test_a_weekly_table_with_a_changing_figure_is_kept_whole() -> None:
+    doses = (20, 15, 10, 5)
+    pages = tuple(f"Pauta Canario\nSemana {n}: {dose} mg" for n, dose in enumerate(doses, start=1))
+
+    cleaned = clean_document(_pdf(*pages))
+
+    assert [page.splitlines()[-1] for page in cleaned.pages] == [
+        f"Semana {n}: {dose} mg" for n, dose in enumerate(doses, start=1)
+    ]
+
+
+def test_three_identical_pages_keep_the_first_one_whole() -> None:
+    page = "Receta médica\nPaciente: Canario Uno\nAmoxicilina 500 mg c/8 h por 7 días."
+
+    cleaned = clean_document(_pdf(page, page, page))
+
+    assert cleaned.pages == (page, "", "")
+    assert cleaned.dropped_lines == 6

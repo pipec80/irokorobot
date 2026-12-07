@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Final
 
 from server.memory.document_clean import clean_document
 from server.memory.document_extract import DocumentRefusedError
+from server.memory.document_office import CELL_SEPARATOR
 from server.memory.document_store import NewSection
 
 if TYPE_CHECKING:
@@ -23,9 +24,9 @@ if TYPE_CHECKING:
     from server.memory.document_extract import ExtractedText
 
 __all__ = [
-    "CELL_SEPARATOR",
     "MAX_PDF_SECTIONS",
     "MAX_SECTIONS",
+    "PATH_JOIN",
     "ROW_SEPARATOR",
     "SECTION_MAX_CHARS",
     "TABLE_FORMATS",
@@ -65,11 +66,10 @@ _BLANK_LINES: Final = re.compile(r"\n\s*\n")
 _SENTENCE_END: Final = re.compile(r"(?<=[.!?…])\s+")
 #: The refusal of a document with more sections than ``max_sections`` allows.
 TOO_LONG: Final = "Ese documento es demasiado largo; no lo guardo."
-_PATH_JOIN: Final = " > "
+#: What joins the headings of a section's path (the outline of a document splits it again).
+PATH_JOIN: Final = " > "
 #: What joins the rows (or paragraphs) of a body: a blank line.
 ROW_SEPARATOR: Final = "\n\n"
-#: How a table row joins its cells (the Office readers write ``Header: value; Header: value``).
-CELL_SEPARATOR: Final = "; "
 
 
 #: Formats whose every line is a unit (a table row, a Word paragraph): never folded or cut.
@@ -169,7 +169,7 @@ def _markdown_blocks(text: str) -> Iterator[tuple[str, str]]:
     lines: list[str] = []
 
     def heading() -> str:
-        return _PATH_JOIN.join(title for _, title in path)[-_MAX_HEADING:]
+        return PATH_JOIN.join(title for _, title in path)[-_MAX_HEADING:]
 
     for line in text.splitlines():
         if match := _HEADING.match(line):

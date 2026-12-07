@@ -27,31 +27,25 @@ import time
 from typing import TYPE_CHECKING, Final
 
 from server.memory.document_clean import clean_document
-from server.memory.document_extract import DocumentRefusedError
-from server.memory.document_secrets import flags_secret
+from server.memory.document_extract import DOUBTFUL_OCR_BELOW, DocumentRefusedError
+from server.memory.document_gate import EMPTY, NO_TEXT, NO_TEXT_IN_IMAGE
+from server.memory.document_secrets import flags_secret, flags_secret_joined
 from server.memory.document_sections import SECTION_MAX_CHARS, cut_sections
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from server.memory.document_clean import CleanedDocument
     from server.memory.document_extract import ExtractedText
     from server.memory.document_store import NewSection
 
 __all__ = [
     "BOUNDARY_CHARS",
-    "DOUBTFUL_OCR_BELOW",
     "HOLDS_A_CODE",
     "IngestionReport",
     "prepare_document",
     "report_lines",
 ]
-
-#: A page the OCR read with a lowest line score under this is «doubtful».
-#: Provisional (Pipec, 2026-12-01): the measured rule (every reading >= c has CER <= 5 %) gave
-#: 0.99 on 123 synthetic frames because RapidOCR's line score barely separates good from bad
-#: readings (correct 0.939-0.9996; wrong 0.9552 and 0.9994); 0.95 marks the moire-like readings
-#: (CER 3-5 %). Recalibrated on real scans in Task 18.
-DOUBTFUL_OCR_BELOW: Final = 0.95
 
 #: The refusal of a document that holds a code and has no section left to keep, or whose kept
 #: text still holds one (also the admin audit's ``secret`` and the alta's ``holds_a_code``).
@@ -63,9 +57,10 @@ _VIEW_JOIN: Final = "\n"
 _SENTENCE_ENDS: Final = (".", "!", "?", "…", ";")
 # A sentence ends at a full stop and its space, or at a line break (a heading has no full stop).
 _SENTENCE_SPLIT: Final = re.compile(r"(?<=[.!?…;])\s+|\s*\n\s*")
-_GLUES: Final = (" ", "\n")
 _PDF: Final = "pdf"
 _PAGED_FORMATS: Final = frozenset({_PDF, "image"})
+# The refusal of a document with no section left, by format (the closed reasons of the gate).
+_NO_TEXT_REASON: Final = {_PDF: NO_TEXT, "image": NO_TEXT_IN_IMAGE}
 _PAGES_LINE: Final = "Páginas: {text} con texto, {ocr}, {empty}, {doubtful}."
 _REPEATED_LINE: Final = "Líneas repetidas quitadas: {count}."
 _NONE_DROPPED: Final = "No quité ninguna sección."
@@ -99,10 +94,13 @@ class IngestionReport:
     seconds: float
 
 
-def _count_pages(text: ExtractedText) -> tuple[int, int, int, int]:
-    """``(text layer, OCR, empty, doubtful)`` page counts of *text*."""
+def _count_pages(text: ExtractedText, cleaned: CleanedDocument) -> tuple[int, int, int, int]:
+    """``(text layer, OCR, empty, doubtful)`` page counts of *text*.
+
+    A page is empty when it has no text once the cleaning removed the lines it repeats.
+    """
     layer = ocr = empty = doubtful = 0
-    for page, confidence in zip(text.pages, text.confidences, strict=True):
+    for page, confidence in zip(cleaned.pages, text.confidences, strict=True):
         if not page.strip():
             empty += 1
         elif confidence is None:
@@ -116,15 +114,6 @@ def _count_pages(text: ExtractedText) -> tuple[int, int, int, int]:
 def _view(section: NewSection) -> str:
     """What a section says: its heading path, then its body (a code can sit in either)."""
     return f"{section.heading}{_VIEW_JOIN}{section.body}" if section.heading else section.body
-
-
-def _flags_joined(parts: Sequence[str]) -> bool:
-    """Whether *parts* joined with a space, or with a line break, hold a code.
-
-    The two joins matter: a space is the glue the cutter packs words with (an IBAN's groups are
-    separated by spaces), a line break is how pages and paragraphs follow each other.
-    """
-    return any(flags_secret(glue.join(parts)) for glue in _GLUES)
 
 
 def _mid_cut(view: str) -> bool:
@@ -154,7 +143,7 @@ def _carries_over(before: str, after: str, *, left_alone: bool) -> bool:
     tokens = (before if left_alone else after).split()
     for trimmed in range(len(tokens)):
         piece = " ".join(tokens[trimmed:] if left_alone else tokens[: len(tokens) - trimmed])
-        if not flags_secret(piece) and _flags_joined(
+        if not flags_secret(piece) and flags_secret_joined(
             [piece, after] if left_alone else [before, piece]
         ):
             return True
@@ -178,7 +167,7 @@ def _cut_carries_a_code(left: str, right: str, *, left_alone: bool, right_alone:
         or _mid_cut(left)
         or _carries_over(before, after, left_alone=left_alone)
     )
-    return crosses and _flags_joined([before, after])
+    return crosses and flags_secret_joined([before, after])
 
 
 def _flagged(sections: Sequence[NewSection]) -> set[int]:
@@ -220,8 +209,10 @@ def _raw_text_flags(text: ExtractedText, touched: set[int | None], *, dropped: b
     dropped ones) are checked raw. Any other format is checked raw only when nothing was dropped.
     """
     if text.format == _PDF:
-        return _flags_joined([p for n, p in enumerate(text.pages, start=1) if n not in touched])
-    return not dropped and _flags_joined(text.pages)
+        return flags_secret_joined(
+            [p for n, p in enumerate(text.pages, start=1) if n not in touched]
+        )
+    return not dropped and flags_secret_joined(text.pages)
 
 
 def prepare_document(
@@ -238,7 +229,8 @@ def prepare_document(
 
     Raises:
         DocumentRefusedError: If the document has more sections than its format allows, or if a
-            code is left after the drops (or every section was dropped): ``HOLDS_A_CODE``.
+            code is left after the drops (or every section was dropped): ``HOLDS_A_CODE``; or if
+            no section is left at all: the gate's reason for a document with no text.
     """
     cut = cut_sections(text, max_chars=SECTION_MAX_CHARS)
     dropped = _flagged(cut)
@@ -247,18 +239,21 @@ def prepare_document(
     # the raw text (the cleaning can remove a label from its value).
     if (
         (dropped and not kept)
-        or _flags_joined([_view(section) for section in kept])
+        or flags_secret_joined([_view(section) for section in kept])
         or _raw_text_flags(text, {cut[i].page_from for i in dropped}, dropped=bool(dropped))
     ):
         raise DocumentRefusedError(HOLDS_A_CODE)
-    layer, ocr, empty, doubtful = _count_pages(text)
+    if not kept:  # nothing was dropped for a code, so there was no text to keep
+        raise DocumentRefusedError(_NO_TEXT_REASON.get(text.format, EMPTY))
+    cleaned = clean_document(text)
+    layer, ocr, empty, doubtful = _count_pages(text, cleaned)
     report = IngestionReport(
         has_pages=text.format in _PAGED_FORMATS,
         pages_text_layer=layer,
         pages_ocr=ocr,
         pages_empty=empty,
         pages_doubtful=doubtful,
-        repeated_lines=clean_document(text).dropped_lines,
+        repeated_lines=cleaned.dropped_lines,
         sections_dropped=len(dropped),
         seconds=time.monotonic() - started_at,
     )

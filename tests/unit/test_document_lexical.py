@@ -50,6 +50,46 @@ def test_the_number_words_and_the_units_are_a_closed_dictionary(text: str, expec
 
 
 @pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("cinco kilómetros", "5 km"),
+        ("cinco kilometros", "5 km"),
+        ("5 KM", "5 km"),
+        ("un kilómetro", "1 km"),
+        ("cuarenta grados Celsius", "40 °C"),
+        ("un grado Celsius", "1 °C"),
+        ("40 °C", "40 °C"),
+        ("40°c", "40 °C"),
+        ("veinte mcg", "20 mcg"),
+        ("veinte microgramos", "20 mcg"),
+        ("3 gr", "3 g"),
+    ],
+)
+def test_every_unit_the_voice_speaks_has_the_key_of_its_written_form(
+    text: str, expected: str
+) -> None:
+    """The voice and the fold read one table (Plan 0092 review fix)."""
+    assert fold_lexical(text) == expected
+
+
+def test_a_spoken_kilometer_and_a_written_one_are_the_same_key() -> None:
+    assert fold_lexical("cinco kilómetros") == fold_lexical("5 km")
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("cuántos kilómetros", ("km",)),
+        ("a cuántos grados Celsius", ("°C",)),
+        ("cuántos grados", ()),
+        ("cuántos microgramos", ("mcg",)),
+    ],
+)
+def test_the_unit_keys_know_the_whole_table(text: str, expected: tuple[str, ...]) -> None:
+    assert unit_keys(text) == expected
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "ocho hijos",

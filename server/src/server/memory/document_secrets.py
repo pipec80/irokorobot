@@ -50,9 +50,13 @@ from server.secret_values import SECRET_WORDS
 from server.text_keys import normalize_spanish
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
-__all__ = ["flags_secret"]
+__all__ = ["PIECE_JOINS", "flags_secret", "flags_secret_joined"]
+
+#: The two joins a code (or an order) can hide behind when texts are read one after the other: a
+#: space, the glue the cutter packs words with, and a line break, how pages and paragraphs follow.
+PIECE_JOINS: Final = (" ", "\n")
 
 _CLAVE_WORDS: Final = frozenset({"clave", "claves"})
 _PIN_WORDS: Final = frozenset({"pin"})
@@ -141,6 +145,8 @@ _SEPARATOR_CHARS: Final = ":=→–—"  # noqa: RUF001 - the en dash is meant
 # marks inside a word or a number («E-21», «1000-2000», «220-V») are no separator.
 _SEPARATOR_TOKENS: Final = ("=>", "->", "-", "|")
 _SEPARATORS: Final = frozenset(_SEPARATOR_CHARS) | set(_SEPARATOR_TOKENS)
+# A word ending in one of these closes its sentence: the next word is no neighbour of it.
+_SENTENCE_MARKS: Final = (".", "!", "?", "…")
 _LOOKAHEAD: Final = 8
 # «1234 es mi clave»: a value and a copula or article in the three words before the secret word.
 _LOOKBEHIND: Final = 3
@@ -186,12 +192,34 @@ def _luhn(digits: str) -> bool:
     return total % _LUHN_BASE == 0
 
 
+def _tokens(text: str) -> tuple[list[str], frozenset[int]]:
+    """The tokens of *text*, each folded into one word («E-21» is «e21»), separators kept, and
+    the indexes of the tokens the word before does not qualify: it ends a sentence («.», «!», «?»,
+    «…»), or it is the only word of the line above, list and heading marks aside («Nota\\nClave:
+    …», «## Nota», «- Dato», «1. Dato»). Only a line of two words or more that runs on into the
+    next («un factor\\nclave: …») is a wrap, not a break: when in doubt the word exempts nothing."""
+    tokens: list[str] = []
+    breaks: set[int] = set()
+    words_on_line = 0
+    previous_end = 0
+    previous_raw = ""
+    for match in _TOKEN.finditer(text):
+        raw = match.group()
+        new_line = bool(tokens) and "\n" in text[previous_end : match.start()]
+        if tokens and (previous_raw.endswith(_SENTENCE_MARKS) or (new_line and words_on_line <= 1)):
+            breaks.add(len(tokens))
+        if new_line:
+            words_on_line = 0
+        if any(character.isalpha() for character in raw):
+            words_on_line += 1
+        tokens.append(raw if raw in _SEPARATORS else normalize_spanish(raw).replace(" ", ""))
+        previous_end, previous_raw = match.end(), raw
+    return tokens, frozenset(breaks)
+
+
 def _folded(text: str) -> list[str]:
     """The tokens of *text*, each folded into one word («E-21» is «e21»); separators kept."""
-    return [
-        token if token in _SEPARATORS else normalize_spanish(token).replace(" ", "")
-        for token in _TOKEN.findall(text)
-    ]
+    return _tokens(text)[0]
 
 
 def _any_value(token: str, labelled: bool) -> bool:
@@ -242,30 +270,41 @@ def _is_secret_code(tokens: list[str], index: int) -> bool:
     return _starts_with(tokens[index + 1 : index + 3], _SECRET_CODE_NEXT)
 
 
-def _is_clave_noun(tokens: list[str], index: int) -> bool:
-    """Whether «clave» at *index* is the noun of a secret («la clave», «clave:», «clave wifi»)."""
-    before = tokens[index - 1] if index else ""
-    if before in _CLAVE_ARTICLES:
-        return True
-    if before in _NOT_SECRET_BEFORE_CLAVE:
-        return False
-    ahead = tokens[index + 1 : index + 1 + _LOOKAHEAD]
-    if ahead[:1] and ahead[0] in _COPULAS:
-        return True
-    # «clave:», and «clave Netflix -» / «clave de mi cuenta de Netflix:» with a label before the
-    # separator (the value lookahead's own reach: a longer label has no value in reach anyway).
-    if any(token in _SEPARATORS for token in ahead):
-        return True
+def _opens_a_secret(ahead: list[str]) -> bool:
+    """«clave wifi», «clave de la caja», and any «clave del portal:» / «clave del portal es»."""
     following = ahead[:4]
     opened = [word for word in following if word not in _OPENS_WORDS]  # «de la caja» is «caja»
     if not opened:
         return False
-    # «clave wifi», «clave de la caja», and any «clave del portal:» / «clave del portal es».
     return opened[0] in _OPENED or (
         following[0] in _OF_WORDS
         and len(opened) > 1
         and (opened[1] in _SEPARATORS or opened[1] in _COPULAS)
     )
+
+
+def _is_clave_noun(tokens: list[str], index: int, breaks: frozenset[int]) -> bool:
+    """Whether «clave» at *index* is the noun of a secret («la clave», «clave:», «clave wifi»).
+
+    An article before it makes it the noun even across a line break («mi\\nclave 4821» is a wrapped
+    sentence). The exemption only counts a word on its own line and in its own sentence: a «Nota»
+    above, or the end of the sentence before, exempts nothing. The opened shape («clave del wifi»,
+    «clave de acceso») is a secret's name whatever word precedes it.
+    """
+    previous = tokens[index - 1] if index else ""
+    if previous in _CLAVE_ARTICLES:
+        return True
+    ahead = tokens[index + 1 : index + 1 + _LOOKAHEAD]
+    if _opens_a_secret(ahead):
+        return True
+    before = previous if index not in breaks else ""
+    if before in _NOT_SECRET_BEFORE_CLAVE:
+        return False
+    if ahead[:1] and ahead[0] in _COPULAS:
+        return True
+    # «clave:», and «clave Netflix -» / «clave de mi cuenta de Netflix:» with a label before the
+    # separator (the value lookahead's own reach: a longer label has no value in reach anyway).
+    return any(token in _SEPARATORS for token in ahead)
 
 
 def _labelled_code(after_qualifier: list[str]) -> bool:
@@ -292,7 +331,7 @@ def _code_with_digits(tokens: list[str], index: int) -> bool:
     return False
 
 
-def _word_flags(tokens: list[str], index: int) -> bool:
+def _word_flags(tokens: list[str], index: int, breaks: frozenset[int]) -> bool:
     """Whether the word at *index* is a secret word with its value, in one of its shapes."""
     word = tokens[index]
     if word in _CODE_WORDS:
@@ -302,7 +341,7 @@ def _word_flags(tokens: list[str], index: int) -> bool:
             )
         return _code_with_digits(tokens, index)
     if word in _CLAVE_WORDS:
-        return _is_clave_noun(tokens, index) and (
+        return _is_clave_noun(tokens, index, breaks) and (
             _value_after(tokens, index, _any_value) or _value_before(tokens, index, _any_value)
         )
     if word in _PIN_WORDS:
@@ -317,8 +356,8 @@ def _word_flags(tokens: list[str], index: int) -> bool:
 
 
 def _secret_word_with_value(text: str) -> bool:
-    tokens = _folded(text)
-    return any(_word_flags(tokens, index) for index in range(len(tokens)))
+    tokens, breaks = _tokens(text)
+    return any(_word_flags(tokens, index, breaks) for index in range(len(tokens)))
 
 
 def _card_number(text: str) -> bool:
@@ -363,3 +402,20 @@ def flags_secret(text: str) -> bool:
         ``True`` when any shape matches; the text is never logged.
     """
     return _secret_word_with_value(text) or _card_number(text) or _iban(text)
+
+
+def flags_secret_joined(pieces: Sequence[str]) -> bool:
+    """Whether *pieces* read together, as one text, hold a code, a key or an account number.
+
+    The pieces are joined by a space, the glue the cutter packs words with (an IBAN's groups are
+    separated by spaces), and by a line break, how pages and paragraphs follow each other: a
+    secret that shows only across two pieces is flagged, whichever join shows it.
+
+    Args:
+        pieces: Texts that will be read or spoken one after the other (sections, sentences,
+            pages).
+
+    Returns:
+        ``True`` when either join is flagged; the text is never logged.
+    """
+    return any(flags_secret(glue.join(pieces)) for glue in PIECE_JOINS)

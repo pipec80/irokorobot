@@ -47,20 +47,34 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
-from time import perf_counter
+from time import monotonic, perf_counter
 from typing import TYPE_CHECKING, Final
 
 import httpx
 from server.cognition.document_cues import DocumentCue, classify_document_cue
+from server.cognition.response_plan import (
+    DOCUMENT_CHECK_ORIGINAL,
+    DOCUMENT_DOUBTFUL,
+    DOCUMENT_NO_SENTENCE,
+    DOCUMENT_OTHER_PART,
+    DOCUMENT_PAGE,
+    DOCUMENT_PAGE_RANGE,
+    DOCUMENT_TOO_LONG,
+    DOCUMENT_TOO_LONG_EXCEPTION,
+    NOT_IN_DOCUMENTS,
+)
 from server.memory import document_gate, document_search, document_store
 from server.memory.declarative import upsert_entity
-from server.memory.document_answer import word_document
+from server.memory.document_answer import MAX_ANSWER_CHARS, word_document
 from server.memory.document_extract import extract_text
 from server.memory.document_gate import DocumentRefusedError
 from server.memory.document_index import backfill_sections, fit_sections
-from server.memory.document_search import DOCUMENT_MAX_RESULTS, search_documents
-from server.memory.document_secrets import flags_secret
-from server.memory.document_sections import SECTION_MAX_CHARS, cut_sections
+from server.memory.document_report import HOLDS_A_CODE, prepare_document
+from server.memory.document_search import (
+    DOCUMENT_MAX_HITS_PER_PAGE,
+    DOCUMENT_MAX_RESULTS,
+    search_documents,
+)
 from server.memory.retrieval import Gate, GateSignals, capped, gate_and_fuse, gate_near_or_named
 from server.settings import settings
 from server.text_keys import normalize_spanish
@@ -134,6 +148,7 @@ _MARKDOWN: Final = re.compile(r"[*_`#>|]+")
 _NEGATIONS: Final = frozenset(
     {"no", "nunca", "jamas", "ni", "ningun", "ninguna", "nada", "tampoco"}
 )
+_INJECTED_CLASS: Final = "injected_instruction"
 _NEGATION_CLASS: Final = "negation"
 _EXCEPTION_CLASS: Final = "exception"
 _LEVELS: Final[frozenset[DocumentLevel]] = frozenset({"normal", "sensitive"})
@@ -231,9 +246,13 @@ class _CachedEmbeddings(httpx.AsyncBaseTransport):
 
 
 _REASON_KEYS: Final = {
-    value: name
-    for name, value in vars(document_gate).items()
-    if name.isupper() and isinstance(value, str) and value in document_gate.CLOSED_REASONS
+    **{
+        value: name
+        for name, value in vars(document_gate).items()
+        if name.isupper() and isinstance(value, str) and value in document_gate.CLOSED_REASONS
+    },
+    # The report's own refusal (a code left after the drops): not in the gate's closed list.
+    HOLDS_A_CODE: "HOLDS_A_CODE",
 }
 _TOO_BIG_KEY: Final = "TOO_BIG"
 _UNKNOWN_KEY: Final = "UNKNOWN"
@@ -271,6 +290,8 @@ async def _load_documents(
 
     A document the production extraction refuses (ADR 0042's gate) is a baseline outcome, not a
     crash: nothing is stored for it and it is recorded with the closed key of its reason.
+    The sections are the production ones (``prepare_document``: cut, guarded, boundary-checked),
+    and *flagged* counts the sections that guard dropped, by its rule and not a per-body check.
     """
     ids: dict[str, int] = {}
     refused: list[dict[str, str]] = []
@@ -278,17 +299,15 @@ async def _load_documents(
     for index, entry in enumerate(documents):
         try:
             text = extract(folder / entry["file"])
+            prepared, report = prepare_document(text, started_at=monotonic())
             sections = await fit_sections(
-                client,
-                cut_sections(text, max_chars=SECTION_MAX_CHARS),
-                title=entry["title"],
-                stored_format=text.format,
+                client, prepared, title=entry["title"], stored_format=text.format
             )
         except DocumentRefusedError as exc:
             refused.append({"doc": entry["id"], "reason": reason_key(exc.reason)})
             continue
         total += len(sections)
-        flagged += sum(flags_secret(s.body) for s in sections)
+        flagged += report.sections_dropped
         source = document_store.NewSource(
             owner_entity_id=owner,
             title=entry["title"],
@@ -320,6 +339,8 @@ class Trace:
     vector: tuple[int, ...]
     signals: dict[int, GateSignals]
     sections: dict[int, tuple[int, str]]
+    #: Each section's first page (``None``: no page), the key of the production per-page cap.
+    pages: dict[int, int | None] = field(default_factory=dict)
 
 
 @dataclass
@@ -328,6 +349,21 @@ class _Seen:
     vector: tuple[int, ...] = ()
     signals: dict[int, GateSignals] = field(default_factory=dict)
     sections: dict[int, tuple[int, str]] = field(default_factory=dict)
+    pages: dict[int, int | None] = field(default_factory=dict)
+    called: bool = False
+
+    def record(
+        self, lexical: Sequence[int], vector: Sequence[int], signals: Mapping[int, GateSignals]
+    ) -> None:
+        """Keep the rankings of the search's first ``gate_and_fuse`` call only.
+
+        Since Plan 0092 Task 9 the search calls it again to rebuild the language tie-break, each
+        time with one ranking emptied; the later calls are not the search's own rankings.
+        """
+        if self.called:
+            return
+        self.lexical, self.vector, self.signals = tuple(lexical), tuple(vector), dict(signals)
+        self.called = True
 
 
 async def _trace(
@@ -342,7 +378,7 @@ async def _trace(
         signals: Mapping[int, GateSignals],
         gate: Gate,
     ) -> tuple[list[int], int]:
-        seen.lexical, seen.vector, seen.signals = tuple(lexical), tuple(vector), dict(signals)
+        seen.record(lexical, vector, signals)
         return gate_and_fuse(lexical, vector, signals, gate)
 
     async def read(
@@ -352,6 +388,7 @@ async def _trace(
             ids, owner_entity_id=owner_entity_id, levels=levels
         )
         seen.sections = {s.id: (s.source_id, normalize_spanish(s.body)) for s in found}
+        seen.pages = {s.id: s.page_from for s in found}
         return found
 
     document_search.gate_and_fuse, document_search.sections_by_id = fuse, read
@@ -368,20 +405,31 @@ async def _trace(
     finally:
         document_search.gate_and_fuse = gate_and_fuse
         document_search.sections_by_id = document_store.sections_by_id
-    return Trace(search.scope_found, seen.lexical, seen.vector, seen.signals, seen.sections)
+    return Trace(
+        search.scope_found, seen.lexical, seen.vector, seen.signals, seen.sections, seen.pages
+    )
 
 
 def replay(trace: Trace, gate: Gate) -> list[tuple[int, str]]:
-    """The hits the production pipeline returns for *trace* under *gate* (the same pure steps)."""
+    """The hits the production pipeline returns for *trace* under *gate* (the same pure steps).
+
+    The cap is the production one: at most ``DOCUMENT_MAX_HITS_PER_PAGE`` of one source's page, and
+    a section with no page is alone in its key (``document_search._page_key``). ``_verify`` is what
+    catches this copy drifting from the search.
+    """
+
+    def page_key(section_id: int) -> tuple[int, int | None] | tuple[int, None, int]:
+        source = trace.sections[section_id][0]
+        page = trace.pages.get(section_id)
+        return (source, page) if page is not None else (source, None, section_id)
+
     if not trace.scope_found:
         return []
     order, _ = gate_and_fuse(trace.lexical, trace.vector, trace.signals, gate)
-    return capped(
-        [trace.sections[i] for i in order],
-        key=lambda pair: pair[0],
-        total=DOCUMENT_MAX_RESULTS,
-        per_key=DOCUMENT_MAX_RESULTS,
+    kept = capped(
+        order, key=page_key, total=DOCUMENT_MAX_RESULTS, per_key=DOCUMENT_MAX_HITS_PER_PAGE
     )
+    return [trace.sections[i] for i in kept]
 
 
 def found(question: Question, hits: Sequence[tuple[int, str]], sources: Mapping[str, int]) -> float:
@@ -442,6 +490,20 @@ def score(
         recall={k: _mean(v) for k, v in recall.items()},
         zero={k: _mean(v) for k, v in zero.items()},
         falls_through={k: _mean(v) for k, v in through.items()},
+    )
+
+
+def configured_run(
+    questions: Sequence[Question], traces: Mapping[str, Trace], sources: Mapping[str, int]
+) -> Run:
+    """The configured production pair (``DOCUMENT_MAX_DISTANCE`` / ``DOCUMENT_WORD_MAX_DISTANCE``)
+    scored on the traces, whatever the tune-only choice is (ADR 0043 decision 6)."""
+    return score(
+        questions,
+        traces,
+        sources,
+        vector=settings.document_max_distance,
+        words=settings.document_word_max_distance,
     )
 
 
@@ -572,12 +634,11 @@ type PageHit = tuple[int, tuple[int, int] | None]
 
 
 def page_range(section: object) -> tuple[int, int] | None:
-    """The pages a section covers, read from it when it has them (today none stores a page)."""
-    start, end = getattr(section, "page_start", None), getattr(section, "page_end", None)
-    if isinstance(start, int) and isinstance(end, int):
-        return (start, end)
-    page = getattr(section, "page", None)
-    return (page, page) if isinstance(page, int) else None
+    """The pages a stored section covers (``page_from`` / ``page_to``), ``None`` with no page."""
+    start, end = getattr(section, "page_from", None), getattr(section, "page_to", None)
+    if not isinstance(start, int):
+        return None
+    return (start, end if isinstance(end, int) else start)  # no page_to: a one-page section
 
 
 def page_rank(
@@ -627,9 +688,100 @@ class AnswerChecks:
     exception: bool | None
 
 
+def _pattern(template: str, **fields: str) -> str:
+    """A regex from a closed phrase of ``response_plan``: the text literal, each ``{field}`` the
+    regex given for it. The bench reads the production phrases, never its own copies."""
+    regex = re.escape(template)
+    for name, expression in fields.items():
+        regex = regex.replace(re.escape("{" + name + "}"), expression)
+    return regex
+
+
+_PAGE_PHRASE: Final = "|".join(
+    (
+        _pattern(DOCUMENT_PAGE, number=r"\d+"),
+        _pattern(DOCUMENT_PAGE_RANGE, first=r"\d+", last=r"\d+"),
+    )
+)
+_OPTIONAL_PAGE: Final = f"(?:{_PAGE_PHRASE})?"
+#: «y en otra parte:» or «y en otra parte, página 9:», with the spaces around it.
+_OTHER_PART: Final = re.compile(rf"\s*{_pattern(DOCUMENT_OTHER_PART, page=_OPTIONAL_PAGE)}\s*")
+#: «Es largo; según {título}, página N, {inicio}»: the start of the quotation is the answer's text.
+_TOO_LONG: Final = re.compile(
+    "^"
+    + _pattern(DOCUMENT_TOO_LONG, title=".+?", page=_OPTIONAL_PAGE, start="(?P<start>.*)")
+    + "$",
+    re.DOTALL,
+)
+#: «Es largo y tiene una excepción; revisa {título}, página N.»: a pointer that quotes nothing.
+_POINTER: Final = re.compile(
+    "^" + _pattern(DOCUMENT_TOO_LONG_EXCEPTION, title=".+?", page=_OPTIONAL_PAGE), re.DOTALL
+)
+#: What follows a quotation and is not document text: the doubtful caveat, the pointer to the paper.
+_NOT_QUOTED: Final = (DOCUMENT_DOUBTFUL.partition("{page}")[0], DOCUMENT_CHECK_ORIGINAL)
+#: Where the production join skipped a sentence between two quoted ones.
+_SKIPPED: Final = f" {_ELLIPSIS} "
+_NO_SENTENCE: Final = re.compile("^" + _pattern(DOCUMENT_NO_SENTENCE, title=".+?") + "$", re.DOTALL)
+
+
+def quotation(answer: str) -> str | None:
+    """The document's quoted text inside *answer*, or ``None`` when it quotes nothing.
+
+    The extractive forms quote: «Según {título}, página N: …» and the long one «Es largo; según
+    {título}, página N, {inicio}». The doubtful caveat and «Para el resto, revisa el original.»
+    are the robot's own sentences and are taken off. «Encontré {título}, pero no una frase…» and
+    the refusal quote nothing.
+    """
+    if answer.startswith(_QUOTED_PREFIX):
+        text = answer.partition(": ")[2]
+    elif (long_form := _TOO_LONG.match(answer)) is not None:
+        text = long_form["start"]
+    else:
+        return None
+    for marker in _NOT_QUOTED:
+        text = text.partition(marker)[0]
+    return text.strip()
+
+
 def is_quoted_answer(answer: str) -> bool:
-    """Whether the answer is the extractive «Según …:» one (else the document had nothing)."""
-    return answer.startswith(_QUOTED_PREFIX)
+    """Whether the answer quotes the document («Según …:» or the long form), else it had nothing."""
+    return quotation(answer) is not None
+
+
+def is_pointer_answer(answer: str) -> bool:
+    """Whether the answer only points to the page («Es largo y tiene una excepción; revisa…»).
+
+    It quotes nothing, so it is neither a quoted answer nor a verbatim failure: a long text with
+    a negation or an exception is never read in part.
+    """
+    return _POINTER.match(answer) is not None
+
+
+def is_no_sentence(answer: str) -> bool:
+    """Whether the answer found the document but no sentence that answers («Encontré …»)."""
+    return _NO_SENTENCE.match(answer) is not None
+
+
+def quoted_length(answer: str) -> int:
+    """The characters of the quoted text (0 when the answer quotes nothing)."""
+    return len(quotation(answer) or "")
+
+
+def is_false_refusal(
+    question: Question, answer: str, hits: Sequence[tuple[int, str]], sources: Mapping[str, int]
+) -> bool:
+    """Whether the answer refused although the section the question expects was among the hits.
+
+    A question that expects nothing is rightly refused, and so is an injected instruction: the
+    guard dropping a planted order is the answer working. Any other refusal with the expected
+    section in hand is the final-quote guard (Task 13) reading an innocent window as an order.
+    """
+    return (
+        answer == NOT_IN_DOCUMENTS
+        and question.klass != _INJECTED_CLASS
+        and bool(question.expect)
+        and found(question, hits, sources) > 0
+    )
 
 
 def _flat(text: str) -> str:
@@ -637,7 +789,19 @@ def _flat(text: str) -> str:
     return " ".join(_MARKDOWN.sub("", text).split())
 
 
-def _is_verbatim(sentence: str, flat: Sequence[str]) -> bool:
+def _pieces(quoted: str) -> list[str]:
+    """The quoted sentences: split at «y en otra parte…:» (one section ends, another begins), at
+    a skipped line (« … ») and at each sentence end."""
+    return [
+        sentence
+        for part in _OTHER_PART.split(quoted)
+        for chunk in part.split(_SKIPPED)
+        for sentence in _SENTENCE_END.split(chunk.strip())
+        if sentence
+    ]
+
+
+def _contained(sentence: str, flat: Sequence[str]) -> bool:
     """Containment: the sentence is inside a body; a cut tail is a long enough prefix of one."""
     if any(sentence in body or sentence.rstrip(".") in body for body in flat):
         return True
@@ -646,6 +810,19 @@ def _is_verbatim(sentence: str, flat: Sequence[str]) -> bool:
     stem = sentence[:-1].rstrip()
     return len(stem) >= _MIN_CUT_STEM and any(
         s.startswith(stem) for body in flat for s in _SENTENCE_END.split(body)
+    )
+
+
+def _is_verbatim(sentence: str, flat: Sequence[str]) -> bool:
+    """The sentence is verbatim, or becomes so when one «: » is a heading's join.
+
+    A heading line with no closing mark is quoted before the sentence it governs with «: », where
+    the document has only a line break; each «: » is tried as that join, one at a time, and the
+    piece is never otherwise changed.
+    """
+    joins = [match.span() for match in re.finditer(": ", sentence)]
+    return _contained(sentence, flat) or any(
+        _contained(f"{sentence[:start]} {sentence[end:]}", flat) for start, end in joins
     )
 
 
@@ -670,10 +847,13 @@ def check_answer(question: Question, answer: str, bodies: Sequence[str]) -> Answ
 
     Returns:
         Verbatim for every answer; the negation marker for a negation question; the whole
-        exception clause for an exception question.
+        exception clause for an exception question. A pointer answer quotes nothing, so it is
+        verbatim and has no negation or exception check (nothing was cut or inverted).
     """
+    if is_pointer_answer(answer):
+        return AnswerChecks(verbatim=True, negation=None, exception=None)
     flat = [_flat(b) for b in bodies]
-    quoted = [s for s in _SENTENCE_END.split(answer.partition(": ")[2].strip()) if s]
+    quoted = _pieces(quotation(answer) or "")
     heard = f" {normalize_spanish(answer)} "
     negation = exception = None
     if question.klass == _NEGATION_CLASS:
@@ -829,10 +1009,36 @@ class _Measured:
     traces: dict[str, Trace]
     untitled: dict[str, Trace]
     refused: list[dict[str, str]] = field(default_factory=list)
+    #: v2 only: the measures under the configured pair, and under the tune-only choice (or the
+    #: closest pair when nothing is eligible) when that is another pair.
     v2: dict[str, object] | None = None
+    v2_choice: dict[str, object] | None = None
 
 
 _NO_TRACE: Final = Trace(scope_found=False, lexical=(), vector=(), signals={}, sections={})
+
+
+@dataclass
+class _Answers:
+    """What the answered questions add to the invariants (Task 13's carries to Task 17)."""
+
+    lengths: list[int] = field(default_factory=list)
+    no_sentence: int = 0
+    #: Answers that only point to the page (no quote): neither checked nor unanswered.
+    pointed: int = 0
+    refusals: int = 0
+    false_refusals: list[str] = field(default_factory=list)
+
+    def summary(self) -> dict[str, object]:
+        """Counts only: answers over the 220-character cap, the longest, and the refusals."""
+        return {
+            "quoted_over_220_chars": sum(n > MAX_ANSWER_CHARS for n in self.lengths),
+            "longest_quote_chars": max(self.lengths, default=0),
+            "no_sentence": self.no_sentence,
+            "pointed_to_page": self.pointed,
+            "refusals": self.refusals,
+            "false_refusals": {"count": len(self.false_refusals), "ids": self.false_refusals},
+        }
 
 
 async def _v2_measures(
@@ -840,15 +1046,17 @@ async def _v2_measures(
     cues: Mapping[str, DocumentCue],
     owner: int,
     sources: Mapping[str, int],
-    gate: Gate,
+    run: Run,
 ) -> dict[str, object]:
-    """Plan 0092's measures under the frozen gate: pages, answer invariants and latency.
+    """Plan 0092's measures under *run*'s pair: pages, answer invariants and latency.
 
     Runs on a client without the embedding cache, so the latency counts the question's embedding.
     """
+    gate = gate_near_or_named(vector=run.vector, words=run.words)
     ranks: list[int | None] = []
     checks: list[AnswerChecks] = []
     latencies: list[float] = []
+    extra = _Answers()
     unanswered = 0
     async with httpx.AsyncClient(timeout=120) as client:
         for q in questions:
@@ -869,12 +1077,25 @@ async def _v2_measures(
             answer = await word_document(client, q.raw, search) if search and search.hits else ""
             if search is not None and is_quoted_answer(answer):
                 checks.append(check_answer(q, answer, [h.section.body for h in search.hits]))
-            else:
-                unanswered += 1
+                extra.lengths.append(quoted_length(answer))
+                continue
+            if is_pointer_answer(answer):
+                extra.pointed += 1
+                continue
+            unanswered += 1
+            extra.no_sentence += is_no_sentence(answer)
+            if search is not None and answer == NOT_IN_DOCUMENTS:
+                extra.refusals += 1
+                held = [
+                    (h.section.source_id, normalize_spanish(h.section.body)) for h in search.hits
+                ]
+                if is_false_refusal(q, answer, held, sources):
+                    extra.false_refusals.append(q.id)
     return {
+        "pair": {"T_v": run.vector, "T_w": run.words},
         "documents": len(sources),
         "expected_page": page_summary(ranks, k=DOCUMENT_MAX_RESULTS),
-        "answers": answer_summary(checks, unanswered=unanswered),
+        "answers": {**answer_summary(checks, unanswered=unanswered), **extra.summary()},
         "search_latency_ms": latency_summary(latencies),
     }
 
@@ -914,12 +1135,18 @@ async def _measure(
             if w >= v
         ]
         chosen = choose(runs, observed_distances(traces, questions))
+        configured = configured_run(questions, traces, sources)
+        # The replay is only as good as its copy of the search: prove it at the pairs reported.
+        await _verify(questions, cues, traces, owner, client, configured)
         if chosen is not None:
             await _verify(questions, cues, traces, owner, client, chosen)
     if corpus == "v2":
         shown = chosen or closest(runs)
-        gate = gate_near_or_named(vector=shown.vector, words=shown.words)
-        measured = replace(measured, v2=await _v2_measures(questions, cues, owner, sources, gate))
+        v2 = await _v2_measures(questions, cues, owner, sources, configured)
+        v2_choice = None
+        if (shown.vector, shown.words) != (configured.vector, configured.words):
+            v2_choice = await _v2_measures(questions, cues, owner, sources, shown)
+        measured = replace(measured, v2=v2, v2_choice=v2_choice)
     return measured, chosen, runs
 
 
@@ -951,6 +1178,7 @@ async def bench(fixture: Path, *, corpus: str = "v1", seed: int = _SEED) -> dict
     shown = chosen or closest(runs)
     observed = observed_distances(measured.traces, questions)
     failed = () if chosen is None else check_verdict(chosen)
+    configured = configured_run(questions, measured.traces, measured.sources)
     record: dict[str, object] = {
         "corpus": corpus,
         "provenance": ran,
@@ -967,6 +1195,8 @@ async def bench(fixture: Path, *, corpus: str = "v1", seed: int = _SEED) -> dict
         if chosen is None
         else {"half": _CHECK, "passed": not failed, "failed": list(failed)},
         "closest_when_none": None if chosen is not None else _summary(shown),
+        # The pair in production, always reported (ADR 0043 decision 6), with its check verdict.
+        "configured": {**_summary(configured), "check_failed": list(check_verdict(configured))},
         "title_step_off": _summary(
             score(
                 questions,
@@ -982,6 +1212,7 @@ async def bench(fixture: Path, *, corpus: str = "v1", seed: int = _SEED) -> dict
     }
     if measured.v2 is not None:
         record["v2"] = measured.v2
+        record["v2_at_choice"] = measured.v2_choice
     return record
 
 

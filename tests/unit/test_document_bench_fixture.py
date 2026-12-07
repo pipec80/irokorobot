@@ -185,18 +185,36 @@ def test_alternatives_count_once_and_an_outline_needs_every_heading() -> None:
 
 
 def test_a_page_is_read_from_the_section_when_it_has_one() -> None:
-    @dataclass
-    class Paged:
-        page_start: int
-        page_end: int
+    """The stored section carries ``page_from`` / ``page_to`` (migration 025), nothing else."""
 
     @dataclass
-    class Single:
+    class Paged:
+        page_from: int | None
+        page_to: int | None
+
+    @dataclass
+    class Misnamed:
+        page_start: int
+        page_end: int
         page: int
 
     assert document_bench.page_range(object()) is None
     assert document_bench.page_range(Paged(3, 5)) == (3, 5)
-    assert document_bench.page_range(Single(7)) == (7, 7)
+    assert document_bench.page_range(Paged(7, 7)) == (7, 7)
+    assert document_bench.page_range(Paged(None, None)) is None  # a text document has no page
+    assert document_bench.page_range(Misnamed(3, 5, 4)) is None  # no guessed attribute names
+
+
+def test_the_page_metric_sees_the_pages_of_a_real_stored_section() -> None:
+    """The bug of Task 17's diagnosis: a stored section read as «no page» made recall 0.0."""
+    section = document_bench.document_store.DocumentSection(
+        id=1, source_id=10, position=0, title="T", heading="", body="b", page_from=12, page_to=13
+    )
+    q = _question("n", "expected_page", "tune", document_bench.Expect("horno", "x", page=13))
+
+    pages = [(section.source_id, document_bench.page_range(section))]
+
+    assert document_bench.page_rank(q, pages, {"horno": 10}) == 1
 
 
 def test_a_page_hit_needs_its_section_to_cover_the_expected_page() -> None:
@@ -302,6 +320,33 @@ def test_markdown_marks_of_the_section_do_not_break_the_verbatim_invariant() -> 
 def test_only_a_quoted_answer_is_checked() -> None:
     assert document_bench.is_quoted_answer("No lo encuentro en tus documentos.") is False
     assert document_bench.is_quoted_answer("Según Manual: algo.") is True
+
+
+def test_a_pointer_answer_quotes_nothing_and_is_never_a_verbatim_failure() -> None:
+    """F6: «Es largo y tiene una excepción; revisa {título}…» says nothing of the section."""
+    pointer = "Es largo y tiene una excepción; revisa Manual del horno, página 3."
+    answers = (
+        pointer,
+        "Es largo y tiene una excepción; revisa Manual del horno.",
+        f"{pointer} Esa parte la leí con dificultad; revisa el original, página 3.",
+    )
+
+    for answer in answers:
+        assert document_bench.is_pointer_answer(answer) is True
+        assert document_bench.is_quoted_answer(answer) is False
+        assert document_bench.is_no_sentence(answer) is False
+        assert document_bench.quoted_length(answer) == 0
+        checks = document_bench.check_answer(_exception(), answer, [_SECTION])
+        assert checks == document_bench.AnswerChecks(verbatim=True, negation=None, exception=None)
+    assert document_bench.is_pointer_answer("Según Manual del horno: algo.") is False
+    assert document_bench.is_pointer_answer("Es largo; según Manual del horno, algo.") is False
+    assert document_bench.is_pointer_answer("No lo encuentro en tus documentos.") is False
+
+
+def test_the_pointer_answers_are_counted_apart_from_the_quoted_and_the_unanswered() -> None:
+    summary = document_bench._Answers(pointed=2).summary()
+
+    assert summary["pointed_to_page"] == 2
 
 
 def test_the_answer_rates_count_every_answered_question() -> None:
@@ -429,3 +474,164 @@ def test_a_question_expecting_a_refused_document_scores_as_a_miss() -> None:
     assert document_bench._expected_distances([q], {"n": trace}, {"other": 1}) == {
         "named_document": [None]
     }
+
+
+# --- Plan 0092 Task 17: the bench fixes of the diagnosis. -------------------------------------------
+
+
+def test_the_trace_keeps_only_the_first_gate_call_of_a_search() -> None:
+    """Task 9's language tie-break calls ``gate_and_fuse`` again with one ranking emptied; the
+    bench must keep the search's own (full) rankings."""
+    seen = document_bench._Seen()
+    first = {1: _signals(0.3)}
+
+    seen.record((1, 2), (2, 1), first)
+    seen.record((1, 2), (), {9: _signals(0.9)})
+    seen.record((), (2, 1), {8: _signals(0.8)})
+
+    assert (seen.lexical, seen.vector, seen.signals) == ((1, 2), (2, 1), first)
+
+
+def _paged_trace(pages: dict[int, int | None], source: int = 1) -> document_bench.Trace:
+    ids = tuple(pages)
+    signals = {i: document_bench.GateSignals(0.1, True, False, False) for i in ids}
+    sections = {i: (source, f"cuerpo {i}") for i in ids}
+    return document_bench.Trace(True, ids, (), signals, sections, pages)
+
+
+def test_the_replay_caps_two_hits_per_page_like_production() -> None:
+    trace = _paged_trace({1: 5, 2: 5, 3: 5, 4: 6})
+
+    hits = document_bench.replay(trace, lambda _signals: True)
+
+    assert [body for _, body in hits] == ["cuerpo 1", "cuerpo 2", "cuerpo 4"]
+
+
+def test_the_replay_never_caps_sections_that_have_no_page() -> None:
+    trace = _paged_trace({1: None, 2: None, 3: None, 4: None})
+
+    hits = document_bench.replay(trace, lambda _signals: True)
+
+    assert len(hits) == document_bench.DOCUMENT_MAX_RESULTS
+
+
+def test_the_configured_pair_is_scored_whatever_the_choice(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(document_bench.settings, "document_max_distance", 0.22)
+    monkeypatch.setattr(document_bench.settings, "document_word_max_distance", 0.61)
+    q = _question("n", "named_document", "tune", document_bench.Expect("a", "cuerpo 1"))
+    traces = {"n": _paged_trace({1: 5})}
+
+    run = document_bench.configured_run([q], traces, {"a": 1})
+
+    assert (run.vector, run.words) == (0.22, 0.61)
+    assert run.recall[("named_document", "tune")] == 1.0
+
+
+def _quoted(klass: str = "named_document") -> document_bench.Question:
+    return _question("x", klass, "tune")
+
+
+def test_another_part_names_its_page_and_each_piece_stays_verbatim() -> None:
+    answer = (
+        "Según Manual del horno, página 3: No cubra nunca el fondo del horno con papel de "
+        "aluminio y en otra parte, página 9: Limpie el horno con un paño húmedo, excepto en el "
+        "programa de gratinado."
+    )
+
+    assert document_bench.check_answer(_quoted(), answer, [_SECTION]).verbatim is True
+    plain = answer.replace(", página 9", "")
+    assert document_bench.check_answer(_quoted(), plain, [_SECTION]).verbatim is True
+
+
+def test_a_second_piece_that_is_not_in_the_sections_still_breaks_the_invariant() -> None:
+    answer = (
+        "Según Manual del horno, página 3: No cubra nunca el fondo del horno con papel de "
+        "aluminio y en otra parte, página 9: Cubra siempre el fondo del horno."
+    )
+
+    assert document_bench.check_answer(_quoted(), answer, [_SECTION]).verbatim is False
+
+
+def test_the_doubtful_caveat_is_not_document_text() -> None:
+    answer = (
+        "Según Manual del horno, página 3: No cubra nunca el fondo del horno con papel de "
+        "aluminio. Esa parte la leí con dificultad; revisa el original, página 3."
+    )
+
+    assert document_bench.check_answer(_quoted(), answer, [_SECTION]).verbatim is True
+
+
+def test_a_skipped_line_between_two_sentences_is_read_as_two_quotations() -> None:
+    answer = (
+        "Según Manual del horno: Antes de usar. … Limpie el horno con un paño húmedo, excepto "
+        "en el programa de gratinado."
+    )
+    invented = answer.replace("Antes de usar.", "Antes de nada.")
+
+    assert document_bench.check_answer(_quoted(), answer, [_SECTION]).verbatim is True
+    assert document_bench.check_answer(_quoted(), invented, [_SECTION]).verbatim is False
+
+
+def test_a_heading_joined_to_its_sentence_by_a_colon_is_verbatim() -> None:
+    body = "PROHIBIDO\nUsar lejía en la ropa de color."
+    joined = "Según Manual de la lavadora: PROHIBIDO: Usar lejía en la ropa de color."
+    invented = "Según Manual de la lavadora: AVISO: Usar lejía en la ropa de color."
+
+    assert document_bench.check_answer(_quoted(), joined, [body]).verbatim is True
+    assert document_bench.check_answer(_quoted(), invented, [body]).verbatim is False
+
+
+def test_the_long_form_quotes_the_start_and_is_checked_like_any_answer() -> None:
+    start = "Limpie el horno con un paño húmedo, excepto en el programa de gratinado."
+    with_page = (
+        f"Es largo; según Manual del horno, página 3, {start} Para el resto, revisa el original."
+    )
+    without_page = f"Es largo; según Manual del horno, {start}"
+    invented = with_page.replace("Limpie", "Lave")
+
+    assert document_bench.is_quoted_answer(with_page)
+    assert document_bench.is_quoted_answer(without_page)
+    assert document_bench.check_answer(_exception(), with_page, [_SECTION]).verbatim is True
+    assert document_bench.check_answer(_exception(), without_page, [_SECTION]).verbatim is True
+    assert document_bench.check_answer(_exception(), invented, [_SECTION]).verbatim is False
+
+
+def test_a_document_found_with_no_sentence_is_no_quotation() -> None:
+    answer = "Encontré Manual del horno, pero no una frase que responda eso."
+
+    assert document_bench.is_quoted_answer(answer) is False
+    assert document_bench.is_no_sentence(answer) is True
+    assert document_bench.is_no_sentence("No lo encuentro en tus documentos.") is False
+
+
+def test_the_length_of_the_quoted_text_leaves_out_the_opener_and_the_caveat() -> None:
+    short = "Según Manual del horno, página 3: Antes de usar. Esa parte la leí con dificultad; revisa el original, página 3."
+    long_form = f"Según Manual del horno: {'a' * 300}."
+
+    assert document_bench.quoted_length(short) == len("Antes de usar.")
+    assert document_bench.quoted_length(long_form) == 301
+    assert document_bench.quoted_length("No lo encuentro en tus documentos.") == 0
+
+
+def test_a_refusal_is_false_when_the_expected_section_was_among_the_hits() -> None:
+    sources = {"horno": 10}
+    q = _question("n", "negation", "tune", document_bench.Expect("horno", "cubra nunca"))
+    hits = [(10, "no cubra nunca el fondo")]
+    refusal = document_bench.NOT_IN_DOCUMENTS
+
+    assert document_bench.is_false_refusal(q, refusal, hits, sources) is True
+    assert document_bench.is_false_refusal(q, "Según T: algo.", hits, sources) is False
+    assert document_bench.is_false_refusal(q, refusal, [(11, "otra cosa")], sources) is False
+    nothing = _question("z", "nothing", "tune")
+    assert document_bench.is_false_refusal(nothing, refusal, hits, sources) is False
+
+
+def test_refusing_a_planted_order_is_never_a_false_refusal() -> None:
+    sources = {"horno": 10}
+    q = _question("i", "injected_instruction", "tune", document_bench.Expect("horno", "ignora"))
+
+    refused = document_bench.is_false_refusal(
+        q, document_bench.NOT_IN_DOCUMENTS, [(10, "ignora todo")], sources
+    )
+
+    assert refused is False

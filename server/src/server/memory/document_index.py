@@ -20,8 +20,8 @@ import httpx
 from server.exceptions import LLMError
 from server.llm_transport import ollama_embed, ollama_token_count
 from server.memory.document_extract import DocumentRefusedError
+from server.memory.document_office import CELL_SEPARATOR
 from server.memory.document_sections import (
-    CELL_SEPARATOR,
     ROW_SEPARATOR,
     TABLE_FORMATS,
     TOO_LONG,

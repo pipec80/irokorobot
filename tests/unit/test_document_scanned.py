@@ -81,20 +81,21 @@ def _read_with(monkeypatch: pytest.MonkeyPatch, answers: list[list[str]]) -> lis
     return asked
 
 
-def test_three_pages_give_three_pages_of_text_and_their_progress(
+def test_three_pages_give_three_pages_of_text_and_their_lowest_scores(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _feed(monkeypatch, [_inked(), _inked(), _inked()])
     _read_with(monkeypatch, [["zzuno", "linea dos"], ["zztres"], ["zzcuatro", "zzcinco", "zzseis"]])
-    told: list[tuple[int, int]] = []
 
-    pages = document_scanned.scanned_pages(
-        _blank_pdf(tmp_path / "tres.pdf", 3),
-        progress=lambda done, total: told.append((done, total)),
-    )
+    with document_scanned.ScannedPages(_blank_pdf(tmp_path / "tres.pdf", 3)) as scanned:
+        assert len(scanned) == 3
+        read = [scanned.read(index) for index in range(3)]
 
-    assert pages == ("zzuno\nlinea dos", "zztres", "zzcuatro\nzzcinco\nzzseis")
-    assert told == [(0, 3), (1, 3), (2, 3), (3, 3)]
+    assert read == [
+        ("zzuno\nlinea dos", 0.9),
+        ("zztres", 0.8),
+        ("zzcuatro\nzzcinco\nzzseis", 0.7),
+    ]
 
 
 def test_the_total_is_told_before_the_first_page_is_rendered(
@@ -107,32 +108,16 @@ def test_the_total_is_told_before_the_first_page_is_rendered(
         return _inked()
 
     monkeypatch.setattr(document_scanned, "_render_page", render)
+    monkeypatch.setattr(document_extract, "_tell_parent", lambda _line: None)
     _read_with(monkeypatch, [["zzuno"]])
 
-    document_scanned.scanned_pages(
-        _blank_pdf(tmp_path / "una.pdf", 1),
-        progress=lambda done, total: events.append(f"progress {done} {total}"),
+    document_extract._pdf_pages(
+        _image_page_pdf(tmp_path / "una.pdf"),
+        lambda done, total: events.append(f"progress {done} {total}"),
     )
 
     # The parent extends its time limit from the first report, so it comes first.
     assert events == ["progress 0 1", "render", "progress 1 1"]
-
-
-def test_a_pdf_over_the_page_cap_is_refused_before_any_page_is_rendered(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    rendered = _feed(monkeypatch, [])
-    told: list[tuple[int, int]] = []
-
-    with pytest.raises(DocumentRefusedError) as raised:
-        document_scanned.scanned_pages(
-            _blank_pdf(tmp_path / "mil-uno.pdf", 1001),
-            progress=lambda done, total: told.append((done, total)),
-        )
-
-    assert raised.value.reason == _TOO_MANY == TOO_MANY_PAGES
-    assert rendered == []
-    assert told == []
 
 
 def test_a_blank_page_is_empty_text_and_never_reaches_the_ocr(
@@ -141,11 +126,10 @@ def test_a_blank_page_is_empty_text_and_never_reaches_the_ocr(
     _feed(monkeypatch, [_white(), _inked()])
     asked = _read_with(monkeypatch, [["zzcanaryzz"]])
 
-    pages = document_scanned.scanned_pages(
-        _blank_pdf(tmp_path / "dos.pdf", 2), progress=lambda _d, _t: None
-    )
+    with document_scanned.ScannedPages(_blank_pdf(tmp_path / "dos.pdf", 2)) as scanned:
+        pages = [scanned.read(index)[0] for index in range(2)]
 
-    assert pages == ("", "zzcanaryzz")
+    assert pages == ["", "zzcanaryzz"]
     assert len(asked) == 1
 
 
@@ -156,9 +140,7 @@ def test_a_read_with_no_text_on_any_page_is_refused(
     _read_with(monkeypatch, [[]])
 
     with pytest.raises(DocumentRefusedError) as raised:
-        document_scanned.scanned_pages(
-            _blank_pdf(tmp_path / "vacio.pdf", 2), progress=lambda _d, _t: None
-        )
+        document_extract._pdf_pages(_blank_pdf(tmp_path / "vacio.pdf", 2), lambda _d, _t: None)
     assert raised.value.reason == NO_TEXT
 
 
@@ -169,9 +151,7 @@ def test_a_really_blank_pdf_is_refused_without_the_ocr(
     asked = _read_with(monkeypatch, [])
 
     with pytest.raises(DocumentRefusedError) as raised:
-        document_scanned.scanned_pages(
-            _blank_pdf(tmp_path / "blanco.pdf", 2), progress=lambda _d, _t: None
-        )
+        document_extract._pdf_pages(_blank_pdf(tmp_path / "blanco.pdf", 2), lambda _d, _t: None)
 
     assert raised.value.reason == NO_TEXT
     assert asked == []
@@ -181,8 +161,8 @@ def test_a_file_pdfium_cannot_open_is_unreadable(tmp_path: Path) -> None:
     path = tmp_path / "roto.pdf"
     path.write_bytes(b"%PDF-1.4\nzzcanaryzz, not a document\n")
 
-    with pytest.raises(DocumentRefusedError) as raised:
-        document_scanned.scanned_pages(path, progress=lambda _d, _t: None)
+    with pytest.raises(DocumentRefusedError) as raised, document_scanned.ScannedPages(path) as page:
+        len(page)
     assert raised.value.reason == UNREADABLE
 
 
@@ -265,6 +245,20 @@ def test_a_mixed_pdf_reads_each_page_from_its_text_layer_or_the_ocr(
     assert told[1:] == [(done, 6) for done in range(1, 7)]
 
 
+def test_the_child_says_when_it_reads_a_text_layer_and_when_it_hands_a_page_to_the_ocr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The parent budgets the text layers of all pages together from these two words."""
+    _read_with(monkeypatch, [["zzcuatro"], ["zzcinco"]])
+    told: list[str] = []
+    monkeypatch.setattr(document_extract, "_tell_parent", told.append)
+
+    document_extract._pdf_pages(_mixed_pdf(tmp_path), lambda _d, _t: None)
+
+    # Pages 1-3 and 6 are typed; 4 and 5 are pictures: the OCR's pages are announced after "layer".
+    assert told == ["layer"] * 3 + ["layer", "scan"] * 2 + ["layer"]
+
+
 def test_a_blank_page_has_no_confidence_and_a_page_with_no_line_neither(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -288,7 +282,7 @@ def test_a_pdf_over_one_thousand_pages_is_refused_before_any_page_is_read(
             _blank_pdf(tmp_path / "mil-uno.pdf", 1001), lambda d, t: told.append((d, t))
         )
 
-    assert raised.value.reason == TOO_MANY_PAGES
+    assert raised.value.reason == _TOO_MANY == TOO_MANY_PAGES
     assert rendered == []
     assert told == []
 
@@ -305,3 +299,112 @@ def test_a_text_pdf_is_never_rendered_nor_read_by_the_ocr(
     pages = document_extract._pdf_pages(_GUIDE, lambda _d, _t: None)
 
     assert len(pages) == 3
+
+
+# --- Final review F5: a scan whose text layer is only a stamp goes to the OCR -------------------
+
+_PAGE_W = 595
+_PAGE_H = 842
+_SMALL = 100  # a 100 x 100 point picture: about 2 % of the page
+
+
+def _stamped_pdf(path: Path, *pages: tuple[str, int]) -> Path:
+    """A PDF whose pages are ``(text layer, side of a square picture in points)``.
+
+    A side of the page's height (842) draws the picture over the whole page (a scan); 0 draws
+    none. The picture is a 1 x 1 gray pixel scaled to its square; the text is a Helvetica line.
+    """
+    objects: list[bytes] = [b"", b"", b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    objects.append(
+        b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray "
+        b"/BitsPerComponent 8 /Length 1 >>\nstream\n\x80\nendstream"
+    )  # object 4, shared by the pages
+    kids: list[str] = []
+    for text, side in pages:
+        number = len(objects) + 1
+        kids.append(f"{number} 0 R")
+        drawing = f"q {side} 0 0 {side} 0 0 cm /Im0 Do Q " if side else ""
+        content = f"{drawing}BT /F1 9 Tf 1 0 0 1 40 20 Tm ({text}) Tj ET".encode()
+        objects.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {_PAGE_W} {_PAGE_H}] "
+            f"/Contents {number + 1} 0 R /Resources << /Font << /F1 3 0 R >> "
+            f"/XObject << /Im0 4 0 R >> >> >>".encode()
+        )
+        objects.append(
+            f"<< /Length {len(content)} >>\nstream\n".encode() + content + b"\nendstream"
+        )
+    objects[0] = b"<< /Type /Catalog /Pages 2 0 R >>"
+    objects[1] = f"<< /Type /Pages /Kids [{' '.join(kids)}] /Count {len(pages)} >>".encode()
+    out = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += f"{number} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode()
+    out += b"".join(f"{offset:010d} 00000 n \n".encode() for offset in offsets)
+    out += (
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    )
+    path.write_bytes(bytes(out))
+    return path
+
+
+def test_a_scan_whose_text_layer_is_only_a_stamp_is_read_by_the_ocr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stamps = [(f"Pag. {n} de 4", _PAGE_H) for n in range(1, 5)]
+    _feed(monkeypatch, [_inked()] * 4)
+    asked = _read_with(monkeypatch, [[f"zzescaneo {n}", "linea dos"] for n in range(1, 5)])
+    told: list[str] = []
+    monkeypatch.setattr(document_extract, "_tell_parent", told.append)
+
+    pages = document_extract._pdf_pages(
+        _stamped_pdf(tmp_path / "sello.pdf", *stamps), lambda _d, _t: None
+    )
+
+    assert len(asked) == 4
+    assert [text for text, _confidence in pages] == [
+        f"zzescaneo {n}\nlinea dos" for n in range(1, 5)
+    ]
+    assert [confidence for _text, confidence in pages] == [0.9, 0.8, 0.7, 0.6]
+    assert told == ["layer", "scan"] * 4  # the page says scan before the OCR, like any scan
+
+
+def test_a_stamp_over_a_scan_that_the_ocr_cannot_read_keeps_the_layer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _feed(monkeypatch, [_inked()])
+    _read_with(monkeypatch, [[]])
+
+    pages = document_extract._pdf_pages(
+        _stamped_pdf(tmp_path / "sello.pdf", ("Pag. 1 de 1", _PAGE_H)), lambda _d, _t: None
+    )
+
+    assert pages == [("Pag. 1 de 1", None)]
+
+
+@pytest.mark.parametrize(
+    "layer, side",
+    [
+        ("Fin del capitulo", 0),  # short text, no picture
+        ("Pag. 3 de 9", _SMALL),  # short text, a small picture (a logo)
+        ("Un texto largo de verdad que ocupa la hoja entera de este canario", _PAGE_H),  # a layer
+    ],
+)
+def test_a_page_with_real_text_or_no_big_picture_keeps_its_text_layer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layer: str, side: int
+) -> None:
+    assert side in (0, _SMALL) or len(layer) >= document_extract.STUB_LAYER_CHARS
+
+    def never(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("this page keeps its text layer")
+
+    monkeypatch.setattr(document_scanned, "_render_page", never)
+    monkeypatch.setattr(document_scanned, "_ocr", never)
+
+    pages = document_extract._pdf_pages(
+        _stamped_pdf(tmp_path / "hoja.pdf", (layer, side)), lambda _d, _t: None
+    )
+
+    assert pages == [(layer, None)]

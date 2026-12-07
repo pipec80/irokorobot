@@ -12,9 +12,13 @@ import time
 
 import pytest
 from server.memory.document_clean import clean_document
-from server.memory.document_extract import DocumentRefusedError, ExtractedText
-from server.memory.document_report import (
+from server.memory.document_extract import (
     DOUBTFUL_OCR_BELOW,
+    DocumentRefusedError,
+    ExtractedText,
+)
+from server.memory.document_gate import EMPTY, NO_TEXT, NO_TEXT_IN_IMAGE
+from server.memory.document_report import (
     HOLDS_A_CODE,
     IngestionReport,
     prepare_document,
@@ -73,8 +77,34 @@ def test_the_repeated_lines_removed_are_the_cleaners_count() -> None:
 
     _sections, report = prepare_document(text, started_at=time.monotonic())
 
-    assert clean_document(text).dropped_lines == 8
-    assert report.repeated_lines == 8
+    # The exact header keeps its first page (3 later ones go), the four page footers all go.
+    assert clean_document(text).dropped_lines == 3 + 4
+    assert report.repeated_lines == 3 + 4
+
+
+def test_a_page_the_cleaning_leaves_empty_is_counted_as_empty() -> None:
+    page = "Receta médica\nPaciente: Canario Uno\nAmoxicilina 500 mg c/8 h por 7 días."
+    text = ExtractedText(format="pdf", pages=(page, page, page))
+
+    sections, report = prepare_document(text, started_at=time.monotonic())
+
+    assert {s.page_from for s in sections} == {1}
+    assert (report.pages_text_layer, report.pages_ocr, report.pages_empty) == (1, 0, 2)
+    assert "Páginas: 1 con texto, 0 leídas por OCR, 2 vacías, 0 dudosas." in report_lines(report)
+
+
+@pytest.mark.parametrize(
+    "fmt, reason", [("pdf", NO_TEXT), ("image", NO_TEXT_IN_IMAGE), ("txt", EMPTY)]
+)
+def test_a_document_with_no_section_left_is_refused_as_a_document_with_no_text(
+    fmt: str, reason: str
+) -> None:
+    text = ExtractedText(format=fmt, pages=("  \n", ""))  # type: ignore[arg-type]  # parametrized
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        prepare_document(text, started_at=time.monotonic())
+
+    assert raised.value.reason == reason
 
 
 def test_a_flagged_section_is_dropped_and_the_others_kept_in_order() -> None:

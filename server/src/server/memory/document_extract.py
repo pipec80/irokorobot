@@ -19,7 +19,11 @@ The child's protocol: the pages as JSON on stdout, a list of exactly ``{"text": 
 "confidence": <null or a number from 0 to 1>}`` objects (the confidence is the lowest OCR line
 score of the page, null where no OCR read it); anything else is refused as unreadable. On stderr, ``<token> progress <done>
 <total>`` lines as it goes (pages, or minutes of a recording) and, on a refusal, ``<token>
-refused <reason>`` and the exit code ``_EXIT_REFUSED``. The token is random for each run, so a
+refused <reason>`` and the exit code ``_EXIT_REFUSED``. A PDF's child also writes ``<token> layer``
+before it reads a page's text layer and ``<token> scan`` when it hands that page to the OCR: the
+text layers of all pages share one ``EXTRACT_TIMEOUT_S`` in all (ADR 0043 decision 4), while the
+OCR's pages keep only the window of a unit. A PDF that returns more pages than its cap is
+refused as unreadable. The token is random for each run, so a
 line a parser library prints (which may carry a file's words) can never pass for the protocol
 and buy the child more time; any other stderr line is ignored.
 """
@@ -37,7 +41,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import IO, Final
+from typing import IO, TYPE_CHECKING, Final
 import unicodedata
 
 from server.memory.document_gate import (
@@ -59,10 +63,17 @@ from server.memory.document_gate import (
     rule_for,
 )
 
+if TYPE_CHECKING:
+    from types import TracebackType
+
+    import pypdfium2 as pdfium
+
 __all__ = [
+    "DOUBTFUL_OCR_BELOW",
     "EXTRACTORS",
     "EXTRACT_TIMEOUT_S",
     "MAX_FILE_BYTES",
+    "STUB_LAYER_CHARS",
     "TOO_HEAVY",
     "DocumentFileFormat",
     "DocumentRefusedError",
@@ -75,6 +86,19 @@ __all__ = [
 
 #: The largest Markdown or text file read.
 MAX_FILE_BYTES: Final = 10_000_000
+#: A page the OCR read with a lowest line score under this is «doubtful». It lives here, where a
+#: page's confidence originates; the load report counts by it and the answer says it aloud.
+#: Provisional (Pipec, 2026-12-01): the measured rule (every reading >= c has CER <= 5 %) gave
+#: 0.99 on 123 synthetic frames because RapidOCR's line score barely separates good from bad
+#: readings (correct 0.939-0.9996; wrong 0.9552 and 0.9994); 0.95 marks the moire-like readings
+#: (CER 3-5 %). Recalibrated on real scans in Task 18.
+DOUBTFUL_OCR_BELOW: Final = 0.95
+#: A PDF page whose text layer is shorter than this (after stripping), and which draws a picture
+#: over at least ``PICTURE_SHARE`` of its area, is a scan with a stamp («Pag. 3 de 9») in its
+#: layer: the OCR reads it, not the stamp (Pipec's ruling, final review F5).
+STUB_LAYER_CHARS: Final = 40
+#: The share of a page's area a picture must cover for the page to count as an image.
+PICTURE_SHARE: Final = 0.5
 #: Seconds a text, Office, CSV or image child may run in all (a PDF and a recording have a
 #: deadline per unit, ``settings.document_unit_stall_s``). Not ``Final``: a test shortens it.
 EXTRACT_TIMEOUT_S: float = 30.0
@@ -89,6 +113,9 @@ _KEPT_CONTROLS: Final = frozenset("\n\t")
 _EXIT_REFUSED: Final = 6
 _PROGRESS: Final = "progress"
 _REFUSED: Final = "refused"
+# A PDF's child says when it starts a page's text layer and when it hands the page to the OCR.
+_LAYER: Final = "layer"
+_SCAN: Final = "scan"
 # The two keys of each page the child writes on stdout, and no other.
 _TEXT_KEY: Final = "text"
 _CONFIDENCE_KEY: Final = "confidence"
@@ -264,6 +291,74 @@ def _credible(rule: FormatRule, run: _ChildRun, done: int, total: int) -> bool:
     return done <= total <= rule.max_units and run.total in (None, total)
 
 
+@dataclass
+class _LayerClock:
+    """The time a PDF's child spends reading text layers, one budget for the whole document.
+
+    ADR 0043 decision 4: text-layer pages keep ``EXTRACT_TIMEOUT_S`` in all, however many there
+    are; only the pages the OCR reads are followed by the window of a unit alone. The child tells
+    when it starts a text layer (``layer``) and when it hands the page to the OCR (``scan``) or
+    reports it done; the parent adds up what lies between. A child that never says ``layer`` is
+    still bound by the unit window and the page cap.
+    """
+
+    watching: bool
+    spent: float = 0.0
+    since: float | None = None
+
+    def hear(self, line: str) -> None:
+        """Act on the child's ``layer`` or ``scan`` word; a child that is not a PDF's is not heard.
+
+        Raises:
+            DocumentRefusedError: ``TOO_SLOW`` when ``scan`` finds the budget used up.
+        """
+        if not self.watching:
+            return
+        if line == _LAYER:
+            if self.since is None:  # a repeated start changes nothing
+                self.since = time.monotonic()
+        else:
+            self.stop()
+
+    def stop(self) -> None:
+        """The text layer is done (or the page went to the OCR): its time is spent.
+
+        Raises:
+            DocumentRefusedError: ``TOO_SLOW`` when the text layers have used their budget.
+        """
+        if self.since is not None:
+            self.spent += time.monotonic() - self.since
+            self.since = None
+        if self.spent > EXTRACT_TIMEOUT_S:
+            raise DocumentRefusedError(TOO_SLOW)
+
+    def limit(self, deadline: float) -> float:
+        """*deadline*, or the moment the budget runs out while a text layer is being read."""
+        if self.since is None:
+            return deadline
+        return min(deadline, self.since + EXTRACT_TIMEOUT_S - self.spent)
+
+
+def _renews_window(
+    rule: FormatRule, run: _ChildRun, layers: _LayerClock, done: int, total: int
+) -> bool:
+    """Whether a progress report gives the child a new window (a per-unit child's next unit).
+
+    A report also ends the text layer being read, whose time is then spent.
+
+    Raises:
+        DocumentRefusedError: ``TOO_SLOW`` for a report that is not credible or when the text
+            layers have used their budget.
+    """
+    if not rule.per_unit:
+        return False
+    layers.stop()
+    if not _credible(rule, run, done, total):
+        raise DocumentRefusedError(TOO_SLOW)
+    # A repeated report is not a unit done: it buys no time.
+    return done > run.done
+
+
 def _follow(
     child: subprocess.Popen[bytes], rule: FormatRule, token: str, progress: Progress | None
 ) -> _ChildRun:
@@ -271,8 +366,9 @@ def _follow(
 
     A child of a rule with ``per_unit`` must report its first unit, and each next one, within
     the window: a report that goes further than the last one gives it a new window, silence past
-    it is ``TOO_SLOW``, and so is a report that is not credible (``_credible``). Any other child
-    has one window in all. Only a line that starts with the run's *token* is read as the protocol.
+    it is ``TOO_SLOW``, and so is a report that is not credible (``_credible``). The text layers
+    of a PDF also share one budget in all (``_LayerClock``). Any other child has one window in
+    all. Only a line that starts with the run's *token* is read as the protocol.
 
     Raises:
         DocumentRefusedError: ``TOO_SLOW`` at the deadline or for a report that cannot be true.
@@ -281,10 +377,11 @@ def _follow(
     events: queue.Queue[str | None] = queue.Queue()
     threading.Thread(target=_lines, args=(child.stderr, events), daemon=True).start()
     run = _ChildRun()
+    layers = _LayerClock(watching=rule.per_unit)
     window_s = _window_s(rule)
     deadline = time.monotonic() + window_s
     while True:
-        remaining = deadline - time.monotonic()
+        remaining = layers.limit(deadline) - time.monotonic()
         if remaining <= 0:
             raise DocumentRefusedError(TOO_SLOW)
         try:
@@ -298,16 +395,14 @@ def _follow(
         line = line.removeprefix(f"{token} ")
         if (reported := _parse_progress(line)) is not None:
             done, total = reported
-            if rule.per_unit:
-                if not _credible(rule, run, done, total):
-                    raise DocumentRefusedError(TOO_SLOW)
-                # A repeated report is not a unit done: it buys no time.
-                if done > run.done:
-                    deadline = time.monotonic() + window_s
+            if _renews_window(rule, run, layers, done, total):
+                deadline = time.monotonic() + window_s
             run.done = max(run.done, done)
             run.total = total
             if progress is not None:
                 progress(*reported)
+        elif line in {_LAYER, _SCAN}:
+            layers.hear(line)
         elif line.startswith(f"{_REFUSED} "):
             reason = line.removeprefix(f"{_REFUSED} ")
             run.refusal = reason if reason in _CHILD_REASONS else UNREADABLE
@@ -375,6 +470,10 @@ def _in_child(path: Path, rule: FormatRule, progress: Progress | None) -> Extrac
     if child.returncode != 0 or len(output) > _MAX_CHILD_OUTPUT:
         raise DocumentRefusedError(UNREADABLE)
     pages = _pages_of(bytes(output))
+    # The parent counts the pages itself: a child that returns more than the cap is not believed.
+    # (A recording's units are minutes, not the pages it returns.)
+    if rule.stored == "pdf" and len(pages) > rule.max_units:
+        raise DocumentRefusedError(UNREADABLE)
     return ExtractedText(
         format=rule.stored,
         pages=tuple(clean_text(text).strip() for text, _confidence in pages),
@@ -473,13 +572,66 @@ def _plain(texts: Sequence[str]) -> list[ReadPage]:
     return [(text, None) for text in texts]
 
 
+class _PagePictures:
+    """The PDF opened by PDFium, only once a page with a short text layer asks (a text PDF with
+    long layers never opens it), to tell whether a picture covers most of a page.
+
+    Only the pictures' bounds are read: no page is rendered and no pixel is copied.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._document: pdfium.PdfDocument | None = None
+
+    def __enter__(self) -> _PagePictures:
+        return self
+
+    def __exit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        _exc: BaseException | None,
+        _traceback: TracebackType | None,
+    ) -> None:
+        if self._document is not None:
+            self._document.close()
+            self._document = None
+
+    def mostly_a_picture(self, index: int) -> bool:
+        """Whether the pictures of page *index* (from zero) cover ``PICTURE_SHARE`` of its area.
+
+        Raises:
+            DocumentRefusedError: ``UNREADABLE`` when PDFium cannot open the file or the page.
+        """
+        import pypdfium2 as pdfium  # noqa: PLC0415 - only the child parses
+        import pypdfium2.raw as pdfium_raw  # noqa: PLC0415 - only the child parses
+
+        try:
+            if self._document is None:
+                self._document = pdfium.PdfDocument(self._path)
+            page = self._document[index]
+            try:
+                width, height = page.get_size()
+                covered = 0.0
+                for picture in page.get_objects(filter=[pdfium_raw.FPDF_PAGEOBJ_IMAGE]):
+                    left, bottom, right, top = picture.get_bounds()
+                    covered += max(right - left, 0.0) * max(top - bottom, 0.0)
+            finally:
+                page.close()
+        except pdfium.PdfiumError as exc:
+            raise DocumentRefusedError(UNREADABLE) from exc
+        # pypdfium2 gives the size and bounds untyped (Any): the share is compared as floats.
+        return bool(width > 0 and height > 0 and covered >= PICTURE_SHARE * width * height)
+
+
 def _pdf_pages(path: Path, progress: Progress) -> Sequence[ReadPage]:
     """A PDF's pages, each from its text layer or else read by the OCR (ADR 0043 decision 1).
 
     A text-layer page has no confidence; a page the OCR read has its lowest line score.
 
     The checks run in this order: encrypted; more than 1,000 pages; active content, always. Then
-    each page keeps its text when it has any; a page with none is rendered and read by the OCR.
+    each page keeps its text when it has any; a page with none is rendered and read by the OCR,
+    and so is a page whose layer is only a stamp (under ``STUB_LAYER_CHARS``) over a picture that
+    covers most of it (a scan stamped «Pag. 3 de 9»), the stamp staying when the OCR reads nothing.
     No code in an image is ever looked for, decoded or followed, and none refuses the PDF.
     Progress is told as soon as the pages are counted and after every page, so the parent follows
     its deadline per page.
@@ -506,10 +658,18 @@ def _pdf_pages(path: Path, progress: Progress) -> Sequence[ReadPage]:
     if holds_active_content(reader):
         raise DocumentRefusedError(ACTIVE)
     pages: list[ReadPage] = []
-    with ScannedPages(path) as scanned:
+    with ScannedPages(path) as scanned, _PagePictures(path) as pictures:
         for index, page in enumerate(reader.pages):
+            _tell_parent(_LAYER)  # the parent budgets the text layers of all pages together
             layer = (page.extract_text() or "").strip()
-            pages.append((layer, None) if layer else scanned.read(index))
+            if layer and not (len(layer) < STUB_LAYER_CHARS and pictures.mostly_a_picture(index)):
+                pages.append((layer, None))
+                progress(index + 1, total)
+                continue
+            _tell_parent(_SCAN)  # from here the page is the OCR's: only its unit window counts
+            read = scanned.read(index)
+            # A stamp over a scan the OCR finds nothing in is still the page's only text.
+            pages.append(read if read[0] or not layer else (layer, None))
             progress(index + 1, total)
     if not any(text for text, _confidence in pages):
         raise DocumentRefusedError(NO_TEXT)

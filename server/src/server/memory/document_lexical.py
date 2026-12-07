@@ -6,8 +6,10 @@ dictionary is closed and small on purpose:
 
 - a quantity is digits (or Spanish number words) followed by a unit, written as the digits, one
   space and the unit's short form;
-- the units are ``mg``, ``mcg``, ``g``, ``kg``, ``ml``, ``l``, ``h`` and ``min``, with the long
-  and abbreviated spellings listed in ``_UNITS``;
+- the units, their spellings and the Spanish numerals are the ones of ``server.spoken_units``,
+  the one table the voice also reads: a unit the voice speaks («cinco kilómetros», «cuarenta
+  grados Celsius») folds to the key of its written form («5 km», «40 °C»), and every
+  abbreviation folded here («mcg», «gr», «hrs») is spoken;
 - the number words go from 0 to 999 only (enough for doses and hours): «mil» and above are left
   as they are, and so is a number word with no unit after it. A word that follows a digit, «mil»
   or another number word («tres mil quinientos gramos», «veinte y cinco gramos») is never folded
@@ -24,47 +26,42 @@ import re
 from typing import Final
 import unicodedata
 
+from server.spoken_units import HUNDREDS, TENS, UNDER_THIRTY, UNITS
+
 __all__ = ["fold_lexical", "unit_keys"]
 
+
+def _plain(word: str) -> str:
+    """The word lower-cased without accents, the form the dictionaries are written in."""
+    decomposed = unicodedata.normalize("NFD", word)
+    return "".join(c for c in decomposed if not unicodedata.combining(c)).casefold()
+
+
+def _squash(text: str) -> str:
+    """*text* lower-cased with every run of spaces as one (a unit may be two words)."""
+    return " ".join(text.casefold().split())
+
+
+def _pattern(spelling: str) -> str:
+    """The regular expression of a unit's spelling; the space of a two-word unit is any run."""
+    return r"\s+".join(map(re.escape, spelling.split()))
+
+
+# Every spelling of every unit of the one table (``server.spoken_units``), as written, lower-cased
+# and without accents, to its short key.
 _UNITS: Final[dict[str, str]] = {
-    "mg": "mg",
-    "miligramo": "mg",
-    "miligramos": "mg",
-    "mcg": "mcg",
-    "µg": "mcg",  # micro sign
-    "μg": "mcg",  # Greek mu, which is what casefold makes of the micro sign
-    "microgramo": "mcg",
-    "microgramos": "mcg",
-    "g": "g",
-    "gr": "g",
-    "gramo": "g",
-    "gramos": "g",
-    "kg": "kg",
-    "kilo": "kg",
-    "kilos": "kg",
-    "kilogramo": "kg",
-    "kilogramos": "kg",
-    "ml": "ml",
-    "mililitro": "ml",
-    "mililitros": "ml",
-    "l": "l",
-    "litro": "l",
-    "litros": "l",
-    "h": "h",
-    "hr": "h",
-    "hrs": "h",
-    "hora": "h",
-    "horas": "h",
-    "min": "min",
-    "minuto": "min",
-    "minutos": "min",
+    _squash(variant): unit.key
+    for unit in UNITS
+    for spelling in unit.spellings
+    for variant in (spelling, _plain(spelling))
 }
-_UNIT_ALTERNATIVES: Final = "|".join(sorted(map(re.escape, _UNITS), key=len, reverse=True))
+_LONGEST_UNIT: Final = max(len(spelling.split()) for spelling in _UNITS)  # «grados Celsius»
+_UNIT_ALTERNATIVES: Final = "|".join(sorted(map(_pattern, _UNITS), key=len, reverse=True))
 _QUANTITY: Final = re.compile(
     rf"(?<![\w.,])(\d+(?:[.,]\d+)?)\s*({_UNIT_ALTERNATIVES})(?!\w)", re.IGNORECASE
 )
 _TIME_ALTERNATIVES: Final = "|".join(
-    sorted((re.escape(name) for name, key in _UNITS.items() if key in {"h", "min"}), key=len)[::-1]
+    sorted((_pattern(name) for name, key in _UNITS.items() if key in {"h", "min"}), key=len)[::-1]
 )
 # «c/8 h», and «c 8 h» as the question's folding leaves it (punctuation becomes a space): «cada»
 # only before a number and a unit of time, so «c/5 hojas» or «Calle C/12» are not rewritten.
@@ -74,86 +71,16 @@ _EVERY: Final = re.compile(
 _WORD: Final = re.compile(r"[^\W_]+")
 _LONGEST_NUMBER: Final = 4  # «ciento cincuenta y cinco»
 
-_UNDER_THIRTY: Final[dict[str, int]] = {
-    **{
-        word: value
-        for value, word in enumerate(
-            [
-                "cero",
-                "uno",
-                "dos",
-                "tres",
-                "cuatro",
-                "cinco",
-                "seis",
-                "siete",
-                "ocho",
-                "nueve",
-                "diez",
-                "once",
-                "doce",
-                "trece",
-                "catorce",
-                "quince",
-                "dieciseis",
-                "diecisiete",
-                "dieciocho",
-                "diecinueve",
-                "veinte",
-                "veintiuno",
-                "veintidos",
-                "veintitres",
-                "veinticuatro",
-                "veinticinco",
-                "veintiseis",
-                "veintisiete",
-                "veintiocho",
-                "veintinueve",
-            ]
-        )
-    },
-    "un": 1,
-    "una": 1,
-    "veintiun": 21,
-    "veintiuna": 21,
-}
-_TENS: Final[dict[str, int]] = {
-    word: 30 + 10 * index
-    for index, word in enumerate(
-        ["treinta", "cuarenta", "cincuenta", "sesenta", "setenta", "ochenta", "noventa"]
-    )
-}
-_HUNDREDS: Final[dict[str, int]] = {
-    "cien": 100,
-    "ciento": 100,
-    **{
-        f"{stem}{ending}": 100 * (index + 2)
-        for index, stem in enumerate(
-            [
-                "doscient",
-                "trescient",
-                "cuatrocient",
-                "quinient",
-                "seiscient",
-                "setecient",
-                "ochocient",
-                "novecient",
-            ]
-        )
-        for ending in ("os", "as")
-    },
-}
+# The Spanish numerals are the voice's (``server.spoken_units``), without their accents.
+_UNDER_THIRTY: Final[dict[str, int]] = {_plain(word): value for word, value in UNDER_THIRTY.items()}
+_TENS: Final[dict[str, int]] = {_plain(word): value for word, value in TENS.items()}
+_HUNDREDS: Final[dict[str, int]] = {_plain(word): value for word, value in HUNDREDS.items()}
+_ONE_TO_NINE_VALUES: Final = range(1, 10)
 _ONE_TO_NINE: Final = frozenset(
-    ["uno", "dos", "tres", "cuatro", "cinco", "seis", "siete", "ocho", "nueve", "un", "una"]
+    word for word, value in _UNDER_THIRTY.items() if value in _ONE_TO_NINE_VALUES
 )
 # Every word that can be part of a number: one that follows it is never folded on its own.
 _NUMBER_PARTS: Final = frozenset(["mil", *_UNDER_THIRTY, *_TENS, *_HUNDREDS])
-
-
-def _plain(word: str) -> str:
-    """The word lower-cased without accents, the form the dictionaries are written in."""
-    decomposed = unicodedata.normalize("NFD", word)
-    return "".join(c for c in decomposed if not unicodedata.combining(c)).casefold()
 
 
 def _parse_number(words: list[str]) -> tuple[int, int] | None:
@@ -172,6 +99,15 @@ def _parse_number(words: list[str]) -> tuple[int, int] | None:
         if rest[1:2] == ["y"] and rest[2:3] and rest[2] in _ONE_TO_NINE:
             total, used = total + _UNDER_THIRTY[rest[2]], used + 2
     return (total, used) if used else None
+
+
+def _unit_length(words: list[str], index: int) -> int:
+    """How many words the unit that opens at *index* has (0 when none does): «grados Celsius» is 2."""
+    for length in range(_LONGEST_UNIT, 0, -1):
+        phrase = words[index : index + length]
+        if len(phrase) == length and " ".join(phrase) in _UNITS:
+            return length
+    return 0
 
 
 def _continues_a_number(keys: list[str], index: int) -> bool:
@@ -208,7 +144,7 @@ def _numbers_before_units(text: str) -> str:
         )
         if (
             unit < len(found)
-            and keys[unit] in _UNITS
+            and _unit_length(keys, unit)
             and spaced
             and not _continues_a_number(keys, index)
         ):
@@ -235,7 +171,7 @@ def fold_lexical(text: str) -> str:
     """
     digits = _numbers_before_units(text)
     every = _EVERY.sub("cada ", digits)
-    return _QUANTITY.sub(lambda m: f"{m.group(1)} {_UNITS[m.group(2).casefold()]}", every)
+    return _QUANTITY.sub(lambda m: f"{m.group(1)} {_UNITS[_squash(m.group(2))]}", every)
 
 
 def unit_keys(text: str) -> tuple[str, ...]:
@@ -252,9 +188,12 @@ def unit_keys(text: str) -> tuple[str, ...]:
         The distinct keys, in order of first appearance; empty when the text has no long unit.
     """
     keys: dict[str, None] = {}
-    for match in _WORD.finditer(text):
-        word = _plain(match.group())
-        key = _UNITS.get(word)
-        if key is not None and key != word:
-            keys.setdefault(key, None)
+    words = [_plain(match.group()) for match in _WORD.finditer(text)]
+    index = 0
+    while index < len(words):
+        length = _unit_length(words, index)
+        phrase = " ".join(words[index : index + length])
+        if length and _UNITS[phrase] != phrase:
+            keys.setdefault(_UNITS[phrase], None)
+        index += max(length, 1)
     return tuple(keys)

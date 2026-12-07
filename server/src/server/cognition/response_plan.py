@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Final, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from server.cognition.models import CognitiveEvent, KnowledgeStatus
-from server.memory.spoken_units import render_spoken
+from server.spoken_units import render_spoken
 
 if TYPE_CHECKING:
     from server.cognition.identity import ActivePersonContext
@@ -211,6 +211,9 @@ DOCUMENT_NO_SENTENCE: Final = "Encontré {title}, pero no una frase que responda
 #: «y en otra parte:», or «y en otra parte, página 9:» when that page is not the opener's.
 DOCUMENT_OTHER_PART: Final = "y en otra parte{page}:"
 DOCUMENT_TOO_LONG: Final = "Es largo; según {title}{page}, {start}"
+#: A too-long answer whose text holds a negation or an exception quotes nothing: its permissive half
+#: would be heard without the exception. Only the title and the page are spoken (final review F6).
+DOCUMENT_TOO_LONG_EXCEPTION: Final = "Es largo y tiene una excepción; revisa {title}{page}."
 #: Ends a long answer that has no page to point to.
 DOCUMENT_CHECK_ORIGINAL: Final = "Para el resto, revisa el original."
 #: The outline of a document (Plan 0092 Task 14, ADR 0043 decision 5): «Estos son los temas de

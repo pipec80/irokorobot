@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from server.memory.document_secrets import flags_secret
+from server.memory.document_secrets import flags_secret, flags_secret_joined
 
 pytestmark = pytest.mark.unit
 
@@ -257,6 +257,43 @@ def test_a_pin_needs_a_value_of_digits_only() -> None:
     assert flags_secret("PIN: 1234")
 
 
+@pytest.mark.parametrize(
+    "pieces",
+    [
+        ["Transferir a DE89 3704 0044", "0532 0130 00 hoy."],  # an IBAN cut between two pieces
+        ["La clave del wifi:", "zorro4821"],  # a label and its value in two pieces
+        ["Mi PIN es", "7391."],
+        ["Mi PIN es 7391."],  # one piece is read whole, as `flags_secret` does
+    ],
+)
+def test_pieces_that_hold_a_secret_only_when_read_together_are_flagged(pieces: list[str]) -> None:
+    assert flags_secret_joined(pieces)
+
+
+@pytest.mark.parametrize(
+    "pieces",
+    [["El filtro", "se limpia cada semana."], ["Lave a 40 grados"], [""], []],
+)
+def test_pieces_with_no_secret_together_are_not_flagged(pieces: list[str]) -> None:
+    assert not flags_secret_joined(pieces)
+
+
+def test_the_pieces_are_read_joined_by_a_space_and_by_a_line_break(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The two joins a code can hide behind: the cutter's space and a page's or paragraph's break."""
+    seen: list[str] = []
+
+    def record(text: str) -> bool:
+        seen.append(text)
+        return False
+
+    monkeypatch.setattr("server.memory.document_secrets.flags_secret", record)
+
+    assert not flags_secret_joined(["uno", "dos"])
+    assert seen == ["uno dos", "uno\ndos"]
+
+
 def test_a_token_needs_a_separator_before_its_value() -> None:
     assert not flags_secret("El token abcd1234 vence pronto.")
     assert flags_secret("token: abcd1234")
@@ -274,3 +311,76 @@ def test_a_value_far_after_a_secret_word_is_not_reached() -> None:
     """Reach stays bounded (eight words ahead), and far under 200 characters of ordinary words."""
     filler = " ".join(["casa"] * 9)
     assert not flags_secret(f"La clave {filler} Zorro4821")
+
+
+# --- Plan 0092 final review, round 3 (R2): the word before «clave» never crosses a line break ----
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Nota\nClave del wifi: Zorro4821",
+        "Nota.\nClave del wifi: Zorro4821",
+        "Dato\nClave del router: Zorro4821",
+        "Paso\nClave de acceso: Zorro4821",
+        "Nota. Clave del wifi: Zorro4821",
+        "Nota clave del wifi: Zorro4821",  # the opened shape «clave del X» wins over the exemption
+    ],
+)
+def test_a_label_word_on_the_line_above_does_not_exempt_a_clave_with_its_value(text: str) -> None:
+    assert flags_secret(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Te dejo mi\nclave 4821",
+        "Usa la\nclave Zorro4821",
+        "Anoté tu\nclave: Zorro4821",
+    ],
+)
+def test_an_article_on_the_line_above_still_makes_clave_a_noun(text: str) -> None:
+    # A line break is a wrap inside the sentence here: it ends only the exemption, never the article.
+    assert flags_secret(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "La adherencia es un factor\nclave: tomar la dosis a la misma hora ayuda.",
+        "Un punto\nclave: revise la dosis cada 8 horas.",
+        "Un dato\nclave: en 2024 bajó el consumo.",
+    ],
+)
+def test_an_idiom_wrapped_before_clave_is_not_a_secret(text: str) -> None:
+    # The exempt word ends its line but is not alone on it: the line break is a wrap.
+    assert not flags_secret(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Dato\nClave: Zorro4821",
+        "## Nota\nClave: Zorro4821",
+        "- Dato\nClave: Zorro4821",
+        "* Nota\nClave: Zorro4821",
+        "1. Dato\nClave: Zorro4821",
+        "Es un dato. Clave: Zorro4821",
+        "Revise este dato.\nClave: Zorro4821",
+    ],
+)
+def test_an_exempt_word_alone_or_ending_a_sentence_does_not_exempt_clave(text: str) -> None:
+    assert flags_secret(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Nota clave: tomar 500mg.",
+        "La palabra clave del capítulo 1200.",
+        "Nota\nIdea clave: tomar 500mg.",
+        "Un punto clave del informe de 2024.",
+    ],
+)
+def test_the_exemption_still_holds_on_the_same_line_and_sentence(text: str) -> None:
+    assert not flags_secret(text)

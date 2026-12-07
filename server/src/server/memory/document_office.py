@@ -33,14 +33,16 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import IO
 
-__all__ = ["csv_pages", "docx_pages", "xlsx_pages"]
+__all__ = ["CELL_SEPARATOR", "csv_pages", "docx_pages", "xlsx_pages"]
 
 #: The most data rows a sheet or a CSV may have (ADR 0042 table).
 MAX_ROWS: Final = 20_000
 _DELIMITERS: Final = ";,"
 _SNIFF_CHARS: Final = 65_536
 _HEADING: Final = re.compile(r"Heading (\d)")
-_SEPARATOR: Final = "; "
+#: How a table row joins its cells (``Header: value; Header: value``). The one place it is
+#: written: the sections and the index split a row by it, and import it from here.
+CELL_SEPARATOR: Final = "; "
 # The title of a sheet with several tables heads them, one level under the sheet's own ``##``.
 _TITLE_HEADING: Final = "###"
 # Blank rows in a row that end a table: one spacer row stays inside it.
@@ -92,7 +94,7 @@ def _record(headers: Sequence[str], cells: Sequence[str]) -> str:
             continue
         header = headers[index] if index < len(headers) else ""
         parts.append(f"{header}: {cell}" if header else cell)
-    return _SEPARATOR.join(parts)
+    return CELL_SEPARATOR.join(parts)
 
 
 def _filled(cells: Sequence[str]) -> int:
@@ -197,7 +199,7 @@ def _split_tables(
 
 def _plain_line(cells: Iterable[str]) -> str:
     """The cells with a value, as one line."""
-    return _SEPARATOR.join(cell for cell in cells if cell)
+    return CELL_SEPARATOR.join(cell for cell in cells if cell)
 
 
 def _table_lines(grid: Sequence[Sequence[str]], *, several: bool = False) -> list[str]:
@@ -515,7 +517,7 @@ def _word_row_line(cells: Sequence[_WordCell], *, form: bool) -> str:
     else:
         label, value = pair
         rest = [f"{label.removesuffix(':').rstrip() or label}: {value}"]
-    return _SEPARATOR.join([*group, *rest])
+    return CELL_SEPARATOR.join([*group, *rest])
 
 
 def _word_table_lines(table: _Element) -> list[str]:

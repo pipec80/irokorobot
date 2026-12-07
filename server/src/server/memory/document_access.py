@@ -25,8 +25,7 @@ from server.cognition.authorization import (
 from server.cognition.identity_fusion import FusionReason
 from server.cognition.models import AuthorizationAction, AuthorizationStatus
 from server.cognition.response_plan import NOT_IN_DOCUMENTS, DocumentReply
-from server.memory.document_answer import word_document
-from server.memory.document_outline import word_outline
+from server.memory.document_answer import word_document, word_outline
 from server.memory.document_search import outline_document, search_documents
 from server.memory.household_authorization import record_authorization_decision
 from server.memory.profile_card_access import may_read_own_memory

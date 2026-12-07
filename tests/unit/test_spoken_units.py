@@ -3,8 +3,15 @@ units and abbreviations in words before the voice. Invented canaries only."""
 
 from __future__ import annotations
 
+import ast
+from pathlib import Path
+import sys
+
 import pytest
-from server.memory.spoken_units import number_words, render_spoken
+from server.memory.document_lexical import fold_lexical
+from server.spoken_units import UNITS, Unit, number_words, render_spoken
+
+import server
 
 pytestmark = pytest.mark.unit
 
@@ -179,6 +186,13 @@ _TIMES = "\N{MULTIPLICATION SIGN}"
         "Tome 500 mg y 1 g/día",
         "Tome 2 y 3 mg/kg",
         "Corre 5 y 6 km/h",
+        # F2: a group with a leading zero is a decimal, never a thousands group («0.125 mg» is
+        # not «ciento veinticinco miligramos»).
+        "Levotiroxina 0.125 mg al día",
+        "Take 0.250 mg twice a day",
+        "Digoxina 0.125mg",
+        "Use 00.500 ml",
+        "Precio $0.990",
     ],
 )
 def test_an_expression_that_could_change_meaning_is_left_whole(text: str) -> None:
@@ -204,6 +218,10 @@ def test_an_expression_that_could_change_meaning_is_left_whole(text: str) -> Non
         ("Tome c/ 8 h", "Tome cada ocho horas"),
         (f"Tome c/{chr(0xA0)}8 h", "Tome cada ocho horas"),
         ("Total a pagar: $12.345.", "Total a pagar: doce mil trescientos cuarenta y cinco pesos."),
+        # F2: a thousands group still starts with a non-zero digit.
+        ("Tome 1.000 mg", "Tome mil miligramos"),
+        ("Tome 500 mg", "Tome quinientos miligramos"),
+        ("Cuesta $12.345", "Cuesta doce mil trescientos cuarenta y cinco pesos"),
     ],
 )
 def test_the_forms_that_keep_their_meaning_are_still_spoken(written: str, spoken: str) -> None:
@@ -215,6 +233,66 @@ def test_a_no_break_space_between_the_number_and_the_unit_is_read_too() -> None:
 
     assert render_spoken(f"Tome 500{nbsp}mg") == "Tome quinientos miligramos"
     assert render_spoken(f"Cuesta ${nbsp}800") == "Cuesta ochocientos pesos"
+
+
+@pytest.mark.parametrize(
+    "written, spoken",
+    [
+        ("Tome 20 mcg", "Tome veinte microgramos"),
+        ("Tome 250 µg", "Tome doscientos cincuenta microgramos"),
+        ("Tome 250 \N{GREEK SMALL LETTER MU}g", "Tome doscientos cincuenta microgramos"),
+        ("Tome 1 mcg", "Tome un microgramo"),
+        ("Pese 3 gr", "Pese tres gramos"),
+        ("Espere 2 hr", "Espere dos horas"),
+        ("Espere 1 hrs", "Espere una hora"),
+        ("Aplique 5 mcg IM", "Aplique cinco microgramos por vía intramuscular"),
+    ],
+)
+def test_every_abbreviation_the_search_folds_is_spoken_in_words(written: str, spoken: str) -> None:
+    """The lexical fold and the voice read one table (Plan 0092 review fix)."""
+    assert render_spoken(written) == spoken
+
+
+@pytest.mark.parametrize("unit", UNITS, ids=lambda unit: unit.key)
+@pytest.mark.parametrize("amount", [1, 2, 8, 21, 500])
+def test_whatever_the_voice_speaks_folds_back_to_the_key_of_its_written_form(
+    unit: Unit, amount: int
+) -> None:
+    for written in unit.written:
+        text = f"{amount} {written}"
+        spoken = render_spoken(text)
+        assert spoken != text  # the voice names every abbreviation of the table
+        assert fold_lexical(spoken) == fold_lexical(text) == f"{amount} {unit.key}"
+
+
+def test_the_table_has_one_row_per_key_and_no_spelling_in_two_rows() -> None:
+    keys = [unit.key for unit in UNITS]
+    owner: dict[str, str] = {}
+    for unit in UNITS:
+        for spelling in unit.spellings:
+            # The micro sign and the Greek mu fold to one letter: one spelling, one row.
+            assert owner.setdefault(spelling.casefold(), unit.key) == unit.key
+
+    assert len(set(keys)) == len(keys)
+
+
+def test_the_spoken_units_import_only_the_standard_library() -> None:
+    """The core's voice and the memory's search both import it: a leaf, like ``text_keys``."""
+    source = (Path(server.__file__).resolve().parent / "spoken_units.py").read_text(
+        encoding="utf-8"
+    )
+    imported = {
+        node.module.split(".")[0]
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.ImportFrom) and node.module is not None
+    } | {
+        alias.name.split(".")[0]
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    }
+
+    assert imported <= set(sys.stdlib_module_names) | {"__future__"}
 
 
 def test_the_route_abbreviation_needs_a_dose_before_it() -> None:

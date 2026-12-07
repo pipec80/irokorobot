@@ -5,14 +5,18 @@ Canary text only.
 
 from __future__ import annotations
 
+import ast
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
-from server.memory import document_sections
+from server.memory import document_office, document_sections
 from server.memory.document_extract import DocumentRefusedError, ExtractedText
 from server.memory.document_sections import SECTION_MAX_CHARS, cut_sections
 
 pytestmark = pytest.mark.unit
+
+_SHARED = ("CELL_SEPARATOR", "PATH_JOIN", "_PATH_JOIN", "_SEPARATOR")
 
 _MD = """# Manual canario
 
@@ -314,6 +318,43 @@ def test_a_document_over_the_section_cap_is_refused(monkeypatch: pytest.MonkeyPa
 
     with pytest.raises(DocumentRefusedError):
         cut_sections(text, max_chars=SECTION_MAX_CHARS)
+
+
+def _module_level_names(module: str) -> set[str]:
+    """The names a module of the memory package assigns at its top level."""
+    path = Path(document_sections.__file__).with_name(f"{module}.py")
+    names: set[str] = set()
+    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+        if isinstance(node, ast.Assign):
+            names.update(t.id for t in node.targets if isinstance(t, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+    return names
+
+
+def test_the_cell_and_path_separators_are_each_defined_in_one_module() -> None:
+    """The reader of a table row and its writer, the heading path and its outline: one source."""
+    modules = (
+        "document_office",
+        "document_sections",
+        "document_index",
+        "document_answer",
+        "document_search",
+        "document_access",
+    )
+    defined = {name: [m for m in modules if name in _module_level_names(m)] for name in _SHARED}
+
+    assert defined == {
+        "CELL_SEPARATOR": ["document_office"],
+        "PATH_JOIN": ["document_sections"],
+        "_PATH_JOIN": [],
+        "_SEPARATOR": [],
+    }
+
+
+def test_the_sections_read_the_cells_as_the_office_reader_writes_them() -> None:
+    assert document_sections.CELL_SEPARATOR == document_office.CELL_SEPARATOR == "; "
+    assert document_sections.PATH_JOIN == " > "
 
 
 def test_the_reading_cap_and_the_note_title() -> None:

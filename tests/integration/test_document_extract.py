@@ -751,6 +751,132 @@ def test_a_report_with_done_equal_to_total_is_credible(
     assert seen[-1] == (39, 39)
 
 
+# --- the text layers share one total budget (Plan 0092 review fix, ADR 0043 decision 4) -----------
+# A page read from its text layer is announced by the child (``layer``) and so is a page it hands
+# to the OCR (``scan``). The time of the text layers adds up to ``EXTRACT_TIMEOUT_S`` for the whole
+# document; the OCR's pages keep only the stall window of a unit.
+_BUDGET_S = 2.0
+_LAYER_PAGES = (
+    "sys.stderr.write(f'{T} progress 0 10\\n'); sys.stderr.flush()\n"
+    "for done in range(1, 11):\n"
+    "    sys.stderr.write(f'{T} layer\\n'); sys.stderr.flush()\n"
+    "    time.sleep(0.7)\n"
+    "    sys.stderr.write(f'{T} progress {done} 10\\n'); sys.stderr.flush()\n"
+    "sys.stdout.write(P('zzcanaryzz'))\n"
+)
+
+
+def test_the_text_layers_of_a_pdf_share_one_total_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ten pages, each inside its own window, add up to 7 s: past a 2 s total, refused."""
+    _fake_child(monkeypatch, _LAYER_PAGES)
+    monkeypatch.setattr(document_extract, "EXTRACT_TIMEOUT_S", _BUDGET_S)
+    _stall_at(monkeypatch, 3.0)
+    seen: list[tuple[int, int]] = []
+    started = time.monotonic()
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        extract_text(
+            _fake_file(tmp_path, "pdf"), progress=lambda done, total: seen.append((done, total))
+        )
+
+    assert "tardó demasiado" in raised.value.reason
+    assert time.monotonic() - started < _BUDGET_S + 2.5
+    assert seen[-1][0] < 10
+
+
+def test_a_text_layer_that_hangs_is_killed_at_the_budget_not_at_the_stall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_child(
+        monkeypatch,
+        "sys.stderr.write(f'{T} progress 0 4\\n'); sys.stderr.flush()\n"
+        "sys.stderr.write(f'{T} layer\\n'); sys.stderr.flush()\n" + _SILENT,
+    )
+    monkeypatch.setattr(document_extract, "EXTRACT_TIMEOUT_S", 1.5)
+    _stall_at(monkeypatch, 6.0)
+    started = time.monotonic()
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        extract_text(_fake_file(tmp_path, "pdf"))
+
+    assert "tardó demasiado" in raised.value.reason
+    assert time.monotonic() - started < 4.5
+
+
+def test_the_ocr_pages_of_a_pdf_never_spend_the_text_layer_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Three quick text pages and five slow scanned ones: 4.8 s in all, 0.9 s of text layers."""
+    _fake_child(
+        monkeypatch,
+        "sys.stderr.write(f'{T} progress 0 8\\n'); sys.stderr.flush()\n"
+        "for done in range(1, 9):\n"
+        "    if done <= 3:\n"
+        "        sys.stderr.write(f'{T} layer\\n'); sys.stderr.flush()\n"
+        "        time.sleep(0.3)\n"
+        "    else:\n"
+        "        sys.stderr.write(f'{T} layer\\n'); sys.stderr.flush()\n"
+        "        sys.stderr.write(f'{T} scan\\n'); sys.stderr.flush()\n"
+        "        time.sleep(0.7)\n"
+        "    sys.stderr.write(f'{T} progress {done} 8\\n'); sys.stderr.flush()\n"
+        "sys.stdout.write(P('zzcanaryzz'))\n",
+    )
+    monkeypatch.setattr(document_extract, "EXTRACT_TIMEOUT_S", _BUDGET_S)
+    _stall_at(monkeypatch, 3.0)
+
+    assert extract_text(_fake_file(tmp_path, "pdf")).pages == ("zzcanaryzz",)
+
+
+def test_a_recording_is_not_given_the_text_layer_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a PDF's child says ``layer``; a recording's minutes keep only their own window."""
+    _fake_child(
+        monkeypatch,
+        "for done in range(1, 6):\n"
+        "    sys.stderr.write(f'{T} progress {done} 5\\n'); sys.stderr.flush()\n"
+        "    time.sleep(0.7)\n"
+        "sys.stdout.write(P('zzcanaryzz'))\n",
+    )
+    monkeypatch.setattr(document_extract, "EXTRACT_TIMEOUT_S", _BUDGET_S)
+    _stall_at(monkeypatch, 3.0)
+
+    assert extract_text(_fake_file(tmp_path, "wav")).pages == ("zzcanaryzz",)
+
+
+# --- the parent counts the pages (Plan 0092 review fix, security L1) -------------------------------
+
+
+def test_a_child_that_returns_more_pages_than_the_cap_is_refused_as_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pages = ", ".join(["'zz'"] * 1001)
+    _fake_child(
+        monkeypatch,
+        "sys.stderr.write(f'{T} progress 0 1000\\n'); sys.stderr.flush()\n"
+        f"sys.stdout.write(P({pages}))\n",
+    )
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        extract_text(_fake_file(tmp_path, "pdf"))
+    assert raised.value.reason == "No pude leer ese archivo."
+
+
+def test_a_child_that_returns_exactly_the_cap_of_pages_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pages = ", ".join(["'zz'"] * 1000)
+    _fake_child(
+        monkeypatch,
+        "sys.stderr.write(f'{T} progress 0 1000\\n'); sys.stderr.flush()\n"
+        f"sys.stdout.write(P({pages}))\n",
+    )
+
+    assert len(extract_text(_fake_file(tmp_path, "pdf")).pages) == 1000
+
+
 def test_a_csv_keeps_its_total_limit_whatever_it_reports(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

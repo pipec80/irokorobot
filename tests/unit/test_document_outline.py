@@ -9,7 +9,7 @@ import logging
 
 import pytest
 from server.cognition.response_plan import NOT_IN_DOCUMENTS
-from server.memory.document_outline import MAX_OUTLINE_CHARS, word_outline
+from server.memory.document_answer import MAX_ANSWER_CHARS, word_outline
 from server.memory.document_store import DocumentOutline, OutlineEntry
 
 pytestmark = pytest.mark.unit
@@ -62,7 +62,7 @@ def test_a_long_outline_is_cut_at_220_characters_with_y_mas() -> None:
 
     answer = word_outline(_headed(*headings))
 
-    assert len(answer) <= MAX_OUTLINE_CHARS == 220
+    assert len(answer) <= MAX_ANSWER_CHARS == 220
     assert answer.endswith(" y más.")
     assert answer.startswith("Estos son los temas de Manual de la lavadora: Capítulo número 1 de")
     assert "Capítulo número 29" not in answer
@@ -94,7 +94,7 @@ def test_a_first_line_is_cut_on_a_word() -> None:
     answer = word_outline(_scanned((1, "palabra " * 30)))
 
     assert "…" in answer
-    assert len(answer) <= MAX_OUTLINE_CHARS
+    assert len(answer) <= MAX_ANSWER_CHARS
 
 
 def test_a_text_without_headings_or_pages_gives_each_section_s_first_line() -> None:
