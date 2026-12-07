@@ -221,6 +221,14 @@ class Settings(BaseSettings):
     # finishing its next page or minute; silence past it kills the child (the page and minute
     # caps bound the whole). Pipec, 2026-11-30: one deadline per page, not a total time.
     document_unit_stall_s: float = Field(default=30.0, gt=0.0)
+    # ADR 0043 decision 4 (Plan 0092 Task 15): the memory, in MB, the child that reads a PDF or a
+    # photograph may commit; past it the child dies and the file is refused as too heavy, never
+    # the server. Measured on Pipec's Windows laptop (2026-12-07): one A4 scan at 200 DPI peaks at
+    # 709 MB (the OCR models are most of it) and the largest page or photograph allowed (40
+    # megapixels) at 966 MB; the default is that worst case plus half again. WINDOWS ONLY (a Job
+    # Object limits its committed memory): no cap is set on Linux until a Linux host is measured
+    # (Pipec, fix round 1); the per-unit deadline and the pixel caps remain there.
+    document_child_memory_mb: int = Field(default=1500, gt=0, le=65_536)
     robot_character: str = "iroko"
     # Re-read character markdown profiles from disk on every request when
     # they change (prompt-engineering aid). OFF by default: production loads

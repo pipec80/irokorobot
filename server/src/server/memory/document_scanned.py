@@ -14,8 +14,6 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Final, Self
 
-import numpy as np
-
 from server.memory.document_gate import (
     MAX_PDF_PAGES,
     NO_TEXT,
@@ -29,6 +27,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from types import TracebackType
 
+    import numpy as np
     import pypdfium2 as pdfium
 
     from server.memory.document_extract import ReadPage
@@ -63,15 +62,23 @@ def _scale_for(width_pt: float, height_pt: float, dpi: int) -> float:
 
 
 def _render_page(page: pdfium.PdfPage, dpi: int) -> np.ndarray:
-    """One page as a BGR uint8 frame (pdfium's own layout for an opaque page), at most 40 MP."""
+    """One page as a BGR uint8 frame (pdfium's own layout for an opaque page), at most 40 MP.
+
+    The frame is a view of the bitmap's buffer, never a copy of it (a page near 40 MP is 120 MB).
+    The buffer belongs to Python (pypdfium2's native bitmap), not to PDFium, so the frame keeps
+    it alive after the page and the document are closed. The view is packed (a row is exactly
+    width x 3 bytes) and so contiguous, as the OCR needs. Colour is kept:
+    a grayscale render has the same text error rate and a higher peak, because the OCR turns it
+    back into three channels (Plan 0092 Task 15).
+    """
     width_pt, height_pt = page.get_size()
     if width_pt <= 0 or height_pt <= 0:
         raise DocumentRefusedError(UNREADABLE)
     scale = _scale_for(width_pt, height_pt, dpi)
     # pypdfium2 annotates ``scale`` as int, but takes any float (its own docs: "1 = 72 dpi").
     bitmap = page.render(scale=scale)  # pyright: ignore[reportArgumentType]
-    # A copy: the frame must outlive the bitmap and be contiguous for the OCR.
-    return np.array(bitmap.to_numpy())
+    frame: np.ndarray = bitmap.to_numpy()  # pypdfium2 ships no type for the view it builds
+    return frame
 
 
 def _is_blank(frame: np.ndarray) -> bool:

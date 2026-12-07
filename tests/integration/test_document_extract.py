@@ -7,6 +7,7 @@ an invented canary written into a temporary folder; the bench's PDF is the track
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 import sys
 import time
 from typing import TYPE_CHECKING
@@ -14,13 +15,15 @@ from typing import TYPE_CHECKING
 import cv2
 import numpy as np
 from PIL import Image
+from pydantic import ValidationError
 from pypdf import PdfReader, PdfWriter
 from pypdf.annotations import Link
 from pypdf.generic import ArrayObject, DictionaryObject, NameObject, TextStringObject
+import pypdfium2 as pdfium
 import pytest
-from server.memory import document_extract
+from server.memory import document_extract, document_scanned
 from server.memory.document_extract import DocumentRefusedError, extract_text
-from server.settings import settings
+from server.settings import Settings, settings
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -765,3 +768,154 @@ def test_a_csv_keeps_its_total_limit_whatever_it_reports(
     with pytest.raises(DocumentRefusedError) as raised:
         extract_text(_fake_file(tmp_path, "csv"))
     assert "tardó demasiado" in raised.value.reason
+
+
+# --- the child's memory cap (Plan 0092 Task 15, ADR 0043 decision 4) -------------------------------
+
+_TOO_HEAVY = "Ese archivo tiene una página demasiado pesada para leerla; no lo guardo."
+# A page of 6300 x 6300 pixels at 200 DPI is rendered whole: 39.7 megapixels, just under the cap.
+_NEAR_THE_CAP_PIXELS = 6300
+
+
+def _scan(path: Path, width: int, height: int) -> Path:
+    """An image-only PDF page of *width* x *height* pixels at 200 DPI (the production render)."""
+    canvas = np.full((height, width, 3), 255, dtype=np.uint8)
+    cv2.putText(
+        canvas, "ZZCANARIO PAGINA", (200, 600), cv2.FONT_HERSHEY_SIMPLEX, 6.0, (0, 0, 0), 12
+    )
+    Image.fromarray(canvas).save(path, "PDF", resolution=200.0)
+    return path
+
+
+def _photo(path: Path, width: int, height: int) -> Path:
+    """A JPEG photograph of *width* x *height* pixels with a line of invented text."""
+    canvas = np.full((height, width, 3), 255, dtype=np.uint8)
+    cv2.putText(
+        canvas, "ZZCANARIO PAGINA", (200, 600), cv2.FONT_HERSHEY_SIMPLEX, 6.0, (0, 0, 0), 12
+    )
+    assert cv2.imwrite(str(path), canvas)
+    return path
+
+
+@pytest.mark.parametrize(
+    "platform, stored, capped",
+    [
+        ("win32", "pdf", True),
+        ("win32", "image", True),
+        ("win32", "docx", False),
+        ("win32", "audio", False),
+        ("linux", "pdf", False),  # the cap is Windows-only until a Linux host is measured
+        ("linux", "image", False),
+    ],
+)
+def test_the_memory_cap_is_given_to_a_pdf_and_an_image_child_on_windows_only(
+    monkeypatch: pytest.MonkeyPatch, platform: str, stored: str, capped: bool
+) -> None:
+    monkeypatch.setattr(sys, "platform", platform)
+
+    command = document_extract._child_command(_FIXTURES / "canario.bin", stored, "zz")
+
+    assert command[-1].endswith("canario.bin")
+    if capped:
+        assert list(command[8:10]) == ["--memory-mb", str(settings.document_child_memory_mb)]
+    else:
+        assert "--memory-mb" not in command
+
+
+def test_the_memory_cap_has_an_upper_bound_that_no_typo_can_wrap() -> None:
+    assert Settings(document_child_memory_mb=65_536).document_child_memory_mb == 65_536
+    with pytest.raises(ValidationError):
+        Settings(document_child_memory_mb=65_537)
+    with pytest.raises(ValidationError):
+        Settings(document_child_memory_mb=0)
+
+
+def test_a_child_s_too_heavy_refusal_is_its_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_child(
+        monkeypatch,
+        f"sys.stderr.buffer.write(f'{{T}} refused {_TOO_HEAVY}\\n'.encode())\nraise SystemExit(6)\n",
+    )
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        extract_text(_FIXTURES / "guia-cuidados-rodilla.pdf")
+    assert raised.value.reason == _TOO_HEAVY
+
+
+_WINDOWS_ONLY = pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="the cap is a Windows Job Object; a Linux host is not capped until it is measured",
+)
+
+
+@_WINDOWS_ONLY
+@pytest.mark.parametrize("cap_mb", [600, 850], ids=["loading-the-ocr", "reading-the-page"])
+def test_a_page_near_the_pixel_cap_is_killed_as_too_heavy_under_a_low_memory_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cap_mb: int
+) -> None:
+    """The page needs about 970 MB; the child, capped far below, dies and the file is refused."""
+    monkeypatch.setattr(settings, "document_child_memory_mb", cap_mb)
+    # The first page's window includes the OCR models' load, which a busy machine (the whole suite
+    # on every core) stretches past 30 s: this test is about memory, not about time.
+    monkeypatch.setattr(settings, "document_unit_stall_s", 300.0)
+    path = _scan(tmp_path / "enorme.pdf", _NEAR_THE_CAP_PIXELS, _NEAR_THE_CAP_PIXELS)
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        extract_text(path)
+
+    assert raised.value.reason == _TOO_HEAVY  # not «tardó demasiado»: it died of its cap
+
+
+@_WINDOWS_ONLY
+def test_a_photograph_near_the_pixel_cap_is_killed_as_too_heavy_under_a_low_memory_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The image child decodes and reads like a scanned page: about 970 MB for 39.7 MP."""
+    monkeypatch.setattr(settings, "document_child_memory_mb", 850)
+    # An image has a total limit, not a deadline per page: the OCR load on a busy machine is slow.
+    monkeypatch.setattr(document_extract, "EXTRACT_TIMEOUT_S", 300.0)
+    path = _photo(tmp_path / "enorme.jpg", _NEAR_THE_CAP_PIXELS, _NEAR_THE_CAP_PIXELS)
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        extract_text(path)
+
+    assert raised.value.reason == _TOO_HEAVY
+
+
+@_WINDOWS_ONLY
+def test_a_cap_below_what_the_child_already_holds_still_ends_as_too_heavy() -> None:
+    """The verdict needs no new allocation: at 4 MB every allocation after the cap fails."""
+    command = [
+        sys.executable, "-I", "-m", "server.memory.document_extract",
+        "--format", "pdf", "--token", "zz", "--memory-mb", "4",
+        str(_FIXTURES / "guia-cuidados-rodilla.pdf"),
+    ]  # fmt: skip
+
+    done = subprocess.run(command, capture_output=True, timeout=60, check=False)  # noqa: S603
+
+    assert done.returncode == document_extract._EXIT_REFUSED
+    assert f"zz refused {_TOO_HEAVY}".encode() in done.stderr
+
+
+def test_a_memory_error_is_a_death_of_memory_and_any_other_failure_with_room_left_is_not() -> None:
+    """numpy's MemoryError always is; ONNX Runtime's failure only past three quarters of the cap."""
+    plenty = 1_000_000  # MB: this process never gets near it
+
+    assert document_extract._died_of_memory(MemoryError(), plenty)
+    assert not document_extract._died_of_memory(RuntimeError("bad allocation"), plenty)
+    assert not document_extract._died_of_memory(MemoryError(), 0)  # no cap, no verdict
+
+
+def test_a_rendered_page_is_a_view_of_the_bitmap_that_outlives_the_document(
+    tmp_path: Path,
+) -> None:
+    """No copy of the page: the frame shares the renderer's buffer and keeps it alive."""
+    document = pdfium.PdfDocument(_scan(tmp_path / "a4.pdf", 1654, 2339))
+    page = document[0]
+    frame = document_scanned._render_page(page, 200)
+    page.close()
+    document.close()
+
+    assert frame.ndim == 3
+    assert frame.shape[2] == 3  # BGR, as the OCR reads it (the renderer rounds the size up)
+    assert not frame.flags.owndata
+    assert int(frame.min()) == 0  # still readable: the black text is in the buffer

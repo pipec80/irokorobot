@@ -8,8 +8,12 @@ at its deadline, so a file built to hang, crash or bloat a parser stores nothing
 touches the server's process. A text, Office, CSV or image file has a total time limit; a PDF
 (read page by page, a page from its text layer or else by the OCR) and a recording have a
 deadline per page or minute instead, bounded as a whole by their page or minute cap (ADR 0043
-decision 4). Every refusal carries a closed Spanish reason for the person at the terminal;
-nothing here logs a text.
+decision 4). A PDF's or a photograph's child also limits its own memory before it parses
+anything (a Windows Job Object; ``settings.document_child_memory_mb``): a page too heavy for it
+ends the child and the file is refused as ``TOO_HEAVY``, the server never touched. The cap is
+Windows-only until a Linux host is measured (Pipec, Plan 0092 fix round 1): there the per-unit
+deadline and the pixel caps remain. Every refusal carries a closed Spanish reason for the person
+at the terminal; nothing here logs a text.
 
 The child's protocol: the pages as JSON on stdout, a list of exactly ``{"text": <str>,
 "confidence": <null or a number from 0 to 1>}`` objects (the confidence is the lowest OCR line
@@ -24,6 +28,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+import functools
 import json
 from pathlib import Path
 import queue
@@ -58,6 +63,7 @@ __all__ = [
     "EXTRACTORS",
     "EXTRACT_TIMEOUT_S",
     "MAX_FILE_BYTES",
+    "TOO_HEAVY",
     "DocumentFileFormat",
     "DocumentRefusedError",
     "ExtractedText",
@@ -93,6 +99,22 @@ _TOKEN_BYTES: Final = 16
 # A long reading counts minutes for a recording and pages for the rest.
 _MINUTES: Final = frozenset({"audio", "video"})
 _READ_CHUNK: Final = 65_536
+
+#: The closed reason for a page the child could not read inside its memory cap (Plan 0092 Task 15).
+#: It lives here, not in ``document_gate``, because only this module's child can produce it.
+TOO_HEAVY: Final = "Ese archivo tiene una página demasiado pesada para leerla; no lo guardo."
+# What the parent shows from a child's ``refused`` line: the gate's reasons and this one.
+_CHILD_REASONS: Final = CLOSED_REASONS | {TOO_HEAVY}
+# Only the children that render or decode a page and read it by the OCR are capped: their peak was
+# measured (A4 scan: 709 MB, 40 MP page or photograph: 966 MB). A recording's Whisper model is far
+# larger and the Office and CSV formats are not measured.
+_CAPPED_FORMATS: Final = frozenset({"pdf", "image"})
+_MEMORY_FLAG: Final = "--memory-mb"
+_MEGABYTE: Final = 1024 * 1024
+# An allocation fails only when the commit is within one allocation of the cap, so a child that
+# fails with a peak past this share of its cap failed of memory, whatever exception it raised
+# (numpy's MemoryError, ONNX Runtime's «bad allocation», PDFium's refusal to make a bitmap).
+_MEMORY_SHARE: Final = 0.75
 
 
 #: One page as the child reads it: its text and the lowest OCR line score (0 to 1), or ``None``
@@ -171,7 +193,15 @@ def _utf8_text(path: Path, rule: FormatRule, _progress: Progress | None) -> Extr
 
 
 def _child_command(path: Path, stored: str, token: str) -> Sequence[str]:
-    """The child that parses a file: this interpreter, isolated, running this module."""
+    """The child that parses a file: this interpreter, isolated, running this module.
+
+    On Windows a PDF's or a photograph's child is also told its memory cap in MB
+    (``settings.document_child_memory_mb``); no other child, and no child on another system.
+    """
+    from server.settings import settings  # noqa: PLC0415 - the child never needs the settings
+
+    capped = sys.platform == "win32" and stored in _CAPPED_FORMATS
+    cap = [_MEMORY_FLAG, str(settings.document_child_memory_mb)] if capped else []
     return [
         sys.executable,
         "-I",
@@ -181,6 +211,7 @@ def _child_command(path: Path, stored: str, token: str) -> Sequence[str]:
         stored,
         "--token",
         token,
+        *cap,
         str(path),
     ]
 
@@ -279,7 +310,7 @@ def _follow(
                 progress(*reported)
         elif line.startswith(f"{_REFUSED} "):
             reason = line.removeprefix(f"{_REFUSED} ")
-            run.refusal = reason if reason in CLOSED_REASONS else UNREADABLE
+            run.refusal = reason if reason in _CHILD_REASONS else UNREADABLE
     try:
         child.wait(timeout=max(deadline - time.monotonic(), 0.01))
     except subprocess.TimeoutExpired as exc:
@@ -523,19 +554,169 @@ _CHILD_READERS: Final[Mapping[str, _ChildReader]] = {
 }
 
 
-def _child(argv: Sequence[str]) -> int:
-    """Read ``--format <stored> --token <token> FILE``; write its pages as JSON; the exit code."""
+# The child limits itself, before it parses anything: no moment exists when it runs unlimited,
+# and the venv's launcher process (which starts the real interpreter) is no race for a parent that
+# would have to put the child in a job after it started.
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+
+    _JOB_EXTENDED_LIMITS: Final = 9  # JobObjectExtendedLimitInformation
+    _JOB_LIMIT_PROCESS_MEMORY: Final = 0x100  # JOB_OBJECT_LIMIT_PROCESS_MEMORY
+
+    class _JobBasicLimits(ctypes.Structure):
+        _fields_ = (
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        )
+
+    class _JobExtendedLimits(ctypes.Structure):
+        _fields_ = (
+            ("BasicLimitInformation", _JobBasicLimits),
+            ("IoInfo", ctypes.c_uint64 * 6),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        )
+
+    class _ProcessMemoryCounters(ctypes.Structure):
+        _fields_ = (
+            ("cb", wintypes.DWORD),
+            ("PageFaultCount", wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        )
+
+    def _limit_memory(limit_bytes: int) -> None:
+        """Put this process in a Job Object that fails any allocation past *limit_bytes* of commit.
+
+        Raises:
+            OSError: If Windows refuses the job; the child then ends and the file is unreadable.
+        """
+        _peak_reader()  # bound now, while this process still has room (see its docstring)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = (
+            wintypes.HANDLE,
+            ctypes.c_int,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+        )
+        kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        limits = _JobExtendedLimits()
+        limits.BasicLimitInformation.LimitFlags = _JOB_LIMIT_PROCESS_MEMORY
+        limits.ProcessMemoryLimit = limit_bytes
+        job = kernel32.CreateJobObjectW(None, None)  # kept open: the job lives as long as the child
+        if (
+            not job
+            or not kernel32.SetInformationJobObject(
+                job, _JOB_EXTENDED_LIMITS, ctypes.byref(limits), ctypes.sizeof(limits)
+            )
+            or not kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess())
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    @functools.cache
+    def _peak_reader() -> Callable[[], int]:
+        """Bind ``GetProcessMemoryInfo`` for this process, once; the reader it returns allocates nothing.
+
+        ``_limit_memory`` calls it before the cap exists, so that telling a memory death later
+        never loads a library or builds a structure inside a process that has no room left.
+        """
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        psapi = ctypes.WinDLL("psapi")
+        psapi.GetProcessMemoryInfo.argtypes = (
+            wintypes.HANDLE,
+            ctypes.POINTER(_ProcessMemoryCounters),
+            wintypes.DWORD,
+        )
+        process = kernel32.GetCurrentProcess()
+        counters = _ProcessMemoryCounters()
+        counters.cb = ctypes.sizeof(counters)
+
+        def peak() -> int:
+            if not psapi.GetProcessMemoryInfo(process, ctypes.byref(counters), counters.cb):
+                return 0
+            return int(counters.PeakPagefileUsage)
+
+        return peak
+
+    def _peak_memory() -> int:
+        """The most memory this process has had committed, in bytes (0 when Windows will not say)."""
+        return _peak_reader()()
+
+else:
+
+    def _limit_memory(_limit_bytes: int) -> None:
+        """Not available: the cap is Windows-only, and the parent never asks for it elsewhere."""
+        raise OSError("the child's memory cap is only built for Windows")
+
+    def _peak_memory() -> int:
+        """Not available (0): no cap is set on this system, so no verdict needs it."""
+        return 0
+
+
+def _died_of_memory(exc: Exception, limit_mb: int) -> bool:
+    """Whether *exc* ended a child capped at *limit_mb* because it ran out of memory."""
+    if limit_mb <= 0:
+        return False
+    return isinstance(exc, MemoryError) or _peak_memory() >= limit_mb * _MEGABYTE * _MEMORY_SHARE
+
+
+def _child_arguments(argv: Sequence[str]) -> tuple[str, str, int, str] | None:
+    """``(stored, token, memory cap in MB or 0, file)`` from the child's command line, or ``None``."""
     match argv:
-        case ["--format", stored, "--token", token, file] if stored in _CHILD_READERS and token:
-            pass
+        case ["--format", stored, "--token", token, file]:
+            megabytes = 0
+        case ["--format", stored, "--token", token, "--memory-mb", digits, file] if (
+            digits.isdigit() and int(digits) > 0
+        ):
+            megabytes = int(digits)
         case _:
-            return 2
+            return None
+    return (stored, token, megabytes, file) if stored in _CHILD_READERS and token else None
+
+
+def _child(argv: Sequence[str]) -> int:
+    """Read ``--format F --token T [--memory-mb N] FILE``; write its pages as JSON; the exit code.
+
+    With ``--memory-mb`` the child limits its own memory first. A reading that fails for lack of
+    it is told to the parent as ``TOO_HEAVY``; any other failure is raised, as before.
+    """
+    arguments = _child_arguments(argv)
+    if arguments is None:
+        return 2
+    stored, token, megabytes, file = arguments
     global _token  # noqa: PLW0603 - the child's one run; set once, before any line is told
     _token = token
     try:
+        if megabytes:
+            _limit_memory(megabytes * _MEGABYTE)
         pages = _CHILD_READERS[stored](Path(file), _report)
     except DocumentRefusedError as exc:
         _tell_parent(f"{_REFUSED} {exc.reason}")
+        return _EXIT_REFUSED
+    except Exception as exc:
+        if not _died_of_memory(exc, megabytes):
+            raise
+        _tell_parent(f"{_REFUSED} {TOO_HEAVY}")
         return _EXIT_REFUSED
     entries = [{_TEXT_KEY: text, _CONFIDENCE_KEY: confidence} for text, confidence in pages]
     sys.stdout.buffer.write(json.dumps(entries).encode("utf-8"))
