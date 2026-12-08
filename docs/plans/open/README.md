@@ -14,6 +14,7 @@ code, tests, verified gaps and the delivery sequence.
 | Plan | Implementation reality | Reuse | Remaining closure |
 |---|---|---|---|
 | [0015](0015-personal-companion-design.md) | Approved product design; PC-1 to PC-4 are closed (PC-2 and PC-3A with provisional calibrations); reference only, never an executable batch | Controller, policy/audit, V4 household tools, identity/session seam, short-term continuity, the conversation record and recall index, STT/TTS, face engine | CM-6 and CM-7 (block C, then block D), PC-5 integrated personal acceptance and PC-6 family remain open |
+| [0093](0093-the-document-loading-queue.md) | `ready` (2026-12-08); not started | Plan 0092's per-page reader, its deadline and memory cap; the gate and the child; the document store, search and extractive answer; the background job; the deletion register; the paper slot's shape | All of it: ADR 0043 decisions 8 and 9 and Plan 0092's hand-offs |
 
 Existing components named under **Reuse** must not be rebuilt by a later plan.
 
