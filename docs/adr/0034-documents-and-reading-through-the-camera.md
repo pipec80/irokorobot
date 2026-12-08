@@ -16,6 +16,10 @@
   reviewed `documents/` folder beside the seed file, decision 1);
   [ADR 0031](0031-the-memory-engine-boundary.md) decision 13 («after CM-7 + PC-5» becomes
   row 9 of the path, before the home server; Pipec, 2026-11-11) and adds the camera as a source.
+- **Amended by:** [ADR 0043](0043-the-document-memory-reading-guards-answers-and-the-loading-queue.md)
+  (2026-12-08, Plan 0092): deviation 12 (a flagged section is dropped, not the document) and the
+  code clause of deviation 13; the answer's rules (page, lead-in, exceptions read whole). Decision
+  1's second door and deviation 1 (dates, replace) wait for Plan 0093.
 - **Delivers:** R2 and the reading through the camera, row 9 of the
   [path to the finish line](../roadmap/cognitive-roadmap.md#closing-path-of-conversational-memory).
   Reserved since 2026-11-06.

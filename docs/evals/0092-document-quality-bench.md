@@ -1,6 +1,6 @@
 # 0092 — The document quality bench
 
-> Plan [0092](../plans/open/0092-document-reading-quality.md) Tasks 4 and 17;
+> Plan [0092](../plans/completed/0092-document-reading-quality.md) Tasks 4 and 17;
 > [ADR 0043](../adr/0043-the-document-memory-reading-guards-answers-and-the-loading-queue.md)
 > decision 6. Counts and rates only: no section, title or question of a real document appears
 > here. Every figure comes from invented canaries.

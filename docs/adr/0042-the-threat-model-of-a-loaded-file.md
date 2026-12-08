@@ -13,6 +13,12 @@
 - **Amends:** ADR 0034 deviation 13 (an image holding a QR code or a barcode refused a PDF whole):
   it still does for a PDF with a text layer, and no longer for a photograph or a scanned PDF,
   whose code is never decoded (Pipec, 2026-11-26).
+- **Amended by:** [ADR 0043](0043-the-document-memory-reading-guards-answers-and-the-loading-queue.md)
+  (2026-12-08, Plan 0092): decision 3 (a code in a PDF no longer refuses it, on any page),
+  decision 4 (a scan and a recording have a deadline per unit instead of a total, text-layer pages
+  share one 30 s total, and the child runs under a memory cap on Windows), and the media magic
+  bytes and demuxer allowlist that complete decision 1. Decision 5 (the original kept) waits for
+  Plan 0093.
 - **Delivers:** the threat model row 9b needs before more formats arrive, and the formats of R2b,
   row 9b of the [path](../roadmap/cognitive-roadmap.md#closing-path-of-conversational-memory).
 
