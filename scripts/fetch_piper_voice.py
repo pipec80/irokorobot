@@ -17,7 +17,7 @@ Usage:
 import argparse
 import logging
 
-from piper.download_voices import download_voice
+from piper_tts.download_voices import download_voice
 from server.settings import settings
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")

@@ -283,7 +283,7 @@ module = [
     "faster_whisper.*",
     "openpyxl.*",
     "sounddevice.*",
-    "piper.*",
+    "piper_tts.*",
     "pypdfium2.*",
     "sqlite_vec.*",
     "soxr.*",
@@ -406,7 +406,7 @@ markers = [
 # Warnings tratados como errores (catch deprecations early)
 filterwarnings = [
     "error",
-    "ignore::DeprecationWarning:piper.*",
+    "ignore::DeprecationWarning:piper_tts.*",
     "ignore::DeprecationWarning:faster_whisper.*",
     "ignore::DeprecationWarning:google.*",
     "ignore::starlette.exceptions.StarletteDeprecationWarning",

@@ -13,7 +13,7 @@ import time
 import wave
 
 import numpy as np
-from piper import PiperVoice, SynthesisConfig
+from piper_tts import PiperVoice, SynthesisConfig
 import soxr
 
 from server.exceptions import TTSError

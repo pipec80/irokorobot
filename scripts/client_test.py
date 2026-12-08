@@ -33,7 +33,7 @@ import wave
 
 import httpx
 import numpy as np
-from piper import PiperVoice, SynthesisConfig
+from piper_tts import PiperVoice, SynthesisConfig
 from server.audio_contract import validate_wav_contract
 from server.settings import settings
 from server.tts import _resample_to_contract

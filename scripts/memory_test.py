@@ -35,7 +35,7 @@ import wave
 
 import httpx
 import numpy as np
-from piper import PiperVoice, SynthesisConfig
+from piper_tts import PiperVoice, SynthesisConfig
 from server.exceptions import BrainMemoryError
 from server.memory.db_health import check_health, render_health
 from server.settings import settings
