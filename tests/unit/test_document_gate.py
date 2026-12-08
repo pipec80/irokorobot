@@ -11,7 +11,7 @@ import zipfile
 
 import pytest
 from server.memory import document_gate
-from server.memory.document_gate import DocumentRefusedError, check_file, rule_for, time_limit
+from server.memory.document_gate import DocumentRefusedError, check_file, rule_for
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -255,26 +255,109 @@ def test_an_empty_file_is_refused(tmp_path: Path) -> None:
     assert raised.value.reason == "Ese archivo está vacío."
 
 
-def test_media_is_left_to_the_child_s_probe(tmp_path: Path) -> None:
-    path = tmp_path / "nota.opus"
-    path.write_bytes(b"OggS" + b"\x00" * 32)
+_PAD = b"\x00" * 32
+_ID3 = b"ID3\x04\x00\x00\x00\x00\x00\x00" + _PAD
+_MPEG_SYNC = b"\xff\xfb\x90\x64" + _PAD
+_OGG = b"OggS" + _PAD
+_WAVE = b"RIFF\x24\x00\x00\x00WAVEfmt " + _PAD
+_ISO = b"\x00\x00\x00\x18ftypisom" + _PAD
+_PLAYLIST = b"#EXTM3U\n#EXTINF:1,\nhttp://127.0.0.1:9/seg0.ts\n"
+_FILE_PLAYLIST = b"#EXTM3U\n#EXTINF:1,\nfile:other.wav\n"
+_CONCAT = b"ffconcat version 1.0\nfile 'other.wav'\n"
+
+
+@pytest.mark.parametrize(
+    "name, content",
+    [
+        ("nota.mp3", _ID3),
+        ("nota.mp3", _MPEG_SYNC),
+        ("nota.ogg", _OGG),
+        ("nota.opus", _OGG),
+        ("nota.wav", _WAVE),
+        ("nota.m4a", _ISO),
+        ("clip.mp4", _ISO),
+        ("clip.MOV", _ISO),
+    ],
+)
+def test_a_media_file_with_the_magic_bytes_of_its_extension_passes(
+    tmp_path: Path, name: str, content: bytes
+) -> None:
+    path = tmp_path / name
+    path.write_bytes(content)
 
     _checked(path)
 
 
 @pytest.mark.parametrize(
-    "name, total, seconds",
+    "name, content",
     [
-        ("a.docx", None, 30.0),
-        ("a.pdf", None, 30.0),
-        ("a.pdf", 4, 5 * 4 + 60.0),
-        ("a.pdf", 5000, 5 * 1000 + 60.0),
-        ("a.mp3", 10, 2 * 10 * 60 + 120.0),
-        ("a.mp4", 600, 2 * 60 * 60 + 120.0),
-        ("a.jpg", None, 30.0),
+        # H12: a playlist or a concat script named as audio would make FFmpeg follow it.
+        ("nota.mp3", _PLAYLIST),
+        ("nota.wav", _CONCAT),
+        ("nota.m4a", _FILE_PLAYLIST),
+        ("clip.mp4", _CONCAT),
+        ("clip.mov", _PLAYLIST),
+        ("nota.ogg", _PLAYLIST),
+        ("nota.opus", _CONCAT),
+        # Another container, or the right one with a wrong head.
+        ("nota.ogg", _WAVE),
+        ("nota.wav", _OGG),
+        ("nota.mp3", _ISO),
+        ("nota.m4a", _ID3),
+        ("nota.wav", b"RIFF\x24\x00\x00\x00AVI LIST" + _PAD),
+        ("nota.m4a", b"ftyp" + _PAD),
+        ("clip.mov", b"\x00\x00\x00\x18moovisom" + _PAD),
+        ("nota.mp3", b"\xff\xf1\x50\x80" + _PAD),  # ADTS AAC: sync bits, but no MPEG layer
+        ("nota.mp3", b"\xff\xe9\x90\x64" + _PAD),  # a reserved MPEG version
+        ("nota.wav", b"RI"),
     ],
 )
-def test_each_child_s_time_limit_follows_its_format(
-    tmp_path: Path, name: str, total: int | None, seconds: float
+def test_a_media_file_that_is_not_what_its_extension_says_is_refused(
+    tmp_path: Path, name: str, content: bytes
 ) -> None:
-    assert time_limit(rule_for(tmp_path / name), total) == seconds
+    path = tmp_path / name
+    path.write_bytes(content)
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        _checked(path)
+    assert raised.value.reason == _NOT_WHAT_IT_SAYS
+
+
+def test_every_media_extension_names_the_demuxer_that_reads_it() -> None:
+    assert document_gate.MEDIA_CONTAINERS == {
+        ".mp3": "mp3",
+        ".ogg": "ogg",
+        ".opus": "ogg",
+        ".wav": "wav",
+        ".m4a": "mov",
+        ".mp4": "mov",
+        ".mov": "mov",
+    }
+
+
+@pytest.mark.parametrize(
+    "name, per_unit",
+    [
+        ("a.pdf", True),
+        ("a.mp3", True),
+        ("a.m4a", True),
+        ("a.ogg", True),
+        ("a.opus", True),
+        ("a.wav", True),
+        ("a.mp4", True),
+        ("a.mov", True),
+        ("a.docx", False),
+        ("a.xlsx", False),
+        ("a.csv", False),
+        ("a.jpg", False),
+        ("a.jpeg", False),
+        ("a.png", False),
+        ("a.md", False),
+        ("a.txt", False),
+    ],
+)
+def test_a_pdf_and_a_recording_are_followed_per_unit_the_rest_by_a_total_limit(
+    tmp_path: Path, name: str, per_unit: bool
+) -> None:
+    """ADR 0043 decision 4 amends ADR 0042 decision 4: a deadline per page or minute."""
+    assert rule_for(tmp_path / name).per_unit is per_unit

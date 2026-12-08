@@ -40,6 +40,7 @@ from server.settings import settings
 if TYPE_CHECKING:
     from server.memory.commissioning import CommissioningInput, CommissioningRecord
     from server.memory.document_extract import DocumentFileFormat
+    from server.memory.document_report import IngestionReport
     from server.memory.document_store import DocumentLevel, NewSection
     from server.memory.seed_file import LoadedSeed
     from server.memory.seed_plan import SeedPlan
@@ -69,6 +70,7 @@ class AltaDocument:
     format: DocumentFileFormat
     file_sha256: str
     sections: tuple[NewSection, ...] = field(repr=False)
+    report: IngestionReport  # counts and seconds, shown before «SI» (Plan 0092 Task 11)
 
 
 async def _insert_documents(documents: tuple[AltaDocument, ...], owner: int, now: str) -> None:

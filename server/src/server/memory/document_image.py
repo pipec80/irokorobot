@@ -25,6 +25,8 @@ from server.memory.document_gate import (
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from server.memory.document_extract import ReadPage
+
 __all__ = ["image_pages"]
 
 #: The most pixels (width x height) an image may declare; the same cap for Pillow and OpenCV.
@@ -54,14 +56,15 @@ def _check_size(path: Path) -> None:
         raise DocumentRefusedError(TOO_MANY_PIXELS)
 
 
-def image_pages(path: Path) -> tuple[str, ...]:
+def image_pages(path: Path) -> tuple[ReadPage, ...]:
     """The text the OCR reads in the photograph at *path*, as a single page.
 
     Args:
         path: A JPEG or PNG the gate already accepted (size, magic bytes).
 
     Returns:
-        One page: the lines read, in reading order, joined by newlines.
+        One page, ``(text, confidence)``: the lines read, in reading order, joined by newlines,
+        and the lowest score the OCR gave among them.
 
     Raises:
         DocumentRefusedError: ``TOO_MANY_PIXELS`` over 40 megapixels (refused before decoding),
@@ -74,7 +77,7 @@ def image_pages(path: Path) -> tuple[str, ...]:
     import cv2  # noqa: PLC0415 - heavy, and must follow the environment limit above
     import numpy as np  # noqa: PLC0415 - heavy, only the child parses a file
 
-    from server.vision.ocr_reader import ocr_lines  # noqa: PLC0415 - imports cv2 and numpy
+    from server.vision.ocr_reader import ocr_page  # noqa: PLC0415 - imports cv2 and numpy
 
     try:
         data = path.read_bytes()
@@ -83,7 +86,7 @@ def image_pages(path: Path) -> tuple[str, ...]:
         raise DocumentRefusedError(UNREADABLE) from exc
     if frame is None:
         raise DocumentRefusedError(UNREADABLE)
-    lines = ocr_lines(frame)
-    if not lines:
+    text, confidence = ocr_page(frame)
+    if not text:
         raise DocumentRefusedError(NO_TEXT_IN_IMAGE)
-    return ("\n".join(lines),)
+    return ((text, confidence),)

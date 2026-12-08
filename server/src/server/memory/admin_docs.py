@@ -2,8 +2,10 @@
 
 Server stopped, each under the owner's PIN (a title can be sensitive, so ``list`` too) and with one
 ``admin_audit`` row per attempt that holds the source id at most, never a title or a text. ``add``
-extracts the file, refuses a document that holds a code, asks the level when no flag gives it,
-shows the format, the sections, the characters and the first three lines, then asks ``SI``; it
+extracts the file, drops each section that holds a code (a document with none left is refused),
+asks the level when no flag gives it, shows the reading's report (pages, repeated lines, sections
+dropped, time), the format, the sections, the characters and the first three lines, then asks
+``SI``; it
 stores the source and its sections in one transaction and embeds them if Ollama answers (else the
 conversation job does). ``remove`` deletes for good through the deletion register.
 """
@@ -14,6 +16,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
+import time
 from typing import TYPE_CHECKING, Final
 import unicodedata
 
@@ -42,8 +45,8 @@ from server.memory.document_gate import (
     UNKNOWN_FORMAT,
 )
 from server.memory.document_index import backfill_sections, fit_sections
-from server.memory.document_secrets import flags_secret
-from server.memory.document_sections import SECTION_MAX_CHARS, cut_sections, max_sections
+from server.memory.document_report import HOLDS_A_CODE, prepare_document, report_lines
+from server.memory.document_sections import TOO_LONG
 from server.memory.document_store import (
     DocumentExistsError,
     DocumentLevel,
@@ -60,6 +63,8 @@ if TYPE_CHECKING:
     import aiosqlite
     import httpx
 
+    from server.memory.document_report import IngestionReport
+
 __all__ = ["DocsRequest", "run_docs"]
 
 type ReadText = Callable[[str], str]
@@ -72,12 +77,12 @@ _OPERATIONS: Final = {"add": AdminOperationKind.ADD, "list": AdminOperationKind.
 _MAX_TITLE: Final = 120
 _PREVIEW_LINES: Final = 3
 _PREVIEW_CHARS: Final = 100
-_HOLDS_A_CODE: Final = "Este documento tiene una clave o un código; no lo guardo."
 _NO_PIN: Final = "Sin verificación de la persona titular: no se hizo nada."
 _UNKNOWN: Final = "No hay un documento con ese id."
 _BAD_LEVEL: Final = "El nivel es normal o sensitive."
 _EXISTS: Final = "Ese archivo ya está guardado como documento."
-_TOO_LONG: Final = "Ese documento es demasiado largo; no lo guardo."
+# The audit row's note when sections were dropped: the count, never a text.
+_DROPPED_NOTE: Final = "dropped_sections:{count}"
 # The closed refusal reason of each extraction message, for the audit row (never the message);
 # any other is `file`.
 _REASONS: Final = {
@@ -88,6 +93,8 @@ _REASONS: Final = {
     NO_TEXT_IN_IMAGE: "no_text",
     NO_SPEECH: "no_text",
     NO_SOUND: "no_text",
+    HOLDS_A_CODE: "secret",
+    TOO_LONG: "too_long",
 }
 _HASH_CHUNK: Final = 1_048_576
 
@@ -111,6 +118,7 @@ async def _audit(
     *,
     source_id: int | None = None,
     refused: str | None = None,
+    note: str | None = None,
     joined: bool = False,
 ) -> None:
     await record_admin_operation(
@@ -121,7 +129,7 @@ async def _audit(
         field_id=None if source_id is None else str(source_id),
         target_entity_id=None,
         outcome=AdminOutcomeStatus.REFUSED if refused else AdminOutcomeStatus.APPLIED,
-        reason=refused,
+        reason=refused or note,
         recorded_at=now,
         manage_transaction=not joined,
     )
@@ -138,17 +146,34 @@ def _level(request: DocsRequest, read_text: ReadText) -> DocumentLevel | None:
     return _LEVELS.get(answer)
 
 
-def _preview(text: ExtractedText) -> list[str]:
-    lines = [line.strip() for page in text.pages for line in page.splitlines() if line.strip()]
+def _preview(sections: list[NewSection]) -> list[str]:
+    """The first lines of the kept sections (heading, then body): never a dropped section's."""
+    lines: list[str] = []
+    last_heading = ""
+    for section in sections:
+        if section.heading and section.heading != last_heading:
+            lines.append(section.heading)
+            last_heading = section.heading
+        lines += [line.strip() for line in section.body.splitlines() if line.strip()]
+        if len(lines) >= _PREVIEW_LINES:
+            break
     return [line[:_PREVIEW_CHARS] for line in lines[:_PREVIEW_LINES]]
 
 
 async def _store(
-    source: NewSource, sections: list[NewSection], request: DocsRequest, now: str
+    source: NewSource,
+    sections: list[NewSection],
+    request: DocsRequest,
+    now: str,
+    *,
+    dropped: int,
 ) -> int:
+    note = _DROPPED_NOTE.format(count=dropped) if dropped else None
     async with db.transaction() as conn:
         source_id = await insert_source(conn, source=source, sections=sections)
-        await _audit(request, AdminOperationKind.ADD, now, source_id=source_id, joined=True)
+        await _audit(
+            request, AdminOperationKind.ADD, now, source_id=source_id, note=note, joined=True
+        )
     return source_id
 
 
@@ -178,28 +203,36 @@ def _file_sha256(path: Path) -> str | None:
 
 async def _readable(
     request: DocsRequest, path: Path, now: str, write_text: WriteText
-) -> tuple[ExtractedText, list[NewSection]] | None:
-    """The file's text and sections, or ``None`` once a refusal was audited and printed."""
+) -> tuple[ExtractedText, list[NewSection], IngestionReport] | None:
+    """The file's text, its kept sections and the report, or ``None`` once a refusal was printed.
+
+    A section holding a code is dropped, not the document; a document with no section left, or
+    whose kept text still holds a code, is refused (``prepare_document`` raises ``HOLDS_A_CODE``).
+    """
+    started = time.monotonic()
     try:
         text = extract_text(path, progress=progress_printer(path, write_text))
-        sections = cut_sections(text, max_chars=SECTION_MAX_CHARS)
+        sections, report = prepare_document(text, started_at=started)
     except DocumentRefusedError as exc:
         await _refuse(request, now, write_text, _REASONS.get(exc.reason, "file"), exc.reason)
         return None
-    if flags_secret("\n".join(text.pages)):
-        await _refuse(request, now, write_text, "secret", _HOLDS_A_CODE)
-        return None
-    return text, sections
+    return text, sections, report
 
 
 def _show(
-    text: ExtractedText, level: str, sections: list[NewSection], write_text: WriteText
+    text: ExtractedText,
+    level: str,
+    sections: list[NewSection],
+    report: IngestionReport,
+    write_text: WriteText,
 ) -> None:
+    for line in report_lines(report):
+        write_text(line)
     write_text(
         f"Formato: {text.format}; nivel: {level}; {len(sections)} secciones; "
         f"{sum(len(s.body) for s in sections)} caracteres. Primeras líneas:"
     )
-    for line in _preview(text):
+    for line in _preview(sections):
         write_text(f"  {line}")
 
 
@@ -226,21 +259,23 @@ async def _add(  # noqa: PLR0911 - one audited refusal per closed reason
     readable = await _readable(request, path, now, write_text)
     if readable is None:
         return 1
-    text, sections = readable
+    text, sections, report = readable
     level = _level(request, read_text)
     if level is None:
         write_text(_BAD_LEVEL)
         return 1
-    sections = await fit_sections(client, sections)
-    # Cutting again to fit the window can add sections.
-    if len(sections) > max_sections(text.format):
-        return await _refuse(request, now, write_text, "too_long", _TOO_LONG)
-    _show(text, level, sections, write_text)
+    title = _title(request, path)
+    try:
+        # Cutting again to fit the window can add sections, and refuses a document that passes the cap.
+        sections = await fit_sections(client, sections, title=title, stored_format=text.format)
+    except DocumentRefusedError:
+        return await _refuse(request, now, write_text, "too_long", TOO_LONG)
+    _show(text, level, sections, report, write_text)
     if not confirm():
         return 1
     source = NewSource(
         owner_entity_id=owner,
-        title=_title(request, path),
+        title=title,
         file_sha256=file_sha256 or hashlib.sha256(path.read_bytes()).hexdigest(),
         format=text.format,
         level=level,
@@ -249,7 +284,7 @@ async def _add(  # noqa: PLR0911 - one audited refusal per closed reason
         loaded_by_entity_id=owner,
     )
     try:
-        source_id = await _store(source, sections, request, now)
+        source_id = await _store(source, sections, request, now, dropped=report.sections_dropped)
     except DocumentExistsError:
         return await _refuse(request, now, write_text, "exists", _EXISTS)
     # What Ollama does not embed now, the conversation job does.

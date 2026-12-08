@@ -1274,25 +1274,33 @@ writes one audit row, with no title or text:
   | `.csv` | a table, row by row with its headers (UTF-8, or Excel's Spanish export; `;` or `,`) | 10 MB, 20,000 rows |
   | `.docx` | the Word body, headings kept, form fields read; each table row as «celda; celda» | 10 MB |
   | `.xlsx` | each sheet with its headers; the values Excel saved, a formula is never run | 10 MB, 20,000 rows a sheet |
-  | `.pdf` with text | its text, page by page | 300 MB, 200 pages |
-  | `.pdf` scanned | each page read by the OCR | 300 MB, 1,000 pages (about 4 s a page; a long one may be cut by the time limit) |
+  | `.pdf` | page by page: each page from its text, or by the OCR when it has none (a page mixing a stamp with a scan included) | 300 MB, 1,000 pages; the text pages share 30 s, a scanned page about 4 s, each within 30 s |
   | `.jpg`, `.jpeg`, `.png` | the photo read by the OCR | 20 MB, 40 megapixels |
   | `.mp3`, `.m4a`, `.ogg`, `.opus`, `.wav` | the speech, transcribed by Whisper | 500 MB, 60 minutes |
   | `.mp4`, `.mov` | the speech of its sound track (no picture is read) | 500 MB, 60 minutes |
 
-  A long reading prints «Leyendo… página N de M» (or «minuto»). The same file loaded twice is
-  refused before it is read; a wrong path reads «No encuentro ese archivo; revisa la ruta.». A photo from an iPhone in `.heic` is refused: export it as JPG.
-  The file is refused when:
+  A long reading prints «Leyendo… página N de M» (or «minuto»). Since Plan 0092 the report
+  before `SI` also says how many pages were read by text, by the OCR, came out empty or
+  doubtful (read with low confidence), how many repeated lines (headers, page numbers) were
+  removed, and which sections were left out and why (a section holding a code is dropped; the
+  rest of the document is kept). Run `just admin` with a file name that has spaces through
+  `uv run --env-file .env --package server iroko-admin docs add "<file>"`: `just` splits the
+  quoted name. The same file loaded twice is refused before it is read; a wrong path reads «No
+  encuentro ese archivo; revisa la ruta.». A photo from an iPhone in `.heic` is refused: export it
+  as JPG. The file is refused when:
   - it is not what its extension says, or an Office file is old (`.doc`, `.xls`) or carries
     macros (`.docm`, `.xlsm`, a macro inside);
-  - it is a PDF with links, signatures, attachments or actions, or a PDF **with text** whose
-    images hold a QR code or a barcode (an electronic bill's stamp). A code in a photo or a
-    scanned page is never read and does not refuse it;
-  - it passes one of the limits above, or takes too long to read.
-  - **Known limits:** a PDF with text on some pages and scans on others is read as a PDF with
-    text, so its scanned pages come out empty: scan it whole or load the pages apart. A scan of
-    several hundred pages may be cut by the time limit (a 750-page one was): load it in parts.
-    To ask about a document, «según mis documentos, ¿…?» works best without its name.
+  - it is a PDF with links, signatures, attachments or actions. A QR code or a barcode in any
+    page or photo is never read and does not refuse it;
+  - it passes one of the limits above, a scanned page or a recording minute takes more than
+    30 s, its text pages take more than 30 s in all, or the reading needs more than
+    `DOCUMENT_CHILD_MEMORY_MB` (1,500 MB, Windows) — «Ese archivo tardó demasiado en leerse» or
+    «Ese archivo tiene una página demasiado pesada para leerla»;
+  - nothing readable is left once the repeated lines are removed.
+  - **Known limits:** a figure that rises with the page on every page («Capítulo 3» on page 3)
+    is removed as a page number; the memory cap applies on Windows and to PDFs and photos only.
+    Documents loaded before Plan 0092 have no page: load them again (`docs remove`, then `docs
+    add`) to get one.
   - **Copy the reason.** Each refusal says its reason in Spanish; copy it into a report.
 - `just admin docs list` shows the id, title, level, format and sections of each document.
 - `just admin docs remove <id>` deletes a document for good, through the deletion register, after
@@ -1303,11 +1311,22 @@ writes one audit row, with no title or text:
 **Ask.** Use a document cue:
 
 - «¿qué dice el manual de la lavadora sobre el filtro?»
+- «¿qué dice la epicrisis de la clínica sobre el tratamiento?»
 - «según mis documentos, ¿…?»
 
-The robot answers «Según {título}: …» by quoting the document. No model writes the answer, so an
-order planted in a document is never obeyed, and a code is never read aloud. «No lo encuentro en
-tus documentos.» means nothing matched. A `sensitive` document is answered only to you alone in
+After «de» say words of the file's name: a file titled «lavadora canaria» answers «el manual de la
+lavadora canaria» or «el informe de la lavadora canaria», since the kind («manual», «informe») need
+not be in the title. A question in other words («sobre la epicrisis, ¿…?»), a follow-up that names
+no document («¿y qué dice el informe sobre …?») or «¿qué documentos tienes?» is ordinary
+conversation: the model does not read the documents and may invent, so use the shapes above.
+
+The robot answers «Según {título}, página N: …» by quoting the document (a text file has no
+page). No model writes the answer, so an order planted in a document is never obeyed, and a code
+is never read aloud. A rule and its exception are quoted together; when they are too long to say,
+the robot answers «Es largo y tiene una excepción; revisa {título}, página N.». «Esa parte la leí
+con dificultad; revisa el original, página N.» marks a page the OCR read with low confidence.
+«¿Qué temas trae {el documento}?» lists its headings. Units are spoken in words («mg» as
+«miligramos»). «No lo encuentro en tus documentos.» means nothing matched. A `sensitive` document is answered only to you alone in
 front of the camera; with another face in view the robot gives the generic denial.
 
 **Read** (Plans 0089 and 0090, [ADR 0041](../adr/0041-reading-and-explaining-a-paper.md)).

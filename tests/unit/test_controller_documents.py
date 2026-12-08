@@ -71,16 +71,26 @@ async def test_a_strong_cue_with_nothing_found_says_the_fixed_phrase() -> None:
     assert plan.response == _NOT_FOUND
 
 
-@pytest.mark.parametrize("reply", [{"text": None}, {"text": None, "scope_found": False}])
-async def test_a_weak_cue_with_nothing_found_or_no_document_converses(
-    reply: dict[str, object],
-) -> None:
+async def test_a_weak_cue_naming_no_held_document_converses() -> None:
     legacy = _legacy()
 
-    plan = await _controller(_reply(**reply), _actor(7), legacy=legacy).handle(_event(_WEAK))
+    plan = await _controller(_reply(text=None, scope_found=False), _actor(7), legacy=legacy).handle(
+        _event(_WEAK)
+    )
 
     assert plan.response == "Respuesta normal."
     legacy.assert_awaited_once()
+
+
+async def test_a_weak_cue_naming_a_held_document_with_nothing_found_says_the_fixed_phrase() -> None:
+    """Plan 0092 Task 18 (hardware), ADR 0043 decision 5: the owner holds the named document, so
+    the model never speaks for it; with no sentence found the fixed phrase answers."""
+    legacy = _legacy()
+
+    plan = await _controller(_reply(text=None), _actor(7), legacy=legacy).handle(_event(_WEAK))
+
+    assert plan.response == _NOT_FOUND
+    legacy.assert_not_awaited()
 
 
 async def test_a_failure_text_is_spoken_even_for_a_weak_cue() -> None:

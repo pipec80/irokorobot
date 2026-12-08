@@ -122,11 +122,11 @@ cm4-voice-rate *ARGS:
 cm4-embed *ARGS:
     uv run --env-file .env python scripts/cm4_embed_separation.py {{ARGS}}
 
-# Banco de recuperacion del recall (Plan 0088): --gates G0,G1,G2,G3 o production --out FILE (con Ollama arriba; nunca mientras Pipec ensaya)
+# Banco de recuperacion del recall (Plan 0088, 0092): elige sobre tune y juzga check una vez; --gates G0,G1,G2,G3 o production --out FILE (con Ollama arriba; nunca mientras Pipec ensaya)
 recall-bench *ARGS:
     uv run --env-file .env python scripts/recall_bench.py {{ARGS}}
 
-# Banco de documentos (Plan 0088 D-13): elige los umbrales de la puerta de documentos --out FILE (con Ollama arriba; nunca mientras Pipec ensaya)
+# Banco de documentos (Plan 0088 D-13, 0092): elige los umbrales sobre tune y juzga check una vez; --corpus v1|v2 --out FILE (con Ollama arriba; nunca mientras Pipec ensaya)
 document-bench *ARGS:
     uv run --env-file .env python scripts/document_bench.py {{ARGS}}
 

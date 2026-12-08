@@ -397,7 +397,7 @@ async def test_a_document_vector_without_its_section_is_an_orphan(health_db: int
 async def test_a_section_missing_from_its_word_index_is_a_fault(health_db: int) -> None:
     (section,) = await _document(health_db, ["zzfiltro canario"])
     await _plant(
-        "INSERT INTO document_sections_fts (document_sections_fts, rowid, heading, body) "
+        "INSERT INTO document_sections_fts (document_sections_fts, rowid, heading, lexical_body) "
         f"VALUES ('delete', {section}, '', 'zzfiltro canario')"
     )
 

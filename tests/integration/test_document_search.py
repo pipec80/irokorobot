@@ -17,7 +17,8 @@ from server.cognition.document_cues import DocumentCue, classify_document_cue
 from server.cognition.recall_cues import CueStrength
 from server.memory import document_store
 from server.memory.declarative import upsert_entity
-from server.memory.document_search import search_documents
+from server.memory.document_answer import word_document
+from server.memory.document_search import outline_document, search_documents
 from server.memory.document_store import DocumentLevel, NewSection, NewSource
 from server.memory.retrieval import gate_near_or_named
 from server.settings import settings
@@ -75,6 +76,8 @@ async def _document(
     bodies: list[tuple[str, float | None]],
     *,
     level: DocumentLevel = "normal",
+    pages: list[int | None] | None = None,
+    headings: list[str] | None = None,
 ) -> list[int]:
     source = NewSource(
         owner_entity_id=owner,
@@ -86,7 +89,13 @@ async def _document(
         loaded_at=_NOW_ISO,
         loaded_by_entity_id=owner,
     )
-    sections = [NewSection(i, "", body) for i, (body, _) in enumerate(bodies)]
+    page_of = pages or [None] * len(bodies)
+    sections = [
+        NewSection(
+            i, headings[i] if headings else "", body, page_from=page_of[i], page_to=page_of[i]
+        )
+        for i, (body, _) in enumerate(bodies)
+    ]
     async with db.transaction() as conn:
         source_id = await document_store.insert_source(conn, source=source, sections=sections)
     cursor = await db.get_conn().execute(
@@ -221,6 +230,155 @@ async def test_with_the_model_down_an_exact_code_still_qualifies(owner: int) -> 
     assert len(found.hits) == 1
 
 
+_SPANISH_ASKS = "Según mis documentos, ¿qué dice el zzfiltro?"
+_ENGLISH_ASKS = "Según mis documentos, ¿qué dice sobre the zzfiltro of the unit?"
+
+
+async def _tied_pair(owner: int) -> tuple[int, int]:
+    """A Spanish section found by words alone and an English one found by meaning alone.
+
+    Each ranks first on its own side, so their fused scores are equal; without a preference the
+    higher id (the English one) wins the tie.
+    """
+    spanish, english = await _document(
+        owner,
+        "Manual trilingue",
+        [
+            ("El zzfiltro de la unidad se limpia con agua", 0.35),
+            ("Clean the filter of the unit with water", 0.10),
+        ],
+    )
+    return spanish, english
+
+
+async def test_a_spanish_question_prefers_the_spanish_section_among_equal_hits(
+    owner: int,
+) -> None:
+    spanish, english = await _tied_pair(owner)
+
+    found = await _search(owner, _SPANISH_ASKS)
+
+    assert [hit.section.id for hit in found.hits] == [spanish, english]
+
+
+async def test_an_english_question_prefers_the_english_section_among_equal_hits(
+    owner: int,
+) -> None:
+    spanish, english = await _tied_pair(owner)
+
+    found = await _search(owner, _ENGLISH_ASKS)
+
+    assert [hit.section.id for hit in found.hits] == [english, spanish]
+
+
+async def test_a_question_with_no_language_keeps_the_old_order_of_ties(owner: int) -> None:
+    spanish, english = await _tied_pair(owner)
+
+    found = await _search(owner, "Según mis documentos, ¿qué dice zzfiltro?")
+
+    assert [hit.section.id for hit in found.hits] == [english, spanish]
+
+
+async def test_the_language_never_outranks_a_better_score(owner: int) -> None:
+    spanish, english = await _tied_pair(owner)
+    (best,) = await _document(
+        owner, "Otro manual", [("The zzfiltro of the unit is washable", 0.05)]
+    )
+
+    found = await _search(owner, _SPANISH_ASKS)
+
+    assert [hit.section.id for hit in found.hits] == [best, spanish, english]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Según mis documentos, ¿qué dice sobre quinientos miligramos?",
+        "Según mis documentos, ¿qué dice sobre 500 mg?",
+        "Según mis documentos, ¿qué dice sobre 500mg c/8 h?",
+        "Según mis documentos, ¿qué dice sobre quinientos miligramos cada ocho horas?",
+    ],
+)
+async def test_a_dose_question_finds_the_section_however_the_dose_is_written(
+    owner: int, message: str
+) -> None:
+    (section, _) = await _document(
+        owner,
+        "Receta canaria",
+        [("Tome Canarina 500mg c/8h con agua", 0.35), ("zzotro asunto", 0.60)],
+    )
+
+    found = await _search(owner, message)
+
+    assert [hit.section.id for hit in found.hits] == [section]
+
+
+@pytest.mark.parametrize(
+    "body, message",
+    [
+        ("Hervir durante diez minutos", "Según mis documentos, ¿qué dice sobre cuántos minutos?"),
+        ("Hervir durante 10 min", "Según mis documentos, ¿qué dice sobre cuántos minutos?"),
+        ("Añadir dos litros de agua", "Según mis documentos, ¿qué dice sobre cuántos litros?"),
+        ("La batería tarda 4 horas", "Según mis documentos, ¿qué dice sobre cuántas horas?"),
+        ("Tome quinientos miligramos", "Según mis documentos, ¿qué dice sobre los miligramos?"),
+    ],
+)
+async def test_a_question_of_only_a_unit_word_finds_the_body_that_holds_the_unit(
+    owner: int, body: str, message: str
+) -> None:
+    (section, _) = await _document(
+        owner, "Receta canaria", [(body, 0.35), ("zzotro asunto distinto", 0.60)]
+    )
+
+    found = await _search(owner, message)
+
+    assert [hit.section.id for hit in found.hits] == [section]
+
+
+async def test_a_heading_that_names_the_unit_is_still_found_by_the_unit_word(owner: int) -> None:
+    source = NewSource(
+        owner_entity_id=owner,
+        title="Receta canaria",
+        file_sha256=hashlib.sha256(b"heading").hexdigest(),
+        format="md",
+        level="normal",
+        channel="admin_local",
+        loaded_at=_NOW_ISO,
+        loaded_by_entity_id=owner,
+    )
+    async with db.transaction() as conn:
+        source_id = await document_store.insert_source(
+            conn,
+            source=source,
+            sections=[NewSection(0, "Tiempo en minutos", "Revuelva con calma")],
+        )
+    cursor = await db.get_conn().execute(
+        "SELECT id FROM document_sections WHERE source_id = ?", (source_id,)
+    )
+    (row,) = await cursor.fetchall()
+    await cursor.close()
+    await document_store.store_section_vector(int(row[0]), _at(0.35), model="canary-embed")
+
+    found = await _search(owner, "Según mis documentos, ¿qué dice sobre los minutos?")
+
+    assert [hit.section.id for hit in found.hits] == [int(row[0])]
+
+
+async def test_a_glued_quantity_must_be_found_as_one_key_not_as_two_scattered_words(
+    owner: int,
+) -> None:
+    scattered, together = await _document(
+        owner,
+        "Receta canaria",
+        [("Canarina 250 mg de A y 500 ml de B", 0.35), ("Canarina 500mg de A", 0.35)],
+    )
+
+    found = await _search(owner, "Según mis documentos, ¿qué dice sobre Canarina 500mg?")
+
+    assert [hit.section.id for hit in found.hits] == [together]
+    assert scattered not in [hit.section.id for hit in found.hits]
+
+
 async def test_the_delivery_filter_holds_when_a_source_goes_between_search_and_read(
     owner: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -239,6 +397,280 @@ async def test_the_delivery_filter_holds_when_a_source_goes_between_search_and_r
     found = await _search(owner, "¿Qué dice el manual de la lavadora sobre el zzfiltro?")
 
     assert found.hits == ()
+
+
+_VOICE_NOTE = "Hola, te escribo desde el taller. La reparación del motor queda lista el viernes."
+_P3 = "Según mis documentos, ¿qué dice el audio de WhatsApp del taller sobre la reparación?"
+
+
+async def test_a_word_of_a_stored_title_selects_that_document_not_its_body(owner: int) -> None:
+    """Plan 0092 Task 13 (P3): «WhatsApp» is in the title, not in the transcript."""
+    (voice,) = await _document(owner, "Audio de WhatsApp del taller", [(_VOICE_NOTE, 0.10)])
+    await _document(owner, "Manual del horno", [("La reparación del horno es del servicio", 0.10)])
+
+    found = await _search(owner, _P3)
+
+    assert found.scope_found
+    assert [hit.section.id for hit in found.hits] == [voice]
+
+
+async def test_the_voice_note_answers_the_p3_question_end_to_end(owner: int) -> None:
+    await _document(owner, "Audio de WhatsApp del taller", [(_VOICE_NOTE, 0.10)])
+    found = await _search(owner, _P3)
+
+    async with _client() as http:
+        text = await word_document(http, _P3, found)
+
+    assert text == (
+        "Según Audio de WhatsApp del taller: La reparación del motor queda lista el viernes."
+    )
+
+
+async def test_a_name_in_one_title_and_in_another_body_never_hides_the_body(owner: int) -> None:
+    """Fix round 1 (I3): a title word is satisfied by the title OR the body, never exclusive."""
+    (manual,) = await _document(
+        owner,
+        "Manual de la lavadora",
+        [("Canario dice que el filtro está detrás de la tapa", 0.10)],
+    )
+    await _document(owner, "Carta Canario", [("Hola, te escribo por la fiesta", 0.10)])
+
+    found = await _search(owner, "Según mis documentos, ¿qué dijo Canario sobre el filtro?")
+
+    assert found.hits[0].section.id == manual
+
+
+async def test_a_title_word_selects_only_the_documents_that_hold_it(owner: int) -> None:
+    (voice,) = await _document(owner, "Audio de WhatsApp del taller", [(_VOICE_NOTE, 0.10)])
+    await _document(
+        owner, "Contrato del taller", [("La reparación del taller corre por el dueño", 0.10)]
+    )
+
+    found = await _search(owner, _P3)
+
+    assert [hit.section.id for hit in found.hits] == [voice]
+
+
+async def test_a_specific_word_that_matches_no_title_is_still_required_in_the_body(
+    owner: int,
+) -> None:
+    """The *wrong document* class keeps its correct zero."""
+    await _document(owner, "Audio de WhatsApp del taller", [(_VOICE_NOTE, 0.10)])
+
+    found = await _search(owner, _P3.replace("WhatsApp", "Telegram"))
+
+    assert found.hits == ()
+
+
+async def test_a_specific_word_in_a_title_and_one_in_no_title_both_hold(owner: int) -> None:
+    await _document(owner, "Audio de WhatsApp del taller", [(_VOICE_NOTE, 0.10)])
+
+    found = await _search(owner, f"{_P3[:-1]} de Zzmotor?")
+
+    assert found.hits == ()
+
+
+async def test_the_words_of_a_framed_type_and_name_scope_the_search(owner: int) -> None:
+    (oven,) = await _document(owner, "Manual del horno", [("zzvidrio: límpielo con agua", 0.10)])
+    await _document(owner, "Manual de la aspiradora", [("zzvidrio de la boquilla", 0.10)])
+
+    found = await _search(
+        owner, "Según mis documentos, ¿qué dice el manual del horno sobre el zzvidrio?"
+    )
+
+    assert [hit.section.id for hit in found.hits] == [oven]
+
+
+async def test_a_framed_type_and_name_that_no_title_holds_finds_no_scope(owner: int) -> None:
+    await _document(owner, "Manual del horno", [("zzvidrio: límpielo con agua", 0.10)])
+
+    found = await _search(
+        owner, "Según mis documentos, ¿qué dice el manual del microondas sobre el zzvidrio?"
+    )
+
+    assert not found.scope_found
+
+
+async def test_a_title_without_the_type_word_is_still_the_named_document(owner: int) -> None:
+    """Plan 0092 Task 18 (hardware): a real file is titled by its name («lavadora canaria»), not
+    «manual de …»; the type a question says is not required in the title, its name words are."""
+    (washer,) = await _document(owner, "Lavadora canaria", [("zzfiltro: gírelo", 0.10)])
+    await _document(owner, "Receta del pan", [("zzfiltro de la harina", 0.10)])
+
+    found = await _search(owner, "¿Qué dice el manual de la lavadora canaria sobre el zzfiltro?")
+
+    assert found.scope_found
+    assert [hit.section.id for hit in found.hits] == [washer]
+
+
+async def test_at_most_two_hits_per_page(owner: int) -> None:
+    """ADR 0043 decision 5: a page never crowds out the rest with three of its sections."""
+    ids = await _document(
+        owner,
+        "Manual de la lavadora",
+        [(f"zzfiltro {i}", 0.05 * (i + 1)) for i in range(4)],
+        pages=[3, 3, 3, 5],
+    )
+
+    found = await _search(owner, "¿Qué dice el manual de la lavadora sobre el zzfiltro?")
+
+    assert {hit.section.id for hit in found.hits} == {ids[0], ids[1], ids[3]}
+    assert [hit.section.page_from for hit in found.hits].count(3) == 2
+
+
+async def test_sections_with_no_page_are_not_capped_per_page(owner: int) -> None:
+    await _document(
+        owner, "Manual de la lavadora", [(f"zzfiltro {i}", 0.05 * (i + 1)) for i in range(3)]
+    )
+
+    found = await _search(owner, "¿Qué dice el manual de la lavadora sobre el zzfiltro?")
+
+    assert len(found.hits) == 3
+
+
+async def test_a_hit_carries_its_page_and_confidence(owner: int) -> None:
+    source = NewSource(
+        owner_entity_id=owner,
+        title="Manual de la lavadora",
+        file_sha256=hashlib.sha256(b"scan").hexdigest(),
+        format="pdf",
+        level="normal",
+        channel="admin_local",
+        loaded_at=_NOW_ISO,
+        loaded_by_entity_id=owner,
+    )
+    section = NewSection(0, "", "zzfiltro: gírelo", page_from=6, page_to=6, ocr_confidence=0.71)
+    async with db.transaction() as conn:
+        source_id = await document_store.insert_source(conn, source=source, sections=[section])
+    cursor = await db.get_conn().execute(
+        "SELECT id FROM document_sections WHERE source_id = ?", (source_id,)
+    )
+    (section_id,) = [int(row[0]) for row in await cursor.fetchall()]
+    await cursor.close()
+    assert await document_store.store_section_vector(section_id, _at(0.10), model="canary-embed")
+
+    found = await _search(owner, "¿Qué dice el manual de la lavadora sobre el zzfiltro?")
+
+    (hit,) = found.hits
+    assert (hit.section.page_from, hit.section.page_to, hit.section.ocr_confidence) == (6, 6, 0.71)
+
+
+async def _outline(
+    owner: int, message: str, *, levels: frozenset[DocumentLevel] = _BOTH, who: int | None = None
+) -> document_store.DocumentOutline:
+    return await outline_document(owner if who is None else who, _cue(message), levels=levels)
+
+
+_ASK = "¿Qué temas trae el manual de la lavadora?"
+
+
+async def test_the_outline_reads_every_section_of_the_named_document_in_order(owner: int) -> None:
+    """Plan 0092 Task 14: all the sections, not the three best hits, and only that document's."""
+    headings = ["Instalación", "Instalación > Filtro", "Uso", "Uso > Carga", "Garantía"]
+    await _document(
+        owner,
+        "Manual de la lavadora",
+        [(f"Texto {number}", None) for number in range(5)],
+        headings=headings,
+    )
+    await _document(owner, "Receta del pan", [("Harina", None)], headings=["Masa"])
+
+    outline = await _outline(owner, _ASK)
+
+    assert outline.scope_found
+    assert outline.title == "Manual de la lavadora"
+    assert [entry.heading for entry in outline.entries] == headings
+    assert [entry.lead for entry in outline.entries][:2] == ["Texto 0", "Texto 1"]
+
+
+async def test_the_outline_carries_the_page_and_the_start_of_the_body(owner: int) -> None:
+    await _document(
+        owner,
+        "Informe Canario Uno",
+        [("Resumen del caso\n\n" + "x" * 500, None), ("Resultados", None)],
+        pages=[1, 2],
+    )
+
+    outline = await _outline(owner, "¿Qué contiene el informe de Canario Uno?")
+
+    assert [entry.page_from for entry in outline.entries] == [1, 2]
+    assert outline.entries[0].lead.startswith("Resumen del caso")
+    assert len(outline.entries[0].lead) <= 200
+
+
+async def test_the_outline_of_a_document_no_title_names_finds_no_scope(owner: int) -> None:
+    await _document(owner, "Receta del pan", [("Harina", None)])
+
+    outline = await _outline(owner, _ASK)
+
+    assert not outline.scope_found
+    assert outline.entries == ()
+
+
+async def test_a_sensitive_document_is_outlined_only_at_the_sensitive_level(owner: int) -> None:
+    await _document(owner, "Manual de la lavadora", [("Texto", None)], level="sensitive")
+
+    hidden = await _outline(owner, _ASK, levels=_NORMAL)
+    shown = await _outline(owner, _ASK, levels=_BOTH)
+
+    assert not hidden.scope_found
+    assert hidden.entries == ()
+    assert shown.scope_found
+
+
+async def test_another_owner_s_document_is_never_outlined(owner: int) -> None:
+    other = await upsert_entity(name="Canary Other", type="person")
+    await _document(other, "Manual de la lavadora", [("Texto ajeno", None)])
+
+    outline = await _outline(owner, _ASK)
+
+    assert not outline.scope_found
+    assert outline.entries == ()
+
+
+async def test_the_outline_prefers_the_title_with_the_fewest_extra_words(owner: int) -> None:
+    """The older «Manual de la lavadora Samsung 2019» holds the named words too, but the exact
+    «Manual de la lavadora» is the document that was asked for."""
+    await _document(
+        owner, "Manual de la lavadora Samsung 2019", [("Uno", None)], headings=["Ajeno"]
+    )
+    await _document(owner, "Manual de la lavadora", [("Dos", None)], headings=["Pedido"])
+
+    outline = await _outline(owner, _ASK)
+
+    assert outline.title == "Manual de la lavadora"
+    assert [entry.heading for entry in outline.entries] == ["Pedido"]
+
+
+async def test_the_outline_finds_a_title_without_the_type_word(owner: int) -> None:
+    """Plan 0092 Task 18 (hardware): «¿qué temas trae el informe de canario dos?» outlines the
+    file titled «Canario dos»; the type word is not required in the title."""
+    await _document(owner, "Canario dos", [("Uno", None)], headings=["Pedido"])
+
+    outline = await _outline(owner, "¿Qué temas trae el informe de canario dos?")
+
+    assert outline.scope_found
+    assert [entry.heading for entry in outline.entries] == ["Pedido"]
+
+
+async def test_a_name_made_only_of_type_words_keeps_them_in_the_title_match(owner: int) -> None:
+    """With nothing left after the type words, every named word stays required: «el informe de
+    la receta» is the title holding both, never the shortest title of all."""
+    await _document(owner, "Receta del pan", [("Uno", None)], headings=["Ajeno"])
+    await _document(owner, "Informe de la receta", [("Dos", None)], headings=["Pedido"])
+
+    outline = await _outline(owner, "¿Qué temas trae el informe de la receta?")
+
+    assert [entry.heading for entry in outline.entries] == ["Pedido"]
+
+
+async def test_titles_with_as_many_words_outline_the_oldest(owner: int) -> None:
+    await _document(owner, "Lavadora manual azul", [("Uno", None)], headings=["Primero"])
+    await _document(owner, "Manual lavadora roja", [("Dos", None)], headings=["Segundo"])
+
+    outline = await _outline(owner, _ASK)
+
+    assert [entry.heading for entry in outline.entries] == ["Primero"]
 
 
 def test_the_cue_strength_is_carried() -> None:

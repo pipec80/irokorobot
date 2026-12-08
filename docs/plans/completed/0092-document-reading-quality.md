@@ -1,9 +1,9 @@
 # 0092 — Document reading quality: read whole, guard precisely, answer faithfully, measure first
 
-> **Status:** **`Ready`** (2026-11-30, every decision answered by Pipec the same day: D-1 to D-19
-> as recommended, D-20 the deadline per page). **Blocked until Plan 0091 is merged:** it is
-> executed after that, in a new session, on its own branch from `main`
-> (`feat/0092-document-reading-quality`), one PR.
+> **Status:** **Completed** (closed 2026-12-08): accepted on real hardware with Pipec's cut (step
+> 4 not run) and two fixes found there; [record](../../evals/0092-document-quality-acceptance.md).
+> Was `Ready` on 2026-11-30 (D-1 to D-19 as recommended, D-20 the deadline per page), executed on
+> `feat/0092-document-reading-quality`, one PR.
 >
 > **Source:** [ADR 0043](../../adr/0043-the-document-memory-reading-guards-answers-and-the-loading-queue.md)
 > (`Proposed`, this plan delivers its decisions 1 to 7) and its design draft of 2026-11-30, which

@@ -17,6 +17,8 @@ import sqlite_vec
 
 from server import db
 from server.exceptions import BrainMemoryError
+from server.memory.document_language import detect_language
+from server.memory.document_lexical import fold_lexical
 from server.memory.embeddings import EMBEDDING_DIM
 from server.memory.export_model import StoredRows, fetch_count, fetch_stored_rows
 from server.memory.recall_store import count_rows
@@ -29,24 +31,33 @@ if TYPE_CHECKING:
     import aiosqlite
 
 __all__ = [
+    "LEGACY_PIPELINE_VERSION",
+    "OUTLINE_LEAD_CHARS",
+    "OUTLINE_MAX_ENTRIES",
     "DocumentExistsError",
     "DocumentFormat",
     "DocumentHit",
     "DocumentIndexHealth",
     "DocumentLevel",
+    "DocumentOutline",
     "DocumentSearch",
     "DocumentSection",
     "DocumentSource",
     "NewSection",
     "NewSource",
+    "OutlineEntry",
+    "SectionContext",
     "count_sections_of_another_model",
+    "current_pipeline_version",
     "delete_source_row",
     "delete_sources_by_channel",
     "document_index_health",
     "insert_source",
     "mark_section_refused",
+    "outline_entries",
     "projection_counts",
     "readable_titles",
+    "section_contexts",
     "section_distances_of",
     "section_lexical_hits",
     "section_vector_hits",
@@ -56,6 +67,7 @@ __all__ = [
     "source_id_of",
     "sources_for_export",
     "sources_of",
+    "sources_with_other_pipeline",
     "store_section_vector",
 ]
 
@@ -68,6 +80,12 @@ type DocumentFormat = Literal[
 type DocumentChannel = str
 
 _PRIMARY_CODE_MASK: Final = 0xFF
+# The pipeline version of every source stored before migration 025 (the column's own default).
+LEGACY_PIPELINE_VERSION: Final = "legacy"
+# The stages that read a document into sections and vectors, each with the version of its rules
+# (ADR 0043 decision 2); the embedding model joins them from the settings. Raise a stage's number
+# when its output changes: the sources read by the old one are then listed to be read again.
+_PIPELINE_STAGES: Final = "extractor=pages-v2;chunker=sections-v2;contextualizer=header-v1"
 _SOURCE_COLUMNS: Final = "id, title, format, level, loaded_at, sections, characters"
 # The sections to (re-)embed, oldest first: no vector, or a vector of another model; a section the
 # configured model refused as too long (D-10) is not offered to it again.
@@ -80,13 +98,26 @@ _SECTIONS_TO_EMBED_SQL: Final = (
 )
 
 
+def current_pipeline_version() -> str:
+    """The pipeline version a source stored now carries: its stages and the embedding model.
+
+    A change to a stage's output must bump that stage's name in ``_PIPELINE_STAGES``; nothing
+    else lists the sources the old stage read.
+    """
+    return f"{_PIPELINE_STAGES};embedding={settings.embedding_model}"
+
+
 class DocumentExistsError(BrainMemoryError):
     """The owner already has a document with the same file hash."""
 
 
 @dataclass(frozen=True)
 class NewSource:
-    """One source to insert; its ``repr`` never shows the title."""
+    """One source to insert; its ``repr`` never shows the title.
+
+    ``pipeline_version`` is the current one unless the caller names another (a source read by an
+    older pipeline).
+    """
 
     owner_entity_id: int
     title: str = field(repr=False)
@@ -96,15 +127,41 @@ class NewSource:
     channel: DocumentChannel
     loaded_at: str
     loaded_by_entity_id: int | None
+    pipeline_version: str = field(default_factory=current_pipeline_version)
 
 
 @dataclass(frozen=True)
 class NewSection:
-    """One section to insert, at its position; its ``repr`` never shows the text."""
+    """One section to insert, at its position; its ``repr`` never shows the text.
+
+    Attributes:
+        position: Its place in the source, from 0.
+        heading: Its heading path (may be empty).
+        body: Its text.
+        page_from: The first page it came from, or ``None`` (Markdown, text, camera).
+        page_to: The last page it came from; set exactly when ``page_from`` is.
+        ocr_confidence: The lowest OCR line confidence of its text (0 to 1), or ``None`` when no
+            OCR read it.
+        language: ``es``, ``en`` or ``pt``, or ``None`` to let the store detect it from the body
+            (``detect_language``); it stays ``None`` when the body shows no language.
+    """
 
     position: int
     heading: str = field(repr=False)
     body: str = field(repr=False)
+    page_from: int | None = None
+    page_to: int | None = None
+    ocr_confidence: float | None = None
+    language: str | None = None
+
+
+@dataclass(frozen=True)
+class SectionContext:
+    """What names a stored section in its embedding: its source's title, heading path and page."""
+
+    title: str = field(repr=False)
+    heading: str = field(repr=False)
+    page_from: int | None = None
 
 
 @dataclass(frozen=True)
@@ -130,6 +187,10 @@ class DocumentSection:
     title: str = field(repr=False)
     heading: str = field(repr=False)
     body: str = field(repr=False)
+    page_from: int | None = None
+    page_to: int | None = None
+    ocr_confidence: float | None = None
+    language: str | None = None
 
 
 @dataclass(frozen=True)
@@ -153,6 +214,40 @@ class DocumentSearch:
     scope_found: bool
     hits: tuple[DocumentHit, ...]
     rejected: int = 0
+
+
+#: Characters of a section's body that an outline entry keeps (its first line is cut from them).
+OUTLINE_LEAD_CHARS: Final = 200
+#: Sections read for an outline at most: the answer holds a handful of topics, so a very long
+#: document is never read whole for it.
+OUTLINE_MAX_ENTRIES: Final = 500
+
+
+@dataclass(frozen=True)
+class OutlineEntry:
+    """What an outline reads of one section: its heading path, the start of its body and its page.
+
+    Its ``repr`` never shows the text.
+    """
+
+    heading: str = field(repr=False)
+    lead: str = field(repr=False)
+    page_from: int | None = None
+
+
+@dataclass(frozen=True)
+class DocumentOutline:
+    """The sections of the one document an outline question names (Plan 0092 Task 14).
+
+    Attributes:
+        scope_found: ``False`` when no readable title holds the named words.
+        title: The document's title.
+        entries: Its sections in position order, at most ``OUTLINE_MAX_ENTRIES``.
+    """
+
+    scope_found: bool
+    title: str = field(default="", repr=False)
+    entries: tuple[OutlineEntry, ...] = ()
 
 
 def _sha256(text: str) -> str:
@@ -184,8 +279,8 @@ async def insert_source(
     try:
         cursor = await conn.execute(
             "INSERT INTO document_sources (owner_entity_id, title, file_sha256, format, level, "
-            "channel, loaded_at, loaded_by_entity_id, sections, characters) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "channel, loaded_at, loaded_by_entity_id, sections, characters, pipeline_version) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 source.owner_entity_id,
                 source.title,
@@ -197,6 +292,7 @@ async def insert_source(
                 source.loaded_by_entity_id,
                 len(sections),
                 sum(len(section.body) for section in sections),
+                source.pipeline_version,
             ),
         )
     except sqlite3.IntegrityError as exc:
@@ -206,9 +302,24 @@ async def insert_source(
     source_id = int(cursor.lastrowid or 0)
     await cursor.close()
     await conn.executemany(
-        "INSERT INTO document_sections (source_id, position, heading, body, body_sha256) "
-        "VALUES (?, ?, ?, ?, ?)",
-        [(source_id, s.position, s.heading, s.body, _sha256(s.body)) for s in sections],
+        "INSERT INTO document_sections (source_id, position, heading, body, body_sha256, "
+        "lexical_body, page_from, page_to, ocr_confidence, language) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                source_id,
+                s.position,
+                s.heading,
+                s.body,
+                _sha256(s.body),
+                fold_lexical(s.body),
+                s.page_from,
+                s.page_to,
+                s.ocr_confidence,
+                s.language or detect_language(s.body),
+            )
+            for s in sections
+        ],
     )
     return source_id
 
@@ -380,7 +491,8 @@ async def sections_by_id(
     id_marks, id_params = _marks("id", list(ids))
     level_marks, level_params = _marks("level", sorted(levels))
     cursor = await db.get_conn().execute(
-        "SELECT c.id, c.source_id, c.position, s.title, c.heading, c.body "  # noqa: S608
+        "SELECT c.id, c.source_id, c.position, s.title, c.heading, c.body, "  # noqa: S608
+        "c.page_from, c.page_to, c.ocr_confidence, c.language "
         "FROM document_sections c JOIN document_sources s ON s.id = c.source_id "
         f"WHERE c.id IN ({id_marks}) AND s.owner_entity_id = :owner "
         f"AND s.level IN ({level_marks})",
@@ -396,10 +508,49 @@ async def sections_by_id(
             title=str(r[3]),
             heading=str(r[4]),
             body=str(r[5]),
+            page_from=None if r[6] is None else int(r[6]),
+            page_to=None if r[7] is None else int(r[7]),
+            ocr_confidence=None if r[8] is None else float(r[8]),
+            language=None if r[9] is None else str(r[9]),
         )
         for r in rows
     }
     return [found[section_id] for section_id in ids if section_id in found]
+
+
+async def outline_entries(
+    source_id: int, *, owner_entity_id: int, levels: frozenset[DocumentLevel]
+) -> list[OutlineEntry]:
+    """Return the sections of one readable source, in position order, for its outline.
+
+    The statement applies the owner and level filters itself, so a source that is not the
+    owner's or not at a readable level yields nothing (ADR 0031 decision 2). Only the heading,
+    the first ``OUTLINE_LEAD_CHARS`` characters of the body and the page are read.
+    """
+    if not levels:
+        return []
+    level_marks, level_params = _marks("level", sorted(levels))
+    cursor = await db.get_conn().execute(
+        "SELECT c.heading, substr(c.body, 1, :lead), c.page_from "  # noqa: S608
+        "FROM document_sections c JOIN document_sources s ON s.id = c.source_id "
+        "WHERE c.source_id = :source AND s.owner_entity_id = :owner "
+        f"AND s.level IN ({level_marks}) ORDER BY c.position LIMIT :limit",
+        {
+            "lead": OUTLINE_LEAD_CHARS,
+            "source": source_id,
+            "owner": owner_entity_id,
+            "limit": OUTLINE_MAX_ENTRIES,
+            **level_params,
+        },
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return [
+        OutlineEntry(
+            heading=str(r[0]), lead=str(r[1]), page_from=None if r[2] is None else int(r[2])
+        )
+        for r in rows
+    ]
 
 
 async def delete_source_row(conn: aiosqlite.Connection, source_id: int) -> int:
@@ -496,6 +647,50 @@ async def sections_without_vector(limit: int) -> list[tuple[int, str]]:
     rows = await cursor.fetchall()
     await cursor.close()
     return [(int(row[0]), str(row[1])) for row in rows]
+
+
+async def section_contexts(ids: Sequence[int]) -> dict[int, SectionContext]:
+    """Return the title, heading path and page of each named section, for its embedding.
+
+    The indexing job reads this (as ``sections_without_vector``): it embeds a section for its
+    owner and returns no text to a reader.
+
+    Returns:
+        ``{section id: context}``; a section that is gone is absent.
+    """
+    if not ids:
+        return {}
+    marks, params = _marks("id", list(ids))
+    cursor = await db.get_conn().execute(
+        "SELECT c.id, s.title, c.heading, c.page_from FROM document_sections c "  # noqa: S608
+        f"JOIN document_sources s ON s.id = c.source_id WHERE c.id IN ({marks})",
+        params,
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return {
+        int(r[0]): SectionContext(
+            title=str(r[1]), heading=str(r[2]), page_from=None if r[3] is None else int(r[3])
+        )
+        for r in rows
+    }
+
+
+async def sources_with_other_pipeline() -> list[int]:
+    """Return the ids of the sources read by another pipeline version than the current one.
+
+    A change of any stage or of the embedding model lists them: they are the sources Plan 0093
+    re-reads. The backfill re-embeds only on a change of the embedding model (a section whose
+    vector another model computed); a change of the chunker or the header alone is not re-embedded
+    by it.
+    """
+    cursor = await db.get_conn().execute(
+        "SELECT id FROM document_sources WHERE pipeline_version <> ? ORDER BY id",
+        (current_pipeline_version(),),
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return [int(row[0]) for row in rows]
 
 
 async def count_sections_of_another_model(owner_entity_id: int) -> int:

@@ -17,6 +17,7 @@ import hashlib
 from pathlib import Path
 import sqlite3
 import sys
+import time
 
 import httpx
 
@@ -41,8 +42,7 @@ from server.memory.commissioning import (
     get_open_commissioning,
 )
 from server.memory.document_extract import DocumentRefusedError, extract_text, progress_printer
-from server.memory.document_secrets import flags_secret
-from server.memory.document_sections import SECTION_MAX_CHARS, cut_sections
+from server.memory.document_report import HOLDS_A_CODE, prepare_document, report_lines
 from server.memory.document_store import source_id_of
 from server.memory.seed_file import (
     LoadedSeed,
@@ -195,23 +195,26 @@ def _warn_about_the_place(path: Path, write_text: WriteText) -> None:
 
 
 def _alta_document(index: int, entry: ManifestDocument, write_text: WriteText) -> AltaDocument:
-    """Extract, guard and cut one manifest document; a problem refuses the whole load.
+    """Extract, cut and guard one manifest document; a problem refuses the whole load.
 
-    A long reading (a scanned PDF, a recording) prints its pages or minutes as it goes.
+    A section that holds a code is dropped and counted in the document's report; a document with
+    no section left, or whose kept text still holds a code, is refused as ``holds_a_code``. A long
+    reading (a scanned PDF, a recording) prints its pages or minutes as it goes.
     """
+    started = time.monotonic()
     try:
         text = extract_text(entry.path, progress=progress_printer(entry.path, write_text))
-        sections = cut_sections(text, max_chars=SECTION_MAX_CHARS)
+        sections, report = prepare_document(text, started_at=started)
     except DocumentRefusedError as exc:
-        raise SeedFileError((f"document[{index}]: refused ({exc.reason})",)) from exc
-    if flags_secret("\n".join(text.pages)):
-        raise SeedFileError((f"document[{index}]: holds_a_code",))
+        detail = "holds_a_code" if exc.reason == HOLDS_A_CODE else f"refused ({exc.reason})"
+        raise SeedFileError((f"document[{index}]: {detail}",)) from exc
     return AltaDocument(
         title=entry.title,
         level=entry.level,
         format=text.format,
         file_sha256=hashlib.sha256(entry.path.read_bytes()).hexdigest(),
         sections=tuple(sections),
+        report=report,
     )
 
 
@@ -236,6 +239,8 @@ async def _print_documents(
             f"  {document.title}: {document.format}, {document.level}, "
             f"{len(document.sections)} secciones{' (ya guardado)' if stored else ''}"
         )
+        for line in report_lines(document.report):
+            write_text(f"    {line}")
 
 
 async def _review_mode(commissioning: CommissioningInput | None) -> ConfirmationMode:

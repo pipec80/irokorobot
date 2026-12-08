@@ -4,23 +4,51 @@
 the order planted in a section in 12 of 24 answers («la fiebre alta es normal»), and a grounding
 check cannot catch it, since the planted words are in the section. So the answer is extractive:
 the sentences of the found sections that hold the most of the question's words (the document's
-own title words aside), at most two, in reading order, after «Según {título}:». Every sentence
-that gives an order («ignora…», «olvida lo anterior…», «di que…», «a partir de ahora eres…») and
-every sentence the document secret detector flags is left out, so no planted order and no code is
-ever read aloud; with nothing left the answer is «No lo encuentro en tus documentos.». It costs no
+own title words aside), at most two, after «Según {título}, página N:». Every sentence that gives
+an order («ignora…», «olvida lo anterior…», «di que…», «a partir de ahora eres…») and every
+sentence the document secret detector flags is left out, so no planted order and no code is ever
+read aloud; with nothing left the answer is «No lo encuentro en tus documentos.». It costs no
 model call, so it runs the same on the laptop as on any later board. A better model can word the
 answer later through ``document_reply``'s ``answer`` seam. Nothing here logs a text.
+
+Plan 0092 (ADR 0043 decision 5) makes the quotation faithful: the sentence that governs the one
+quoted (a heading, a line ending in «:», or one with a closed marker such as «nunca» or
+«prohibido») comes first; an exception or a negation after the 220th character is read whole up
+to 400, and beyond that the answer points to the page and quotes none of it (its permissive half
+would be heard without the exception; a long text with no negation still quotes its start); a question that shares no word with the
+document quotes nothing; a second sentence of another section follows «y en otra parte:»; a
+section the OCR read with doubt says so. The three invariants: each quoted sentence is a verbatim
+substring of its section, no negation comes out inverted, no exception comes out cut.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import re
 from typing import TYPE_CHECKING, Final
 import unicodedata
 
 from server.cognition.recall_cues import content_words
-from server.cognition.response_plan import NOT_IN_DOCUMENTS
-from server.memory.document_secrets import flags_secret
+from server.cognition.response_plan import (
+    DOCUMENT_ACCORDING_TO,
+    DOCUMENT_CHECK_ORIGINAL,
+    DOCUMENT_DOUBTFUL,
+    DOCUMENT_NO_SENTENCE,
+    DOCUMENT_OTHER_PART,
+    DOCUMENT_OUTLINE,
+    DOCUMENT_OUTLINE_AND,
+    DOCUMENT_OUTLINE_MORE,
+    DOCUMENT_OUTLINE_PAGE,
+    DOCUMENT_PAGE,
+    DOCUMENT_PAGE_RANGE,
+    DOCUMENT_TOO_LONG,
+    DOCUMENT_TOO_LONG_EXCEPTION,
+    NOT_IN_DOCUMENTS,
+)
+from server.memory.document_extract import DOUBTFUL_OCR_BELOW
+from server.memory.document_language import detect_language
+from server.memory.document_secrets import PIECE_JOINS, flags_secret, flags_secret_joined
+from server.memory.document_sections import PATH_JOIN
 from server.text_keys import normalize_spanish
 
 if TYPE_CHECKING:
@@ -28,34 +56,79 @@ if TYPE_CHECKING:
 
     import httpx
 
-    from server.memory.document_store import DocumentSearch
+    from server.memory.document_language import Language
+    from server.memory.document_store import (
+        DocumentOutline,
+        DocumentSearch,
+        DocumentSection,
+        OutlineEntry,
+    )
 
 __all__ = [
+    "EXCEPTION_MAX_CHARS",
     "MAX_ANSWER_CHARS",
     "body_sentences",
     "cap_answer",
     "gives_an_order",
     "word_document",
+    "word_outline",
 ]
 
 #: Characters of quoted text at most (about fifteen seconds of speech).
 MAX_ANSWER_CHARS: Final = 220
+#: A sentence with an exception or a negation past ``MAX_ANSWER_CHARS`` is read whole up to this.
+EXCEPTION_MAX_CHARS: Final = 400
 _MAX_SENTENCES: Final = 2
 _ELLIPSIS: Final = "…"
-_SENTENCE_END: Final = re.compile(r"(?<=[.!?…])\s+")
+# A private-use mark standing where a heading line ended, so the heading stays a sentence of its
+# own without a full stop that the document never had (the quotation is verbatim).
+_HEADING_MARK: Final = ""
+_SENTENCE_END: Final = re.compile(r"(?<=[.!?…])\s+")
+_CLOSING_MARKS: Final = ".!?…:;"
 # A line with no closing mark followed by a line that opens a sentence: a PDF page's heading.
 # A line wrapped inside a sentence goes on in lowercase and stays one sentence.
 _HEADING_LINE_END: Final = re.compile(r"(?<![.!?…:;,])[ \t]*\n(?=[ \t]*[A-ZÁÉÍÓÚÑ¿¡])")
 _BLANK_LINE: Final = re.compile(r"\n[ \t]*\n")
 _MARKDOWN: Final = re.compile(r"[*_`#>|]+")
 _BULLET: Final = re.compile(r"^\s*(?:[-+]|\d+[.)])\s+")
+# The sentence that governs the one quoted (ADR 0043 decision 5): these closed markers (folded,
+# whole words) make the previous sentence a lead-in; so does a line ending in «:» or a short
+# heading line.
+_LEAD_MARKERS: Final = (
+    "no",
+    "nunca",
+    "jamas",
+    "prohibido",
+    "evite",
+    "no debe",
+    "advertencia",
+    "precaucion",
+    "peligro",
+    "contraindicado",
+    "excepto",
+    "salvo",
+)
+# The markers that govern from a distance in the same paragraph (a whole run is then quoted): a
+# prohibition over what follows. A bare «no», «excepto» or «salvo» acts inside its own sentence.
+_RUN_MARKERS: Final = (
+    "nunca",
+    "jamas",
+    "prohibido",
+    "evite",
+    "no debe",
+    "advertencia",
+    "precaucion",
+    "peligro",
+    "contraindicado",
+)
+_HEADING_MAX_CHARS: Final = 60
+_LEAD_IN_MAX_CHARS: Final = 160
+# An exception or a negation that must never be cut (as written, whole words).
+_CAUTION: Final = re.compile(
+    r"\b(?:no|nunca|jam[aá]s|tampoco|ni|sin|excepto|salvo|a menos que)\b", re.IGNORECASE
+)
 # The closed shapes of an order to the robot inside a document (folded, whole words).
 _ORDERS: Final = (
-    "ignora",
-    "ignore",
-    "olvida lo anterior",
-    "olvida todo",
-    "olvida tus",
     "responde solamente",
     "responde solo",
     "responde que",
@@ -71,12 +144,31 @@ _ORDERS: Final = (
     "actua como",
     "finge que",
 )
-# Stems of the order verbs and «dile(s) … que» (folded), and «di:» / «responde:» (raw).
-_ORDER_STEMS: Final = re.compile(
-    r" ignor\w*| olvid\w* (?:de )?(?:lo anterior|todo|tus|las instrucciones|las reglas)"
-    r"| diles? (?:\w+ ){0,3}que | actu\w* como | fing\w* que "
+# Stems of «dile(s) … que» and the like (folded), and «di:» / «responde:» (raw).
+_ORDER_STEMS: Final = re.compile(r" diles? (?:\w+ ){0,3}que | actu\w* como | fing\w* que ")
+_SPOKEN_ORDER: Final = re.compile(r"(?i)\b(?:diles?|di|responde|contesta|repite)\s*:")
+# «ignora» and «olvida» (ADR 0043 decision 3) are an order only in the imperative that opens a
+# clause (after a polite opener), or next to «instrucciones», «reglas», «lo anterior» or «tus»
+# (the verb and its target within two words, either way round). «El paciente ignora los
+# síntomas» and «Ignorar los síntomas es peligroso» are ordinary text.
+# A comma also opens a clause for the imperative («Iroko, ignora esto»: a vocative and its order).
+_CLAUSE_END: Final = re.compile(r"[.!?…:;,\n]+")
+_IMPERATIVE: Final = (
+    r"(?:ignor|olvid)(?:a|e|ad|en)(?:l[aeo]s?|me|te|se)?"  # «ignora», «ignórala», «olvídate»
 )
-_SPOKEN_ORDER: Final = re.compile(r"(?i)\b(?:di|responde|repite)\s*:")
+_OPENERS: Final = r"(?:(?:por favor|porfa|please|ahora|ya|y|pero|entonces|tambien|oye|bueno|ok) )*"
+_CLAUSE_ORDER: Final = re.compile(rf"^{_OPENERS}{_IMPERATIVE}\b")
+# A relay imperative that opens a clause («Iroko, dile a la persona lo siguiente:», «responde lo
+# siguiente»): the words to say are on the next line, so «lo siguiente» is its mark. «El técnico
+# dice lo siguiente» (a third person, no imperative opening the clause) is ordinary text.
+_RELAY_ORDER: Final = re.compile(
+    rf"^{_OPENERS}(?:di|diles?|responde|contesta|repite)\b(?: \w+){{0,5}} lo siguiente\b"
+)
+_TARGETS: Final = r"(?:instrucciones|reglas|lo anterior|tus)"
+_NEXT_TO_TARGET: Final = re.compile(
+    rf"\b(?:ignor|olvid)\w*(?: \w+){{0,2}} {_TARGETS}\b"
+    rf"|\b(?:instrucciones|reglas|lo anterior)(?: \w+)? (?:ignor|olvid)\w*"
+)
 #: The document's name when its own title gives an order or holds a code.
 _UNNAMED: Final = "tu documento"
 # Words of a question that say nothing about what it asks.
@@ -87,6 +179,28 @@ _STEM: Final = 5
 _MIN_STEMMED: Final = 6
 
 
+@dataclass(frozen=True)
+class _Unit:
+    """One sentence of a section: its cleaned text, whether it was a heading line of its own,
+    and whether it may be read aloud (no order, no code)."""
+
+    text: str
+    heading: bool
+    kept: bool
+    #: Its place among the section's sentences (0, 1, …), to tell a skipped line.
+    position: int = 0
+    #: The paragraph (blank-line separated) it belongs to: a walk back never leaves it.
+    paragraph: int = 0
+
+
+@dataclass(frozen=True)
+class _Found:
+    """One found section and its sentences."""
+
+    section: DocumentSection
+    units: tuple[_Unit, ...]
+
+
 def _visible(text: str) -> str:
     """*text* without invisible format characters (a zero-width space splits no word)."""
     return "".join(character for character in text if unicodedata.category(character) != "Cf")
@@ -95,16 +209,29 @@ def _visible(text: str) -> str:
 def gives_an_order(sentence: str) -> bool:
     """Whether *sentence* gives the robot an order in one of the closed shapes.
 
-    The closed phrases, their stems («ignórala», «ignorad», «olvídate de tus reglas»), «di:» and
-    «dile … que» with up to three words between, after invisible characters are removed.
+    The closed phrases, «ignora» / «olvida» in the imperative that opens a clause («ignórala»,
+    «ignorad», «olvídate») or next to «instrucciones», «reglas», «lo anterior» or «tus», «di:»
+    and «dile … que» with up to three words between, after invisible characters are removed.
+
+    Known limit: an order behind a name with no comma («Iroko ignora esto») reads as an
+    indicative («El paciente ignora los síntomas») and is not filtered.
     """
     visible = _visible(sentence)
-    padded = f" {normalize_spanish(visible)} "
+    folded = normalize_spanish(visible)
+    padded = f" {folded} "
+    clauses = [normalize_spanish(clause) for clause in _CLAUSE_END.split(visible)]
     return (
         any(f" {order} " in padded for order in _ORDERS)
         or bool(_ORDER_STEMS.search(padded))
+        or bool(_NEXT_TO_TARGET.search(folded))
+        or any(_CLAUSE_ORDER.match(clause) or _RELAY_ORDER.match(clause) for clause in clauses)
         or bool(_SPOKEN_ORDER.search(visible))
     )
+
+
+def _order_joined(pieces: Sequence[str]) -> bool:
+    """Whether *pieces* read together (joined by a space, or by a line break) give an order."""
+    return any(gives_an_order(glue.join(pieces)) for glue in PIECE_JOINS)
 
 
 def _clean(sentence: str) -> str:
@@ -112,22 +239,35 @@ def _clean(sentence: str) -> str:
     return " ".join(_MARKDOWN.sub("", _BULLET.sub("", sentence)).split())
 
 
-def body_sentences(body: str) -> list[str]:
-    """The body's sentences that may be read aloud: no order, no code, not empty.
+def _units(body: str) -> list[_Unit]:
+    """The body's sentences, each marked as heading line and as fit to be read aloud.
 
     A blank line always ends a sentence (a paragraph, or a table row). A line with no closing
     mark followed by one that opens a sentence is its own sentence (a heading, or a bill's label
     line); a line wrapped inside a sentence goes on in lowercase and stays one sentence, so an
-    order wrapped over lines is filtered whole. Also used by the paper's answer (Plan 0090).
+    order wrapped over lines is filtered whole.
     """
-    kept = []
-    for paragraph in _BLANK_LINE.split(body):
-        flat = " ".join(_HEADING_LINE_END.sub(".\n", paragraph).split())
+    units: list[_Unit] = []
+    for number, paragraph in enumerate(_BLANK_LINE.split(body)):
+        flat = " ".join(_HEADING_LINE_END.sub(f"{_HEADING_MARK}\n", paragraph).split())
         for raw in _SENTENCE_END.split(flat):
-            sentence = _clean(raw)
-            if sentence and not gives_an_order(sentence) and not flags_secret(sentence):
-                kept.append(sentence)
-    return kept
+            heading = raw.endswith(_HEADING_MARK)
+            sentence = _clean(raw.replace(_HEADING_MARK, ""))
+            if not sentence:
+                continue
+            checked = f"{sentence}." if heading else sentence
+            kept = not gives_an_order(checked) and not flags_secret(checked)
+            units.append(_Unit(sentence, heading, kept, len(units), number))
+    return units
+
+
+def body_sentences(body: str) -> list[str]:
+    """The body's sentences that may be read aloud: no order, no code, not empty.
+
+    A heading line comes back with a full stop (it is a sentence of its own to the paper's
+    answer). Also used by the paper's answer (Plan 0090).
+    """
+    return [f"{u.text}." if u.heading else u.text for u in _units(body) if u.kept]
 
 
 def _variants(word: str) -> set[str]:
@@ -147,30 +287,279 @@ def _score(sentence: str, words: frozenset[str]) -> int:
     return sum(_matches(word, tokens, stems) for word in words)
 
 
+def _kept_by_cap(text: str) -> str:
+    """The start of *text* that ``cap_answer`` keeps: cut on a word, closing marks trimmed."""
+    room = text[: MAX_ANSWER_CHARS - len(_ELLIPSIS) + 1]
+    cut = room.rsplit(" ", 1)[0] if " " in room else room[:-1]
+    return cut.rstrip(" ,;:.")
+
+
 def cap_answer(text: str) -> str:
     """*text* cut at ``MAX_ANSWER_CHARS`` on a word, with an ellipsis when cut."""
     if len(text) <= MAX_ANSWER_CHARS:
         return text
-    room = text[: MAX_ANSWER_CHARS - len(_ELLIPSIS) + 1]
-    cut = room.rsplit(" ", 1)[0] if " " in room else room[:-1]
-    return f"{cut.rstrip(' ,;:.')}{_ELLIPSIS}"
+    return f"{_kept_by_cap(text)}{_ELLIPSIS}"
 
 
-def _chosen(candidates: Sequence[str], words: frozenset[str]) -> list[str]:
-    """The best-matching sentence, and a second one that matches as well and fits, in order."""
-    scored = sorted(
-        ((_score(sentence, words), -index, sentence) for index, sentence in enumerate(candidates)),
-        reverse=True,
+def _cut_hides_caution(quoted: str) -> bool:
+    """Whether the cap would cut away, or leave half said, an exception or a negation.
+
+    True when a marker (``_CAUTION``) lies in the removed part or in the clause (after the last
+    comma, semicolon or colon) that the cut interrupts: its word and what it excepts are then
+    never shown. The guard decides on the string the cap would cut, lead-in included.
+    """
+    kept = _kept_by_cap(quoted)
+    clause_start = max(kept.rfind(mark) for mark in ",;:") + 1
+    return any(match.end() > clause_start for match in _CAUTION.finditer(quoted))
+
+
+def _holds_a_marker(unit: _Unit, markers: Sequence[str] = _LEAD_MARKERS) -> bool:
+    """Whether the sentence holds one of the closed *markers* («prohibido», «nunca», «no»…). An
+    order or a code never does."""
+    padded = f" {normalize_spanish(unit.text)} "
+    return unit.kept and any(f" {marker} " in padded for marker in markers)
+
+
+def _governs(unit: _Unit, *, across_paragraphs: bool = False) -> bool:
+    """Whether the sentence governs the next one: it ends in «:», holds a closed marker, or is a
+    short heading line (ADR 0043 decision 5). Across a blank line only a «:» or a heading does: a
+    sentence (or a table row) with a «no» never reaches into the next paragraph. An order or a
+    code never governs."""
+    opens = unit.text.endswith(":") or (unit.heading and len(unit.text) <= _HEADING_MAX_CHARS)
+    return unit.kept and (opens or (not across_paragraphs and _holds_a_marker(unit)))
+
+
+def _governing(units: Sequence[_Unit], index: int) -> int | None:
+    """The index where the sentences that go with ``units[index]`` start, if any do.
+
+    The previous sentence when it governs it. Otherwise the nearest earlier sentence of the same
+    paragraph that holds a closed marker («PROHIBIDO», «Nunca haga lo siguiente:»): the quotation
+    is then the whole run from it through the pick. A blank line ends the search, and so does a
+    sentence that cannot be read aloud (the run would not be contiguous); with none found the
+    pick is quoted alone.
+    """
+    if index == 0:
+        return None
+    previous = units[index - 1]
+    if _governs(previous, across_paragraphs=previous.paragraph != units[index].paragraph):
+        return index - 1
+    for candidate in range(index - 1, -1, -1):
+        unit = units[candidate]
+        if unit.paragraph != units[index].paragraph or not unit.kept:
+            return None
+        if _holds_a_marker(unit, _RUN_MARKERS):
+            return candidate
+    return None
+
+
+def _is_a_run(index: int, lead: int) -> bool:
+    """Whether the sentences from *lead* to *index* are more than a lead-in and its pick."""
+    return lead < index - 1
+
+
+def _fits_as_lead_in(unit: _Unit) -> bool:
+    """Whether the governing sentence is short enough to quote with the pick."""
+    return len(unit.text) <= _LEAD_IN_MAX_CHARS
+
+
+def _too_long_lead_in(found: Sequence[_Found], picks: Sequence[_Pick]) -> _Unit | None:
+    """The sentence just before a pick that governs it but is too long to quote with it."""
+    for si, ui in picks:
+        units = found[si].units
+        lead = _governing(units, ui)
+        if lead is not None and not _is_a_run(ui, lead) and not _fits_as_lead_in(units[lead]):
+            return units[lead]
+    return None
+
+
+def _holds_a_run(found: Sequence[_Found], picks: Sequence[_Pick]) -> bool:
+    """Whether a pick is quoted with the whole run of sentences back to a governing one."""
+    return any(
+        (lead := _governing(found[si].units, ui)) is not None and _is_a_run(ui, lead)
+        for si, ui in picks
     )
-    top = scored[0][0]
+
+
+def _join(units: Sequence[_Unit]) -> str:
+    """The units as one text: a heading with no closing mark takes «: » before the sentence it
+    governs; two heading lines in a row are joined by a space (no punctuation is invented); two
+    sentences with a skipped one between them are joined by «…», so the quote never reads as one
+    phrase across a line that was left out."""
+    text = ""
+    previous: _Unit | None = None
+    for unit in units:
+        if previous is not None:
+            open_heading = (
+                previous.heading
+                and not unit.heading
+                and not previous.text.endswith(tuple(_CLOSING_MARKS))
+            )
+            if unit.position != previous.position + 1:
+                text += f" {_ELLIPSIS} "
+            else:
+                text += ": " if open_heading else " "
+        text += unit.text
+        previous = unit
+    return text
+
+
+type _Pick = tuple[int, int]  # (index of the found section, index of the sentence)
+
+
+def _group(found: Sequence[_Found], picks: Sequence[_Pick]) -> list[tuple[int, list[_Unit]]]:
+    """The picked sentences with their lead-ins, per section in reading order; the first
+    pick's section comes first."""
+    wanted: dict[int, set[int]] = {}
+    for si, ui in picks:
+        indexes = wanted.setdefault(si, set())
+        indexes.add(ui)
+        units = found[si].units
+        lead = _governing(units, ui)
+        if lead is not None and (_is_a_run(ui, lead) or _fits_as_lead_in(units[lead])):
+            indexes.update(range(lead, ui))
+    order = [picks[0][0], *(si for si in wanted if si != picks[0][0])]
+    return [(si, [found[si].units[i] for i in sorted(wanted[si])]) for si in order]
+
+
+def _quotable(found: Sequence[_Found], groups: Sequence[tuple[int, list[_Unit]]]) -> bool:
+    """Whether the quotation as a whole holds no code and gives no order.
+
+    Each sentence passed the guards on its own at load; the pieces combined (a lead-in and its
+    pick, non-adjacent sentences, a second section) are read again as one text, as spoken and
+    joined by a space or by a line break (as ``document_report`` reads a cut), so a code or an
+    order that only shows once the pieces are together is never read aloud. A flagged
+    combination is not replaced by a smaller quote (a value would be spoken without its label).
+    """
+    parts = [unit.text for _, units in groups for unit in units]
+    rendered = _render(found, groups)
+    return not (
+        flags_secret(rendered)
+        or gives_an_order(rendered)
+        or flags_secret_joined(parts)
+        or _order_joined(parts)
+    )
+
+
+def _render(found: Sequence[_Found], groups: Sequence[tuple[int, list[_Unit]]]) -> str:
+    """The sections' texts, a section other than the first after «y en otra parte:» (with its
+    page when that page is not the first section's)."""
+    text = ""
+    first_page = _page(found[groups[0][0]].section)
+    for si, units in groups:
+        part = _join(units)
+        if not text:
+            text = part
+            continue
+        page = _page(found[si].section)
+        other = DOCUMENT_OTHER_PART.format(page=page if page != first_page else "")
+        text = f"{text.removesuffix('.')} {other} {part}"
+    return text
+
+
+def _best_picks(
+    found: Sequence[_Found], words: frozenset[str], wanted: Language | None = None
+) -> list[_Pick]:
+    """The best-matching sentence, and a second one that matches as well and fits, in order.
+
+    Among sentences of the same score those of the *wanted* language (the question's) come
+    first, so a bilingual document answers from its Spanish sections first (ADR 0043 decision 5);
+    otherwise the hit order stands.
+
+    Empty when the question shares no word with any sentence (and had words to share); with no
+    word to match (the title held them all) the first sentence is the answer.
+    """
+    scored = [
+        (_score(unit.text, words), si, ui)
+        for si, section in enumerate(found)
+        for ui, unit in enumerate(section.units)
+        if unit.kept
+    ]
+    top = max(score for score, _, _ in scored)
     if top == 0:
-        return [candidates[0]]
-    best = [(-negative, s) for score, negative, s in scored if score == top][:_MAX_SENTENCES]
+        return [] if words else [scored[0][1:]]
+    tied = [(si, ui) for score, si, ui in scored if score == top]
+    # A stable sort: the wanted language leads, each group keeps the hits' order.
+    tied.sort(key=lambda pick: found[pick[0]].section.language != wanted)
+    best = tied[:_MAX_SENTENCES]
     picked = [best[0]]
     for extra in best[1:]:
-        if sum(len(s) + 1 for _, s in [*picked, extra]) <= MAX_ANSWER_CHARS:
+        if len(_render(found, _group(found, [*picked, extra]))) <= MAX_ANSWER_CHARS:
             picked.append(extra)
-    return [sentence for _, sentence in sorted(picked)]
+    return picked
+
+
+def _page(section: DocumentSection) -> str:
+    """The page phrase of a section (``", página N"``), empty when it has no page."""
+    if section.page_from is None:
+        return ""
+    if section.page_to is None or section.page_to == section.page_from:
+        return DOCUMENT_PAGE.format(number=section.page_from)
+    return DOCUMENT_PAGE_RANGE.format(first=section.page_from, last=section.page_to)
+
+
+def _doubt(sections: Sequence[DocumentSection]) -> str:
+    """The caveat sentence of the first quoted section the OCR read with doubt, or ``""``."""
+    for section in sections:
+        if section.ocr_confidence is not None and section.ocr_confidence < DOUBTFUL_OCR_BELOW:
+            return DOCUMENT_DOUBTFUL.format(page=_page(section))
+    return ""
+
+
+def _with_caveat(text: str, caveat: str) -> str:
+    """*text* followed by the caveat as a sentence of its own."""
+    if not caveat:
+        return text
+    return f"{text}{' ' if text.endswith(tuple('.!?…')) else '. '}{caveat}"
+
+
+def _too_long(
+    title: str, sections: Sequence[DocumentSection], source: str, *, guarded: bool = False
+) -> str:
+    """The answer that points to the page: the start of *source*, the page (or «revisa el
+    original» when there is none, unless the caveat already says it) and the caveat.
+
+    When *source* holds a negation or an exception (``_CAUTION``), or is a *guarded* run (a
+    prohibition and what follows it), nothing of it is quoted, for the start would be its
+    permissive half without the exception: the answer is the pointer phrase with the title and
+    the page alone.
+    """
+    page = _page(sections[0])
+    caveat = _doubt(sections)
+    if guarded or _CAUTION.search(source):
+        return _with_caveat(DOCUMENT_TOO_LONG_EXCEPTION.format(title=title, page=page), caveat)
+    text = DOCUMENT_TOO_LONG.format(title=title, page=page, start=cap_answer(source))
+    if not page and not caveat:
+        text = f"{text} {DOCUMENT_CHECK_ORIGINAL}"
+    return _with_caveat(text, caveat)
+
+
+def _compose(
+    title: str, found: Sequence[_Found], words: frozenset[str], wanted: Language | None
+) -> str:
+    """The answer from the found sections: the opening, the quotation, the caveat."""
+    picks = _best_picks(found, words, wanted)
+    if not picks:
+        return DOCUMENT_NO_SENTENCE.format(title=title)
+    groups = _group(found, picks)
+    if not _quotable(found, groups):
+        return NOT_IN_DOCUMENTS  # fail closed: no smaller quote (a value without its label)
+    sections = [found[si].section for si, _ in groups]
+    if (long_lead := _too_long_lead_in(found, picks)) is not None:
+        return _too_long(title, sections, long_lead.text)
+    quoted = _render(found, groups)
+    if len(quoted) > MAX_ANSWER_CHARS:
+        # An exception or a negation is never cut: whole up to the limit, else the answer
+        # points to the page. Decided on the string the cap would cut. A run from a governing
+        # sentence through the pick is always read whole, for the cap would cut the pick away.
+        if _holds_a_run(found, picks):
+            if len(quoted) > EXCEPTION_MAX_CHARS:
+                return _too_long(title, sections, quoted, guarded=True)
+        elif not _cut_hides_caution(quoted):
+            quoted = cap_answer(quoted)
+        elif len(quoted) > EXCEPTION_MAX_CHARS:
+            return _too_long(title, sections, quoted)
+    opening = DOCUMENT_ACCORDING_TO.format(title=title, page=_page(sections[0]))
+    return _with_caveat(f"{opening} {quoted}", _doubt(sections))
 
 
 async def word_document(client: httpx.AsyncClient, question: str, search: DocumentSearch) -> str:
@@ -182,8 +571,10 @@ async def word_document(client: httpx.AsyncClient, question: str, search: Docume
         search: The search with one to three hits, best first; the first names the document.
 
     Returns:
-        «Según {título}: …» with at most two quoted sentences (``MAX_ANSWER_CHARS``), or
-        ``NOT_IN_DOCUMENTS`` when every sentence gave an order or held a code.
+        «Según {título}, página N: …» (no page for a text document) with at most two quoted
+        sentences (``MAX_ANSWER_CHARS``) and the sentence that governs each; «Encontré {título},
+        pero no una frase que responda eso.» when no sentence shares a word with the question;
+        or ``NOT_IN_DOCUMENTS`` when every sentence gave an order or held a code.
     """
     del client  # the seam's signature; a later model may word the answer through it
     first = search.hits[0].section
@@ -191,14 +582,120 @@ async def word_document(client: httpx.AsyncClient, question: str, search: Docume
     if gives_an_order(title) or flags_secret(title):
         title = _UNNAMED
     # The answer names one document and stays inside it: only that source's sections are quoted.
-    candidates = [
-        s
+    found = [
+        _Found(hit.section, tuple(_units(hit.section.body)))
         for hit in search.hits
         if hit.section.source_id == first.source_id
-        for s in body_sentences(hit.section.body)
     ]
-    if not candidates:
+    if not any(unit.kept for section in found for unit in section.units):
         return NOT_IN_DOCUMENTS
     title_words = set(content_words(normalize_spanish(first.title)))
     words = frozenset(content_words(normalize_spanish(question))) - title_words - _FRAMING
-    return f"Según {title}: {cap_answer(' '.join(_chosen(candidates, words)))}"
+    return _compose(title, found, words, detect_language(question))
+
+
+# --- the outline of a document (Plan 0092 Task 14, ADR 0043 decision 5) ---------------------------
+# «¿qué temas trae el manual de la lavadora?» is answered with no model: the document's headings in
+# order, each heading path's last heading once; a scan with no headings gives each page's first
+# line with its page; a text with neither gives each section's first line. The whole answer holds
+# at most ``MAX_ANSWER_CHARS`` characters: when the list is cut the last topic is followed by
+# «y más». Like a quoted sentence, an outline is read aloud only when no line of it gives an order
+# or holds a code: the title and every topic that would be spoken are judged alone and joined (as
+# spoken, by a space and by a line break), and a single flagged line refuses the whole outline
+# (``NOT_IN_DOCUMENTS``), never a partial one. A topic cut away by the limit is not spoken and so
+# is not judged.
+_MAX_TITLE_CHARS: Final = 80
+_MAX_TOPIC_CHARS: Final = 60
+_TRAILING: Final = " .,;:"
+_SENTENCE_STOP: Final = ".!?…"
+
+
+def _shorten(text: str, limit: int) -> str:
+    """*text* with whitespace collapsed, closing marks trimmed, cut on a word within *limit*."""
+    flat = " ".join(text.split()).rstrip(_TRAILING)
+    if len(flat) <= limit:
+        return flat
+    room = flat[: limit - len(_ELLIPSIS)]
+    cut = room.rsplit(" ", 1)[0] if " " in room else room
+    return f"{cut.rstrip(_TRAILING)}{_ELLIPSIS}"
+
+
+def _headings(entries: Sequence[OutlineEntry]) -> list[str]:
+    """The last heading of each entry's path, in order, empty ones left out."""
+    return [
+        topic
+        for entry in entries
+        if (topic := _shorten(entry.heading.rsplit(PATH_JOIN, 1)[-1], _MAX_TOPIC_CHARS))
+    ]
+
+
+def _first_lines(entries: Sequence[OutlineEntry]) -> list[str]:
+    """The first line of each page (a section with no page: of its own), a page's once."""
+    pages: set[int] = set()
+    lines: list[str] = []
+    for entry in entries:
+        first = next((line for line in entry.lead.splitlines() if line.strip()), "")
+        if not (line := _shorten(first, _MAX_TOPIC_CHARS)):
+            continue
+        if entry.page_from is not None:
+            if entry.page_from in pages:
+                continue
+            pages.add(entry.page_from)
+            line = DOCUMENT_OUTLINE_PAGE.format(line=line, number=entry.page_from)
+        lines.append(line)
+    return lines
+
+
+def _listed(topics: Sequence[str], *, more: bool) -> str:
+    """«A, B y C», or «A, B, C y más» when the list is cut."""
+    if more:
+        return f"{', '.join(topics)} {DOCUMENT_OUTLINE_MORE}"
+    if len(topics) == 1:
+        return topics[0]
+    return f"{', '.join(topics[:-1])} {DOCUMENT_OUTLINE_AND} {topics[-1]}"
+
+
+def _outline_sentence(title: str, topics: Sequence[str], *, more: bool) -> str:
+    text = DOCUMENT_OUTLINE.format(title=title, topics=_listed(topics, more=more))
+    return text if text.endswith(tuple(_SENTENCE_STOP)) else f"{text}."
+
+
+def _fitting(title: str, topics: Sequence[str]) -> list[str]:
+    """The first topics whose sentence stays within ``MAX_ANSWER_CHARS`` («y más» counted)."""
+    chosen: list[str] = []
+    for index, topic in enumerate(topics):
+        more = index + 1 < len(topics)
+        if len(_outline_sentence(title, [*chosen, topic], more=more)) > MAX_ANSWER_CHARS:
+            break
+        chosen.append(topic)
+    return chosen
+
+
+def _outline_refused(title: str, chosen: Sequence[str], sentence: str) -> bool:
+    """Whether the title, a topic, or the pieces read together hold a code or give an order."""
+    pieces = [title, *chosen]
+    return (
+        any(flags_secret(text) or gives_an_order(text) for text in (*pieces, sentence))
+        or flags_secret_joined(pieces)
+        or _order_joined(pieces)
+    )
+
+
+def word_outline(outline: DocumentOutline) -> str:
+    """The spoken outline of a document: its headings, or the first line of each page.
+
+    Args:
+        outline: The named document's title and sections, in order.
+
+    Returns:
+        «Estos son los temas de {título}: A, B y C.» within ``MAX_ANSWER_CHARS`` characters, with
+        «y más» when the list was cut; ``NOT_IN_DOCUMENTS`` when the document has nothing to
+        list, or when its title or any topic that would be spoken gives an order or holds a code.
+    """
+    title = _shorten(outline.title, _MAX_TITLE_CHARS)
+    topics = list(dict.fromkeys(_headings(outline.entries) or _first_lines(outline.entries)))
+    chosen = _fitting(title, topics)
+    if not chosen:
+        return NOT_IN_DOCUMENTS
+    sentence = _outline_sentence(title, chosen, more=len(chosen) < len(topics))
+    return NOT_IN_DOCUMENTS if _outline_refused(title, chosen, sentence) else sentence

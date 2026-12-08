@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Final, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from server.cognition.models import CognitiveEvent, KnowledgeStatus
+from server.spoken_units import render_spoken
 
 if TYPE_CHECKING:
     from server.cognition.identity import ActivePersonContext
@@ -201,6 +202,29 @@ PAPER_NOT_INTERPRETED: Final = (
 NO_MEMORY: Final = "No me acuerdo de eso."
 #: What a strong document cue hears when nothing qualified, and what any failure answers (D-14).
 NOT_IN_DOCUMENTS: Final = "No lo encuentro en tus documentos."
+#: The closed phrases of a faithful document answer (Plan 0092, ADR 0043 decision 5), in neutral
+#: tuteo. ``{title}`` is the document's title, ``{page}`` its page phrase.
+DOCUMENT_ACCORDING_TO: Final = "Según {title}{page}:"
+DOCUMENT_PAGE: Final = ", página {number}"
+DOCUMENT_PAGE_RANGE: Final = ", páginas {first} a {last}"
+DOCUMENT_NO_SENTENCE: Final = "Encontré {title}, pero no una frase que responda eso."
+#: «y en otra parte:», or «y en otra parte, página 9:» when that page is not the opener's.
+DOCUMENT_OTHER_PART: Final = "y en otra parte{page}:"
+DOCUMENT_TOO_LONG: Final = "Es largo; según {title}{page}, {start}"
+#: A too-long answer whose text holds a negation or an exception quotes nothing: its permissive half
+#: would be heard without the exception. Only the title and the page are spoken (final review F6).
+DOCUMENT_TOO_LONG_EXCEPTION: Final = "Es largo y tiene una excepción; revisa {title}{page}."
+#: Ends a long answer that has no page to point to.
+DOCUMENT_CHECK_ORIGINAL: Final = "Para el resto, revisa el original."
+#: The outline of a document (Plan 0092 Task 14, ADR 0043 decision 5): «Estos son los temas de
+#: {title}: A, B y C.», «A, B, C y más» when the 220 characters cut it, a scan's first line with
+#: its page.
+DOCUMENT_OUTLINE: Final = "Estos son los temas de {title}: {topics}"
+DOCUMENT_OUTLINE_MORE: Final = "y más"
+DOCUMENT_OUTLINE_AND: Final = "y"
+DOCUMENT_OUTLINE_PAGE: Final = "{line} (página {number})"
+#: The doubtful reading (ADR 0043 decision 5), a sentence of its own after the answer.
+DOCUMENT_DOUBTFUL: Final = "Esa parte la leí con dificultad; revisa el original{page}."
 #: Spoken when the alta loaded no relative of the kind asked about (ADR 0028 decision 9).
 NOT_REGISTERED: Final = "No tengo registrado eso."
 
@@ -367,6 +391,27 @@ def spoken_log_text(plan: ResponsePlan) -> str | None:
     if plan.status is not KnowledgeStatus.KNOWN:
         return None
     return _LOGGED_MARKERS.get(plan.need)
+
+
+#: The needs whose known answer quotes a document or a paper, so its units are spoken in words.
+_SPOKEN_IN_WORDS: Final = frozenset({InformationNeed.DOCUMENT, InformationNeed.PAPER_QUESTION})
+
+
+def spoken_text(plan: ResponsePlan) -> str:
+    """Return the string the voice speaks for *plan* (Plan 0092, ADR 0043 decision 5).
+
+    Args:
+        plan: The plan about to be spoken.
+
+    Returns:
+        The response with its units and abbreviations in words («500 mg c/8 h VO» as «quinientos
+        miligramos cada ocho horas por vía oral») for a known document or paper answer; the
+        response as it is for every other plan. Only what is synthesized changes: the plan's
+        response, the text sent to the client and the transcript stay as written.
+    """
+    if plan.status is KnowledgeStatus.KNOWN and plan.need in _SPOKEN_IN_WORDS:
+        return render_spoken(plan.response)
+    return plan.response
 
 
 #: The needs whose answer carries a document's or a paper's text: always recorded as a marker.

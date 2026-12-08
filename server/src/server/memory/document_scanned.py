@@ -1,36 +1,39 @@
-"""A scanned PDF's text: each page rendered, then read by the OCR (Plan 0091 Task 6, ADR 0042).
+"""A scanned page's text: rendered, then read by the OCR (Plan 0091 Task 6, Plan 0092 Task 5).
 
-A PDF with no text layer is a stack of page images. ``pypdfium2`` renders each page (200 DPI,
-never past 40 megapixels) and the OCR (``server.vision.ocr_reader.ocr_lines``) reads it; a blank
-page is empty text without asking the OCR. Printed characters are all that is read: no code on a
-scanned page is ever detected, decoded or followed (ADR 0042 decision 3). Run only inside the
-extraction's child process, which reports its progress so the parent can extend its time limit.
+A PDF page with no text layer is an image. ``pypdfium2`` renders it (200 DPI, never past 40
+megapixels) and the OCR (``server.vision.ocr_reader.ocr_page``) reads it, giving the page's text
+and its lowest line score; a blank page is empty text without asking the OCR. Printed characters
+are all that is read: no code on a page is ever detected, decoded or followed (ADR 0042 decision
+3, ADR 0043 decision 1). ``ScannedPages`` reads one page at a time, for the PDF read page by page
+(``document_extract``). Run only inside the extraction's child process, which reports its
+progress after every page so the parent can follow its deadline per page.
 """
 
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Self
 
-import numpy as np
-
-from server.memory.document_gate import (
-    NO_TEXT,
-    TOO_MANY_SCANNED_PAGES,
-    UNREADABLE,
-    DocumentRefusedError,
-    Progress,
-)
+from server.memory.document_gate import MAX_PDF_PAGES, UNREADABLE, DocumentRefusedError
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from types import TracebackType
 
+    import numpy as np
     import pypdfium2 as pdfium
 
-__all__ = ["MAX_RENDER_PIXELS", "MAX_SCANNED_PAGES", "RENDER_DPI", "scanned_pages"]
+    from server.memory.document_extract import ReadPage
 
-#: The most pages a scanned PDF may have.
-MAX_SCANNED_PAGES: Final = 1000
+__all__ = [
+    "MAX_RENDER_PIXELS",
+    "MAX_SCANNED_PAGES",
+    "RENDER_DPI",
+    "ScannedPages",
+]
+
+#: The most pages any PDF may have, typed or scanned (the gate's cap, which the parent enforces).
+MAX_SCANNED_PAGES: Final = MAX_PDF_PAGES
 #: The resolution a page is rendered at.
 RENDER_DPI: Final = 200
 #: The most pixels one rendered page may have (the same bound as a photograph).
@@ -51,15 +54,23 @@ def _scale_for(width_pt: float, height_pt: float, dpi: int) -> float:
 
 
 def _render_page(page: pdfium.PdfPage, dpi: int) -> np.ndarray:
-    """One page as a BGR uint8 frame (pdfium's own layout for an opaque page), at most 40 MP."""
+    """One page as a BGR uint8 frame (pdfium's own layout for an opaque page), at most 40 MP.
+
+    The frame is a view of the bitmap's buffer, never a copy of it (a page near 40 MP is 120 MB).
+    The buffer belongs to Python (pypdfium2's native bitmap), not to PDFium, so the frame keeps
+    it alive after the page and the document are closed. The view is packed (a row is exactly
+    width x 3 bytes) and so contiguous, as the OCR needs. Colour is kept:
+    a grayscale render has the same text error rate and a higher peak, because the OCR turns it
+    back into three channels (Plan 0092 Task 15).
+    """
     width_pt, height_pt = page.get_size()
     if width_pt <= 0 or height_pt <= 0:
         raise DocumentRefusedError(UNREADABLE)
     scale = _scale_for(width_pt, height_pt, dpi)
     # pypdfium2 annotates ``scale`` as int, but takes any float (its own docs: "1 = 72 dpi").
     bitmap = page.render(scale=scale)  # pyright: ignore[reportArgumentType]
-    # A copy: the frame must outlive the bitmap and be contiguous for the OCR.
-    return np.array(bitmap.to_numpy())
+    frame: np.ndarray = bitmap.to_numpy()  # pypdfium2 ships no type for the view it builds
+    return frame
 
 
 def _is_blank(frame: np.ndarray) -> bool:
@@ -67,65 +78,87 @@ def _is_blank(frame: np.ndarray) -> bool:
     return bool(frame.min() == frame.max())
 
 
-def _ocr(frame: np.ndarray) -> list[str]:
-    """The lines of text the OCR reads in a BGR frame."""
-    from server.vision.ocr_reader import ocr_lines  # noqa: PLC0415 - loads the OCR models
+def _ocr(frame: np.ndarray) -> ReadPage:
+    """The text the OCR reads in a BGR frame, with its lowest line score (``None``: no line)."""
+    from server.vision.ocr_reader import ocr_page  # noqa: PLC0415 - loads the OCR models
 
-    return ocr_lines(frame)
-
-
-def _read_pages(
-    document: pdfium.PdfDocument, max_pages: int, dpi: int, progress: Progress
-) -> list[str]:
-    total = len(document)
-    if total > max_pages:
-        raise DocumentRefusedError(TOO_MANY_SCANNED_PAGES)
-    progress(0, total)
-    texts: list[str] = []
-    for index in range(total):
-        page = document[index]
-        try:
-            frame = _render_page(page, dpi)
-        finally:
-            page.close()
-        texts.append("" if _is_blank(frame) else "\n".join(_ocr(frame)))
-        progress(index + 1, total)
-    return texts
+    return ocr_page(frame)
 
 
-def scanned_pages(
-    path: Path,
-    *,
-    max_pages: int = MAX_SCANNED_PAGES,
-    dpi: int = RENDER_DPI,
-    progress: Progress,
-) -> tuple[str, ...]:
-    """The text of each page of a scanned PDF, read by the OCR.
+class ScannedPages:
+    """The pages of one PDF, read one at a time by the OCR; PDFium opens on the first one asked.
 
-    Args:
-        path: A PDF the gate has accepted and whose active content was already refused.
-        max_pages: The most pages read; a longer PDF is refused before any is rendered.
-        dpi: The resolution a page is rendered at (lowered for a page past 40 megapixels).
-        progress: Told ``(0, total)`` before the first page is rendered, then ``(i, total)`` after
-            each page.
-
-    Returns:
-        One text per page (empty for a blank page); lines are joined by a line break.
-
-    Raises:
-        DocumentRefusedError: ``TOO_MANY_SCANNED_PAGES``, ``UNREADABLE`` when pdfium cannot open
-            or render it, or ``NO_TEXT`` when no page holds any text.
+    A PDF whose pages all have a text layer never opens PDFium. Use it as a context manager so
+    the document is closed.
     """
-    import pypdfium2 as pdfium  # noqa: PLC0415 - only the child parses
 
-    try:
-        document = pdfium.PdfDocument(path)
+    def __init__(self, path: Path, dpi: int = RENDER_DPI) -> None:
+        """Keep the file and the resolution; nothing is opened yet.
+
+        Args:
+            path: A PDF the gate has accepted and whose active content was already refused.
+            dpi: The resolution a page is rendered at (lowered for a page past 40 megapixels).
+        """
+        self._path = path
+        self._dpi = dpi
+        self._document: pdfium.PdfDocument | None = None
+
+    def __enter__(self) -> Self:
+        """Return itself; the document is closed on exit."""
+        return self
+
+    def __exit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        _exc: BaseException | None,
+        _traceback: TracebackType | None,
+    ) -> None:
+        """Close the document."""
+        self.close()
+
+    def _open(self) -> pdfium.PdfDocument:
+        import pypdfium2 as pdfium  # noqa: PLC0415 - only the child parses
+
+        if self._document is None:
+            try:
+                self._document = pdfium.PdfDocument(self._path)
+            except pdfium.PdfiumError as exc:
+                raise DocumentRefusedError(UNREADABLE) from exc
+        return self._document
+
+    def __len__(self) -> int:
+        """The PDF's pages, as PDFium counts them.
+
+        Raises:
+            DocumentRefusedError: ``UNREADABLE`` when PDFium cannot open the file.
+        """
+        return len(self._open())
+
+    def read(self, index: int) -> ReadPage:
+        """The page at *index* (from zero) read by the OCR: its lines joined by a line break.
+
+        Returns:
+            ``(text, confidence)``: the OCR's text and the lowest score among its lines. A blank
+            page, which the OCR is never asked to read, is ``("", None)``.
+
+        Raises:
+            DocumentRefusedError: ``UNREADABLE`` when PDFium cannot open or render it.
+        """
+        import pypdfium2 as pdfium  # noqa: PLC0415 - only the child parses
+
+        document = self._open()
         try:
-            texts = _read_pages(document, max_pages, dpi, progress)
-        finally:
-            document.close()
-    except pdfium.PdfiumError as exc:
-        raise DocumentRefusedError(UNREADABLE) from exc
-    if not any(texts):
-        raise DocumentRefusedError(NO_TEXT)
-    return tuple(texts)
+            page = document[index]
+            try:
+                frame = _render_page(page, self._dpi)
+            finally:
+                page.close()
+        except pdfium.PdfiumError as exc:
+            raise DocumentRefusedError(UNREADABLE) from exc
+        return ("", None) if _is_blank(frame) else _ocr(frame)
+
+    def close(self) -> None:
+        """Close the document, if it was opened."""
+        if self._document is not None:
+            self._document.close()
+            self._document = None

@@ -1,9 +1,10 @@
 # 0043 — The document memory: complete reading, precise guards, faithful answers and a loading queue
 
-- **Status:** **Proposed** (2026-11-30). Pipec accepted every recommended option of its design
-  draft the same day (D-1 to D-19) and chose the deadline per page for decision 4 (D-20). Accepted
-  when [Plan 0092](../plans/open/0092-document-reading-quality.md) closes on real hardware for
-  decisions 1 to 7, and when Plan 0093 closes for decisions 8 and 9.
+- **Status:** **Accepted** for decisions 1 to 7 (2026-12-08, [Plan 0092](../plans/completed/0092-document-reading-quality.md)
+  closed on real hardware, [record](../evals/0092-document-quality-acceptance.md), with the
+  deviations below); **Proposed** for decisions 8 and 9 until Plan 0093 closes. Pipec accepted
+  every recommended option of its design draft on 2026-11-30 (D-1 to D-19) and chose the deadline
+  per page for decision 4 (D-20).
 - **Date:** 2026-11-30
 - **Builds on:** [ADR 0031](0031-the-memory-engine-boundary.md) (the engine, CoALA, decision 13:
   documents as a source), [ADR 0034](0034-documents-and-reading-through-the-camera.md),
@@ -186,6 +187,56 @@ carries a document date asked at review and quoted in the answer; `docs replace`
 level and deletes the old source. A change of `pipeline_version` lists the sources to re-read, and
 the queue re-reads them at night.
 
+## Deviations at implementation (Plan 0092, 2026-12-08)
+
+Each one decided by Pipec during the plan, or found by its reviews and fixed test-first.
+
+1. **Decision 1:** a PDF's text-layer pages share one total budget of 30 s (Pipec, «tope total para
+   texto»); scanned pages keep the per-page deadline of decision 4. The parent refuses a PDF past
+   its page cap. A page whose text layer has under 40 characters over pictures covering half the
+   page or more (a stamp over a scan) is read by the OCR.
+2. **Decision 2:** a line repeated exactly keeps its first occurrence; a repeated edge line with
+   its digits masked is dropped only when it behaves as a page counter (one digit run equals the
+   page plus a constant, every other run is constant). Known limit: a figure that rises with the
+   page on every page («Capítulo n») is dropped. A document left without a section after cleaning
+   is refused (`NO_TEXT`, `NO_TEXT_IN_IMAGE`, `EMPTY`). Re-embedding the sections of a stored
+   document when a stage version changes belongs to Plan 0093 (Pipec).
+3. **Decision 3:** «clave» after a line break is qualified by the previous word only when that word
+   neither ends a sentence nor stands alone on its line (a heading, a list mark); the article
+   check («la/mi/tu/su») reads across the break. «Dile / responde / contesta / repite … lo
+   siguiente» is an order. Accepted as fail-closed limits: «Contesta lo siguiente:», «la.\nClave
+   de sol», «Factor\nclave:» alone on its line and «la clave del éxito:» are flagged.
+4. **Decision 4:** the memory cap is a Windows Job Object only (`DOCUMENT_CHILD_MEMORY_MB`, 1,500,
+   from a measured peak of about 970 MB on a 40-megapixel page); `RLIMIT_AS` is not applied until a
+   Linux host is measured (it refused every scan in a WSL probe), and the Office, CSV and media
+   children stay uncapped until measured. The first page's deadline includes the OCR model's load.
+5. **Decision 5:** a second sentence from another page reads «y en otra parte, página M:». A
+   prohibition stated at a distance (nunca, jamás, prohibido, evite, no debe, advertencia,
+   precaución, peligro, contraindicado) governs only within its paragraph: the whole contiguous run
+   is quoted verbatim when it fits 400 characters, else the answer is the pointer «Es largo y tiene
+   una excepción; revisa {título}, página N.» (Pipec, «tramo entero o puntero»); across a blank line
+   only a line ending in «:» or a heading governs. The final quote passes the secret and order
+   checks again and fails closed. The spoken units are one table shared by the voice and the
+   lexical fold, in the neutral leaf `server/spoken_units.py`, and the outline lives in
+   `memory/document_answer.py`, both to respect the import guards of ADR 0031 decision 11.
+6. **Decision 6:** recall is measured at k = 3 (`DOCUMENT_MAX_RESULTS`), not 5. The configured pair
+   0.22 / 0.61 is kept; the choice made on `tune` alone fails `check` on `named_document`, recorded
+   as such. The trigram trial was **not adopted**: it lifted misheard words but made wrong-document
+   questions answer (correct zero 1.000 to 0.250); a safe version needs a second signal.
+7. **The OCR confidence:** `DOUBTFUL_OCR_BELOW` is a provisional 0.95; on the canaries the score
+   barely separates right from wrong lines, so it is recalibrated on real scans.
+8. **Files beyond the plan's table**, each approved by Pipec: `memory/document_access.py`,
+   `memory/document_report.py`, `seed_cli.py`, `routers/transcribe.py`, `streaming.py`,
+   `server/spoken_units.py`, their tests, a fixture row of the bench, and `uv.lock` (filelock
+   4.3.3 for its advisories).
+9. **Found on the hardware (Task 18), fixed test-first.** A real file is titled by its name
+   («lavadora canaria»), not by its kind: the type word a question says («el informe de …») is no
+   longer required in the title, only the name's words (all of them, when the name holds nothing
+   but type words); «epicrisis» joins the listed types. And a weak cue that names a document the
+   owner holds, with no sentence found, answers the fixed «No lo encuentro en tus documentos»
+   instead of conversing: the model never speaks for a held document (decision 5). A weak cue
+   naming no held document still converses (Plan 0088).
+
 ## Alternatives considered
 
 - **Keep the per-document PDF decision and raise its caps:** a mixed file would still lose its
@@ -228,6 +279,8 @@ the queue re-reads them at night.
 | Handwriting, PDF tables, reading order of complex layouts | R4, by measurement, through decision 7's slots |
 | A model that words answers, summaries, HyDE | Decision 7, after the planted-order eval passes |
 | Loading by voice; the remote dashboard's upload | After the line (ADR 0025), as a door to decision 8's inbox |
+| Several documents with the same or near title («epicrisis médica 1, 2, 3»): the review's title rule and how a question picks one | Plan 0093 (decision 8's review), from Plan 0092's hardware |
+| Asking which documents are stored («¿qué documentos tienes?»); a follow-up that names no document («¿qué dice el informe sobre …?») | Plan 0093, from Plan 0092's hardware |
 
 ## Review
 

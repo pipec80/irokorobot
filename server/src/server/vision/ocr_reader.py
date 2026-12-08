@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import logging
+import math
 import re
 import time
 from typing import Any, Final
@@ -26,7 +27,7 @@ from server.request_context import run_in_executor_with_context
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["decode_frame", "ocr_lines", "ocr_read_text"]
+__all__ = ["decode_frame", "ocr_lines", "ocr_page", "ocr_read_text", "ocr_scored_lines"]
 
 # The multilingual model can return characters of another script (CJK, Hangul, kana) on a smudge;
 # Piper would read them as noise.
@@ -58,13 +59,34 @@ def _load_engine() -> Any:  # noqa: ANN401 - rapidocr ships no type hints
     return RapidOCR()
 
 
-def _read_lines(frame: np.ndarray) -> list[str]:
-    """Run the engine on *frame* in the executor's thread; the lines in reading order."""
+def _run_engine(frame: np.ndarray) -> Any:  # noqa: ANN401 - rapidocr's result has no type hints
+    """Run the engine on *frame*, loading it on the first read."""
     global _engine  # noqa: PLW0603
     if _engine is None:
         _engine = _load_engine()
-    result = _engine(frame)
-    return [str(text) for text in (result.txts or ())]
+    return _engine(frame)
+
+
+def _read_lines(frame: np.ndarray) -> list[str]:
+    """Run the engine on *frame* in the executor's thread; the lines in reading order."""
+    return [str(text) for text in (_run_engine(frame).txts or ())]
+
+
+def _read_scored_lines(frame: np.ndarray) -> list[tuple[str, float]]:
+    """Run the engine on *frame*; each line in reading order with the engine's score for it."""
+    result = _run_engine(frame)
+    pairs = zip(result.txts or (), result.scores or (), strict=True)
+    return [(str(text), float(score)) for text, score in pairs]
+
+
+def _clean(line: str) -> str:
+    """*line* without characters of another script and with its whitespace collapsed."""
+    return " ".join(_OTHER_SCRIPT.sub("", line).split())
+
+
+def _in_unit_range(score: float) -> float:
+    """*score* held to 0..1 (a NaN is 0): a confidence the stored sections can always carry."""
+    return 0.0 if math.isnan(score) else min(max(score, 0.0), 1.0)
 
 
 def ocr_lines(frame: np.ndarray) -> list[str]:
@@ -80,8 +102,40 @@ def ocr_lines(frame: np.ndarray) -> list[str]:
     Returns:
         The lines in reading order, without characters of another script, whitespace collapsed.
     """
-    kept = (" ".join(_OTHER_SCRIPT.sub("", line).split()) for line in _read_lines(frame))
+    kept = (_clean(line) for line in _read_lines(frame))
     return [line for line in kept if line]
+
+
+def ocr_scored_lines(frame: np.ndarray) -> list[tuple[str, float]]:
+    """Read *frame* like ``ocr_lines``, each kept line with the engine's score for it (0 to 1).
+
+    Same blocking, in-memory reading and the same cleaning as ``ocr_lines``; a line that cleaning
+    empties is dropped with its score. A score outside 0..1 is held to that range.
+
+    Args:
+        frame: A BGR frame (``decode_frame`` or ``cv2.imdecode``), read unchanged.
+
+    Returns:
+        ``(line, score)`` in reading order.
+    """
+    cleaned = ((_clean(line), score) for line, score in _read_scored_lines(frame))
+    return [(line, _in_unit_range(score)) for line, score in cleaned if line]
+
+
+def ocr_page(frame: np.ndarray) -> tuple[str, float | None]:
+    """Read *frame* as one page: its lines joined by line breaks and its lowest line score.
+
+    Args:
+        frame: A BGR frame (``decode_frame`` or ``cv2.imdecode``), read unchanged.
+
+    Returns:
+        ``(text, confidence)``: the lowest score among the kept lines, or ``("", None)`` when the
+        OCR kept no line.
+    """
+    lines = ocr_scored_lines(frame)
+    if not lines:
+        return "", None
+    return "\n".join(line for line, _score in lines), min(score for _line, score in lines)
 
 
 async def ocr_read_text(image: bytes) -> str:

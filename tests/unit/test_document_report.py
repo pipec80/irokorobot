@@ -1,0 +1,499 @@
+"""The ingestion report and the dropped section (Plan 0092 Task 11, ADR 0043 decision 3, D-13).
+
+The report holds counts and seconds, never a text; a section the secret detector flags is dropped
+and every other one is kept. Canary text only, built directly: no file and no OCR. The IBAN is a
+documentation sample, not an account.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+import time
+
+import pytest
+from server.memory.document_clean import clean_document
+from server.memory.document_extract import (
+    DOUBTFUL_OCR_BELOW,
+    DocumentRefusedError,
+    ExtractedText,
+)
+from server.memory.document_gate import EMPTY, NO_TEXT, NO_TEXT_IN_IMAGE
+from server.memory.document_report import (
+    HOLDS_A_CODE,
+    IngestionReport,
+    prepare_document,
+    report_lines,
+)
+
+pytestmark = pytest.mark.unit
+
+_IBAN = "DE89 3704 0044 0532 0130 00"
+_DOUBTFUL = 0.30
+_SURE = 1.0
+
+
+_BASE = IngestionReport(
+    has_pages=True,
+    pages_text_layer=0,
+    pages_ocr=0,
+    pages_empty=0,
+    pages_doubtful=0,
+    repeated_lines=0,
+    sections_dropped=0,
+    seconds=1.0,
+)
+
+
+def test_the_pages_are_counted_by_how_they_were_read() -> None:
+    text = ExtractedText(
+        format="pdf",
+        pages=("zztexto uno", "", "zzescaneo dudoso", "zzescaneo claro", "zztexto dos"),
+        confidences=(None, None, _DOUBTFUL, _SURE, None),
+    )
+
+    _sections, report = prepare_document(text, started_at=time.monotonic())
+
+    assert (report.pages_text_layer, report.pages_ocr, report.pages_empty) == (2, 2, 1)
+    assert report.pages_doubtful == 1
+
+
+def test_a_score_exactly_at_the_threshold_is_not_doubtful() -> None:
+    text = ExtractedText(
+        format="pdf", pages=("zzuno", "zzdos"), confidences=(DOUBTFUL_OCR_BELOW, _DOUBTFUL)
+    )
+
+    _sections, report = prepare_document(text, started_at=time.monotonic())
+
+    assert report.pages_ocr == 2
+    assert report.pages_doubtful == 1
+
+
+def test_the_repeated_lines_removed_are_the_cleaners_count() -> None:
+    pages = tuple(
+        f"Clínica Canario · Manual\nzzcapitulo {word} del filtro.\nPágina {n} de 4"
+        for n, word in enumerate(("alfa", "beta", "gamma", "delta"), start=1)
+    )
+    text = ExtractedText(format="pdf", pages=pages)
+
+    _sections, report = prepare_document(text, started_at=time.monotonic())
+
+    # The exact header keeps its first page (3 later ones go), the four page footers all go.
+    assert clean_document(text).dropped_lines == 3 + 4
+    assert report.repeated_lines == 3 + 4
+
+
+def test_a_page_the_cleaning_leaves_empty_is_counted_as_empty() -> None:
+    page = "Receta médica\nPaciente: Canario Uno\nAmoxicilina 500 mg c/8 h por 7 días."
+    text = ExtractedText(format="pdf", pages=(page, page, page))
+
+    sections, report = prepare_document(text, started_at=time.monotonic())
+
+    assert {s.page_from for s in sections} == {1}
+    assert (report.pages_text_layer, report.pages_ocr, report.pages_empty) == (1, 0, 2)
+    assert "Páginas: 1 con texto, 0 leídas por OCR, 2 vacías, 0 dudosas." in report_lines(report)
+
+
+@pytest.mark.parametrize(
+    "fmt, reason", [("pdf", NO_TEXT), ("image", NO_TEXT_IN_IMAGE), ("txt", EMPTY)]
+)
+def test_a_document_with_no_section_left_is_refused_as_a_document_with_no_text(
+    fmt: str, reason: str
+) -> None:
+    text = ExtractedText(format=fmt, pages=("  \n", ""))  # type: ignore[arg-type]  # parametrized
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        prepare_document(text, started_at=time.monotonic())
+
+    assert raised.value.reason == reason
+
+
+def test_a_flagged_section_is_dropped_and_the_others_kept_in_order() -> None:
+    pages = (
+        "zzprimera hoja del manual canario.",
+        f"Para pagar usa la cuenta {_IBAN} del canario.",
+        "zztercera hoja del manual canario.",
+    )
+    text = ExtractedText(format="pdf", pages=pages)
+
+    sections, report = prepare_document(text, started_at=time.monotonic())
+
+    assert report.sections_dropped == 1
+    assert [s.page_from for s in sections] == [1, 3]
+    assert [s.position for s in sections] == [0, 1]
+    assert all("DE89" not in s.body for s in sections)
+
+
+_SPLIT = "La clave del wifi es\n\nZorro4821 y nada más.\n\nzzreceta tibia.\n\nzzhorno a doscientos grados."
+_THREE_WAY = (
+    "zzreceta tibia.\n\nla clave\n\ndel\n\nwifi es Zorro4821\n\nzzhorno a doscientos grados."
+)
+
+
+def test_a_secret_split_across_two_sections_drops_both() -> None:
+    text = ExtractedText(format="txt", pages=(_SPLIT,))
+
+    sections, report = prepare_document(text, started_at=time.monotonic())
+
+    assert [s.body for s in sections] == ["zzreceta tibia.", "zzhorno a doscientos grados."]
+    assert [s.position for s in sections] == [0, 1]
+    assert report.sections_dropped == 2
+    assert "Quité 2 secciones porque tenían una clave o un código." in report_lines(report)
+
+
+def test_a_secret_only_the_whole_text_shows_refuses_the_document() -> None:
+    """Three sections of a few words: no section and no boundary window holds the whole shape."""
+    text = ExtractedText(format="txt", pages=(_THREE_WAY,))
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        prepare_document(text, started_at=time.monotonic())
+
+    assert raised.value.reason == HOLDS_A_CODE
+
+
+def test_a_document_with_nothing_left_after_the_drop_is_refused() -> None:
+    text = ExtractedText(format="txt", pages=("La clave del wifi: zorro4821.",))
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        prepare_document(text, started_at=time.monotonic())
+
+    assert raised.value.reason == HOLDS_A_CODE
+
+
+_CODE_HEADING = "# Clave del wifi: Zorro4821"
+
+
+def test_a_code_in_a_markdown_heading_drops_its_section() -> None:
+    text = ExtractedText(
+        format="md",
+        pages=(f"{_CODE_HEADING}\n\nzzreceta tibia del canario.\n\n# Horno\n\nzzhorno tibio.\n",),
+    )
+
+    sections, report = prepare_document(text, started_at=time.monotonic())
+
+    assert [s.body for s in sections] == ["zzhorno tibio."]
+    assert report.sections_dropped == 1
+    assert all("Zorro4821" not in s.heading for s in sections)
+
+
+def test_a_section_under_a_heading_that_holds_a_code_is_dropped_too() -> None:
+    """A deeper heading carries its parents in its path, so the code travels with it."""
+    text = ExtractedText(
+        format="md",
+        pages=(f"{_CODE_HEADING}\n\n## Horno\n\nzzhorno tibio.\n\n# Otro\n\nzzotro.",),
+    )
+
+    sections, report = prepare_document(text, started_at=time.monotonic())
+
+    assert [s.body for s in sections] == ["zzotro."]
+    assert report.sections_dropped == 1
+
+
+def test_a_code_in_a_word_heading_drops_its_section() -> None:
+    text = ExtractedText(
+        format="docx",
+        pages=("## Clave del wifi: Zorro4821\n\nzzparrafo uno.\n\n# Horno\n\nzzhorno tibio.",),
+    )
+
+    sections, report = prepare_document(text, started_at=time.monotonic())
+
+    assert [s.body for s in sections] == ["zzhorno tibio."]
+    assert report.sections_dropped == 1
+
+
+def test_a_heading_and_its_body_that_hold_the_code_together_are_dropped() -> None:
+    text = ExtractedText(
+        format="md",
+        pages=("# La clave del wifi es\n\nZorro4821 y nada.\n\n# Horno\n\nzzhorno tibio.",),
+    )
+
+    sections, report = prepare_document(text, started_at=time.monotonic())
+
+    assert [s.body for s in sections] == ["zzhorno tibio."]
+    assert report.sections_dropped == 1
+
+
+def test_a_heading_shared_by_several_sections_drops_all_of_them() -> None:
+    long_paragraph = "zzpalabra " * 70  # two of them cannot share one 1,200-character section
+    text = ExtractedText(
+        format="md",
+        pages=(
+            f"{_CODE_HEADING}\n\n{long_paragraph}\n\n{long_paragraph}\n\n# Horno\n\nzzhorno tibio.",
+        ),
+    )
+
+    sections, report = prepare_document(text, started_at=time.monotonic())
+
+    assert [s.body for s in sections] == ["zzhorno tibio."]
+    assert report.sections_dropped == 2
+
+
+@pytest.mark.parametrize("padding", range(1170, 1198))
+def test_an_iban_cut_between_two_sections_of_a_run_on_sentence_is_never_kept(
+    padding: int,
+) -> None:
+    """The cutter splits a sentence over 1,200 characters at a space, which can fall in the IBAN."""
+    run_on = ("zzpalabra " * 200)[:padding].rstrip() + f" {_IBAN} " + "zzcola " * 19 + "zzcola."
+    text = ExtractedText(format="txt", pages=(f"{run_on}\n\nzzhorno tibio.",))
+
+    sections, report = prepare_document(text, started_at=time.monotonic())
+
+    assert report.sections_dropped >= 1
+    assert "zzhorno tibio." in [s.body for s in sections]
+    kept = " ".join(s.body for s in sections)
+    assert not any(part in kept for part in ("DE89", "3704", "0044", "0532", "0130"))
+
+
+def test_a_second_secret_word_in_the_last_sentence_drops_the_value_that_starts_the_next_section() -> (
+    None
+):
+    """«Pin: 1234.» flags the section alone and ends a sentence; its closing sentence still names a
+    secret whose value is the next section's first word."""
+    text = ExtractedText(
+        format="txt",
+        pages=(
+            "Pin: 1234. La clave del wifi es la siguiente."
+            "\n\nZorro4821 y no la compartas.\n\nzzhorno tibio.",
+        ),
+    )
+
+    sections, report = prepare_document(text, started_at=time.monotonic())
+
+    assert [s.body for s in sections] == ["zzhorno tibio."]
+    assert report.sections_dropped == 2
+
+
+def test_the_same_holds_across_a_pdf_page_boundary() -> None:
+    text = ExtractedText(
+        format="pdf",
+        pages=(
+            "zzintro. Pin: 1234. La clave del wifi es la siguiente.",
+            "Zorro4821 y no la compartas. zzresto de la hoja.",
+            "zzhoja limpia del manual canario.",
+        ),
+    )
+
+    sections, report = prepare_document(text, started_at=time.monotonic())
+
+    assert [s.body for s in sections] == ["zzhoja limpia del manual canario."]
+    assert report.sections_dropped == 2
+
+
+def test_a_label_that_ends_the_previous_section_goes_with_the_flagged_one_that_follows() -> None:
+    """The mirror: the section after holds a code alone, and its first sentence is the value."""
+    text = ExtractedText(
+        format="txt",
+        pages=(
+            "zzintro. La clave del wifi es la siguiente."
+            "\n\nZorro4821. Pin: 5678 y nada más.\n\nzzhorno tibio.",
+        ),
+    )
+
+    sections, report = prepare_document(text, started_at=time.monotonic())
+
+    assert [s.body for s in sections] == ["zzhorno tibio."]
+    assert report.sections_dropped == 2
+
+
+_TWO_CODES = "La clave del wifi es Gato1234 y la clave del router es la siguiente."
+
+
+def test_an_edge_sentence_with_its_own_code_and_a_second_secret_word_drops_the_next_value() -> None:
+    text = ExtractedText(
+        format="txt", pages=(f"{_TWO_CODES}\n\nZorro4821 y nada.\n\nzzhorno tibio.",)
+    )
+
+    sections, report = prepare_document(text, started_at=time.monotonic())
+
+    assert [s.body for s in sections] == ["zzhorno tibio."]
+    assert report.sections_dropped == 2
+
+
+def test_the_same_edge_across_a_pdf_page_boundary_drops_the_next_value() -> None:
+    text = ExtractedText(
+        format="pdf",
+        pages=(_TWO_CODES, "Zorro4821 y nada.", "zzhoja limpia del manual canario."),
+    )
+
+    sections, report = prepare_document(text, started_at=time.monotonic())
+
+    assert [s.body for s in sections] == ["zzhoja limpia del manual canario."]
+    assert report.sections_dropped == 2
+
+
+@pytest.mark.parametrize(
+    "flagged, neighbour",
+    [
+        (_TWO_CODES, "zzhorno tibio a doscientos grados."),
+        ("Cuenta DE89 3704 0044 0532 0130 00 del canario.", "Dosis 1200 mg cada ocho horas."),
+        ("Pin: 1234.", "Paso 2: gire 4500 veces."),
+    ],
+)
+def test_a_neighbour_that_carries_no_part_of_the_code_is_kept(flagged: str, neighbour: str) -> None:
+    text = ExtractedText(format="txt", pages=(f"{flagged}\n\n{neighbour}",))
+
+    sections, report = prepare_document(text, started_at=time.monotonic())
+
+    assert [s.body for s in sections] == [neighbour]
+    assert report.sections_dropped == 1
+
+
+def test_a_value_under_a_deeper_heading_is_dropped_though_the_heading_path_lengthens_the_window() -> (
+    None
+):
+    """The parent title in the neighbour's view pushes the value past the detector's eight words."""
+    text = ExtractedText(
+        format="md",
+        pages=(
+            "# Notas\n\nPin: 1234. La clave del wifi es la siguiente.\n\n"
+            "## Router\n\nZorro4821 y nada.\n\n## Horno\n\nzzhorno tibio.",
+        ),
+    )
+
+    sections, report = prepare_document(text, started_at=time.monotonic())
+
+    assert [s.body for s in sections] == ["zzhorno tibio."]
+    assert report.sections_dropped == 2
+
+
+def test_a_raw_page_none_of_whose_sections_was_dropped_still_refuses_a_pdf() -> None:
+    """Five pages carry a running «Clave de acceso:» label the cleaner removes, a sixth holds an
+    IBAN: dropping the sixth must not switch off the check of the other five."""
+    values = ("Zorro4821", "Lince7733", "Puma1290", "Oso5521", "Gato3388")
+    pages = tuple(
+        f"Clave de acceso:\n{value}\nzzhoja {letter} del canario.\nzzfin {letter}."
+        for value, letter in zip(values, "abcde", strict=True)
+    )
+    text = ExtractedText(
+        format="pdf", pages=(*pages, f"Cuenta {_IBAN} zzhoja f del canario.\nzzfin f.")
+    )
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        prepare_document(text, started_at=time.monotonic())
+
+    assert raised.value.reason == HOLDS_A_CODE
+
+
+def test_a_flagged_section_cut_without_punctuation_drops_its_neighbour() -> None:
+    text = ExtractedText(
+        format="txt",
+        pages=("Pin: 1234 y más texto sin punto\n\nzzvecino tibio.\n\nzzhorno tibio.",),
+    )
+
+    sections, report = prepare_document(text, started_at=time.monotonic())
+
+    assert [s.body for s in sections] == ["zzhorno tibio."]
+    assert report.sections_dropped == 2
+
+
+def test_a_flagged_section_that_closes_a_clean_sentence_keeps_its_neighbour() -> None:
+    text = ExtractedText(
+        format="txt", pages=("Pin: 1234. zzfin tibio.\n\nzzvecino tibio.\n\nzzhorno tibio.",)
+    )
+
+    sections, report = prepare_document(text, started_at=time.monotonic())
+
+    assert [s.body for s in sections] == ["zzvecino tibio.", "zzhorno tibio."]
+    assert report.sections_dropped == 1
+
+
+def test_a_label_the_cleaner_removed_still_refuses_the_document_when_nothing_was_dropped() -> None:
+    values = ("Zorro4821", "Lince7733", "Puma1290", "Oso5521", "Gato3388")
+    letters = "abcde"
+    pages = tuple(
+        f"Clave de acceso:\n{value}\nzzhoja {letter} del canario.\nzzfin {letter}."
+        for value, letter in zip(values, letters, strict=True)
+    )
+    text = ExtractedText(format="pdf", pages=pages)
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        prepare_document(text, started_at=time.monotonic())
+
+    assert raised.value.reason == HOLDS_A_CODE
+
+
+def test_a_document_without_a_code_drops_nothing() -> None:
+    text = ExtractedText(format="txt", pages=("zzreceta canaria.\n\nzzhorno tibio.",))
+
+    sections, report = prepare_document(text, started_at=time.monotonic())
+
+    assert len(sections) >= 1
+    assert report.sections_dropped == 0
+
+
+def test_the_time_runs_from_the_start_it_was_given() -> None:
+    text = ExtractedText(format="txt", pages=("zzreceta canaria.",))
+
+    _sections, report = prepare_document(text, started_at=time.monotonic() - 12.0)
+
+    assert 12.0 <= report.seconds < 60.0
+
+
+def test_only_a_paged_format_counts_pages() -> None:
+    word = ExtractedText(format="docx", pages=("zzparrafo uno.", "zzparrafo dos."))
+    scan = ExtractedText(format="pdf", pages=("zzhoja",), confidences=(_SURE,))
+    photo = ExtractedText(format="image", pages=("zzfoto",), confidences=(_SURE,))
+
+    assert prepare_document(word, started_at=time.monotonic())[1].has_pages is False
+    assert prepare_document(scan, started_at=time.monotonic())[1].has_pages is True
+    assert prepare_document(photo, started_at=time.monotonic())[1].has_pages is True
+
+
+def test_the_report_lines_are_closed_phrases_in_tuteo() -> None:
+    lines = report_lines(
+        replace(
+            _BASE,
+            pages_text_layer=100,
+            pages_ocr=48,
+            pages_empty=2,
+            pages_doubtful=5,
+            repeated_lines=300,
+            sections_dropped=1,
+            seconds=61.4,
+        )
+    )
+
+    assert lines == [
+        "Páginas: 100 con texto, 48 leídas por OCR, 2 vacías, 5 dudosas.",
+        "Líneas repetidas quitadas: 300.",
+        "Quité 1 sección porque tenía una clave o un código.",
+        "Lectura: 61 s.",
+    ]
+
+
+def test_several_dropped_sections_use_the_plural_and_none_says_so() -> None:
+    plural = report_lines(replace(_BASE, sections_dropped=3))
+    none = report_lines(replace(_BASE, sections_dropped=0))
+
+    assert "Quité 3 secciones porque tenían una clave o un código." in plural
+    assert "No quité ninguna sección." in none
+
+
+def test_the_pages_line_agrees_in_number() -> None:
+    one = report_lines(replace(_BASE, pages_ocr=1, pages_empty=1, pages_doubtful=1))
+    none = report_lines(replace(_BASE))
+    many = report_lines(replace(_BASE, pages_ocr=2, pages_empty=3, pages_doubtful=4))
+
+    assert "Páginas: 0 con texto, 1 leída por OCR, 1 vacía, 1 dudosa." in one
+    assert "Páginas: 0 con texto, 0 leídas por OCR, 0 vacías, 0 dudosas." in none
+    assert "Páginas: 0 con texto, 2 leídas por OCR, 3 vacías, 4 dudosas." in many
+
+
+def test_a_format_without_pages_has_no_pages_line() -> None:
+    lines = report_lines(replace(_BASE, has_pages=False))
+
+    assert not any(line.startswith("Páginas") for line in lines)
+
+
+def test_the_report_never_carries_a_text() -> None:
+    pages = (
+        f"zzsecretoa hoja con la cuenta {_IBAN}.",
+        f"zzsecretob hoja con la cuenta {_IBAN}.",
+        "zzlimpia hoja del manual canario.",
+    )
+    text = ExtractedText(format="pdf", pages=pages)
+
+    _sections, report = prepare_document(text, started_at=time.monotonic())
+    shown = "\n".join(report_lines(report)) + repr(report)
+
+    assert "zzsecreto" not in shown
+    assert "DE89" not in shown
