@@ -491,6 +491,18 @@ async def test_a_framed_type_and_name_that_no_title_holds_finds_no_scope(owner: 
     assert not found.scope_found
 
 
+async def test_a_title_without_the_type_word_is_still_the_named_document(owner: int) -> None:
+    """Plan 0092 Task 18 (hardware): a real file is titled by its name («lavadora canaria»), not
+    «manual de …»; the type a question says is not required in the title, its name words are."""
+    (washer,) = await _document(owner, "Lavadora canaria", [("zzfiltro: gírelo", 0.10)])
+    await _document(owner, "Receta del pan", [("zzfiltro de la harina", 0.10)])
+
+    found = await _search(owner, "¿Qué dice el manual de la lavadora canaria sobre el zzfiltro?")
+
+    assert found.scope_found
+    assert [hit.section.id for hit in found.hits] == [washer]
+
+
 async def test_at_most_two_hits_per_page(owner: int) -> None:
     """ADR 0043 decision 5: a page never crowds out the rest with three of its sections."""
     ids = await _document(
@@ -627,6 +639,28 @@ async def test_the_outline_prefers_the_title_with_the_fewest_extra_words(owner: 
     outline = await _outline(owner, _ASK)
 
     assert outline.title == "Manual de la lavadora"
+    assert [entry.heading for entry in outline.entries] == ["Pedido"]
+
+
+async def test_the_outline_finds_a_title_without_the_type_word(owner: int) -> None:
+    """Plan 0092 Task 18 (hardware): «¿qué temas trae el informe de canario dos?» outlines the
+    file titled «Canario dos»; the type word is not required in the title."""
+    await _document(owner, "Canario dos", [("Uno", None)], headings=["Pedido"])
+
+    outline = await _outline(owner, "¿Qué temas trae el informe de canario dos?")
+
+    assert outline.scope_found
+    assert [entry.heading for entry in outline.entries] == ["Pedido"]
+
+
+async def test_a_name_made_only_of_type_words_keeps_them_in_the_title_match(owner: int) -> None:
+    """With nothing left after the type words, every named word stays required: «el informe de
+    la receta» is the title holding both, never the shortest title of all."""
+    await _document(owner, "Receta del pan", [("Uno", None)], headings=["Ajeno"])
+    await _document(owner, "Informe de la receta", [("Dos", None)], headings=["Pedido"])
+
+    outline = await _outline(owner, "¿Qué temas trae el informe de la receta?")
+
     assert [entry.heading for entry in outline.entries] == ["Pedido"]
 
 

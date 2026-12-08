@@ -42,6 +42,8 @@ DOCUMENT_TYPES: Final = (
     "nota",
     "folleto",
     "papel",
+    # A real session asked about «la epicrisis» of a stored file (Plan 0092 Task 18).
+    "epicrisis",
 )
 _TYPES: Final = "|".join(DOCUMENT_TYPES)
 _COLLECTION: Final = r"mis (?:documentos|papeles)"

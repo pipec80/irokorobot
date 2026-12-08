@@ -1,7 +1,9 @@
 """The document search: first the document by its title, then its sections (Plan 0088 D-12).
 
-The content words of the cue's «{tipo} {nombre}» must all be in a readable title (folded, with or
-without one final «s»); the sources that hold them are the scope, and a cue that names none
+The content words of the cue's «{nombre}» must all be in a readable title (folded, with or
+without one final «s»); the «{tipo}» word is not required, since a real file is titled by its
+name, not by its kind (Plan 0092 Task 18), unless the name holds nothing else. The sources that
+hold them are the scope, and a cue that names none
 («según mis documentos») searches every readable source. Inside the scope the pipeline of recall
 runs (ADR 0040 decision 1): the two rankings (FTS5 and the KNN, both filtered by owner, level and
 source inside the query) → every candidate read through the delivery filter → the distance of
@@ -16,6 +18,7 @@ from dataclasses import dataclass
 import logging
 from typing import TYPE_CHECKING, Final
 
+from server.cognition.document_cues import DOCUMENT_TYPES
 from server.cognition.recall_cues import content_words
 from server.llm_transport import ollama_embed
 from server.memory.document_language import Language, detect_language
@@ -133,11 +136,21 @@ def production_document_gate() -> Gate:
     )
 
 
+def _title_words(cue: DocumentCue) -> frozenset[str]:
+    """The named words a title must hold: the name's, the type words left out.
+
+    «¿Qué temas trae el informe de epicrisis posta?» finds the file titled «epicrisis posta».
+    A name made only of type words («el informe de la receta») keeps them all.
+    """
+    named = frozenset(cue.named)
+    return (named - frozenset(DOCUMENT_TYPES)) or named
+
+
 async def _sources_named(
     owner: int, cue: DocumentCue, levels: frozenset[DocumentLevel]
 ) -> list[int]:
-    """The readable sources whose title holds every named word."""
-    named = frozenset(cue.named)
+    """The readable sources whose title holds every named word but the type's."""
+    named = _title_words(cue)
     return [
         source_id
         for source_id, title in await readable_titles(owner_entity_id=owner, levels=levels)
@@ -167,7 +180,7 @@ async def outline_document(
     Raises:
         aiosqlite.Error: If the database fails; the caller answers that it does not find it.
     """
-    named = frozenset(cue.named)
+    named = _title_words(cue)
     titles = await readable_titles(owner_entity_id=owner_entity_id, levels=levels)
     holding = [
         (len(normalize_spanish(title).split()), source_id, title)

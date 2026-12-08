@@ -197,6 +197,30 @@ def test_the_framing_phrase_still_extracts_the_type_and_name(
     assert (cue.named, cue.query, cue.specific) == (named, query, specific)
 
 
+@pytest.mark.parametrize(
+    "message, outline, named",
+    [
+        (
+            "¿Qué temas trae la epicrisis de la clínica canaria?",
+            True,
+            ("epicrisis", "clinica", "canaria"),
+        ),
+        (
+            "¿Qué dice la epicrisis de la clínica canaria sobre el reposo?",
+            False,
+            ("epicrisis", "clinica", "canaria"),
+        ),
+    ],
+)
+def test_an_epicrisis_is_a_listed_type(message: str, outline: bool, named: tuple[str, ...]) -> None:
+    """Plan 0092 Task 18 (hardware): the owner asked about «la epicrisis» of a stored file and
+    the cue did not fire, because «epicrisis» was no listed type."""
+    cue = classify_document_cue(message)
+
+    assert cue is not None
+    assert (cue.outline, cue.named) == (outline, named)
+
+
 def test_a_framed_name_with_no_listed_type_leaves_its_specific_words_to_the_title_match() -> None:
     # «audio» is no listed type: the cue names nothing, and «WhatsApp» (capitalized) stays a
     # specific word that the search matches against the stored titles (P3).
