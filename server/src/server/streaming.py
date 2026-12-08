@@ -23,7 +23,7 @@ from typing import Final
 import httpx
 
 from server import llm, llm_streaming, tts
-from server.cognition.response_plan import ResponsePlan, spoken_log_text
+from server.cognition.response_plan import ResponsePlan, spoken_log_text, spoken_text
 from server.conversation_log import log_spoken
 from server.exceptions import LLMError, TTSError
 from server.memory.candidate_dialogue import OfferPreparer
@@ -289,7 +289,8 @@ async def _speak_plan_and_close(  # the done event's fields
         identity_source: Carried on the terminal ``done`` event.
         spoken_before_ms: Synthesis already spent on this turn (a cue), added to ``tts_ms``.
     """
-    audio_base64, duration_ms = await tts.synthesize(plan.response)
+    # The voice speaks a document answer's units in words; the event's text stays as written.
+    audio_base64, duration_ms = await tts.synthesize(spoken_text(plan))
     log_spoken(plan.response if (marker := spoken_log_text(plan)) is None else marker)
     audio_event = StreamAudioEvent(
         text=plan.response, audio_base64=audio_base64, duration_ms=duration_ms

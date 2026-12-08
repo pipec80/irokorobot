@@ -23,11 +23,13 @@ _CANARY = ["Boleta qqluzqq", "Total a pagar: $12.345", "Vence: 15-12-2026"]
 @dataclass
 class _Result:
     txts: tuple[str, ...] | None
+    scores: tuple[float, ...] | None = None
 
 
 @dataclass
 class _FakeEngine:
     lines: list[str]
+    scores: list[float] | None = None
     seen: list[np.ndarray] = field(default_factory=list)
     error: Exception | None = None
 
@@ -35,7 +37,8 @@ class _FakeEngine:
         self.seen.append(image)
         if self.error is not None:
             raise self.error
-        return _Result(txts=tuple(self.lines))
+        scores = None if self.scores is None else tuple(self.scores)
+        return _Result(txts=tuple(self.lines), scores=scores)
 
 
 def _jpeg() -> bytes:
@@ -123,6 +126,50 @@ def test_ocr_lines_of_a_blank_frame_is_empty(engine: _FakeEngine) -> None:
     engine.lines = []
 
     assert ocr_reader.ocr_lines(np.zeros((8, 8, 3), dtype=np.uint8)) == []
+
+
+def test_scored_lines_keep_each_line_s_score_with_the_same_cleaning(engine: _FakeEngine) -> None:
+    """Plan 0092 Task 7: the score of a dropped line goes with it."""
+    engine.lines = ["CANARIO单车", "  ", "PAN,   TÉ", "单车", "  FÓSFOROS  "]
+    engine.scores = [0.91, 0.99, 0.85, 0.7, 0.6]
+
+    frame = np.full((48, 96, 3), 180, dtype=np.uint8)
+    scored = ocr_reader.ocr_scored_lines(frame)
+
+    assert scored == [("CANARIO", 0.91), ("PAN, TÉ", 0.85), ("FÓSFOROS", 0.6)]
+    assert [text for text, _score in scored] == ocr_reader.ocr_lines(frame)
+    assert "ocr_scored_lines" in ocr_reader.__all__
+
+
+@pytest.mark.parametrize(
+    "raw, kept",
+    [(1.7, 1.0), (-0.2, 0.0), (float("nan"), 0.0), (0.5, 0.5)],
+)
+def test_a_score_outside_zero_to_one_is_held_to_the_range(
+    engine: _FakeEngine, raw: float, kept: float
+) -> None:
+    engine.lines = ["CANARIO"]
+    engine.scores = [raw]
+
+    assert ocr_reader.ocr_scored_lines(np.zeros((8, 8, 3), dtype=np.uint8)) == [("CANARIO", kept)]
+
+
+def test_a_page_is_its_lines_and_the_lowest_score_among_them(engine: _FakeEngine) -> None:
+    engine.lines = ["Boleta qqluzqq", "Total", "12.345"]
+    engine.scores = [0.97, 0.62, 0.88]
+
+    text, confidence = ocr_reader.ocr_page(np.zeros((8, 8, 3), dtype=np.uint8))
+
+    assert text == "Boleta qqluzqq\nTotal\n12.345"
+    assert confidence == 0.62
+    assert "ocr_page" in ocr_reader.__all__
+
+
+def test_a_page_with_no_line_has_no_confidence(engine: _FakeEngine) -> None:
+    engine.lines = ["单车"]
+    engine.scores = [0.9]
+
+    assert ocr_reader.ocr_page(np.zeros((8, 8, 3), dtype=np.uint8)) == ("", None)
 
 
 async def test_a_reading_logs_counts_never_the_text(

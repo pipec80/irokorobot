@@ -1,7 +1,9 @@
 """The document search: first the document by its title, then its sections (Plan 0088 D-12).
 
-The content words of the cue's «{tipo} {nombre}» must all be in a readable title (folded, with or
-without one final «s»); the sources that hold them are the scope, and a cue that names none
+The content words of the cue's «{nombre}» must all be in a readable title (folded, with or
+without one final «s»); the «{tipo}» word is not required, since a real file is titled by its
+name, not by its kind (Plan 0092 Task 18), unless the name holds nothing else. The sources that
+hold them are the scope, and a cue that names none
 («según mis documentos») searches every readable source. Inside the scope the pipeline of recall
 runs (ADR 0040 decision 1): the two rankings (FTS5 and the KNN, both filtered by owner, level and
 source inside the query) → every candidate read through the delivery filter → the distance of
@@ -11,17 +13,23 @@ its own thresholds, calibrated on the document bench (D-13). Nothing here logs a
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass
 import logging
 from typing import TYPE_CHECKING, Final
 
+from server.cognition.document_cues import DOCUMENT_TYPES
 from server.cognition.recall_cues import content_words
 from server.llm_transport import ollama_embed
+from server.memory.document_language import Language, detect_language
+from server.memory.document_lexical import fold_lexical, unit_keys
 from server.memory.document_store import (
     DocumentHit,
+    DocumentOutline,
     DocumentSearch,
     DocumentSection,
     count_sections_of_another_model,
+    outline_entries,
     readable_titles,
     section_distances_of,
     section_lexical_hits,
@@ -29,6 +37,7 @@ from server.memory.document_store import (
     sections_by_id,
 )
 from server.memory.retrieval import (
+    RRF_K,
     Gate,
     GateSignals,
     capped,
@@ -37,9 +46,10 @@ from server.memory.retrieval import (
     gate_near_or_named,
 )
 from server.settings import settings
+from server.text_keys import normalize_spanish
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Hashable, Mapping, Sequence
     from datetime import datetime
 
     import httpx
@@ -50,8 +60,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "DOCUMENT_MAX_HITS_PER_PAGE",
     "DOCUMENT_MAX_RESULTS",
     "DOCUMENT_VECTOR_K",
+    "outline_document",
     "production_document_gate",
     "search_documents",
 ]
@@ -59,6 +71,8 @@ __all__ = [
 #: Neighbours asked of the vector index, and sections returned at most.
 DOCUMENT_VECTOR_K: Final = 20
 DOCUMENT_MAX_RESULTS: Final = 3
+#: Hits of one page at most (ADR 0043 decision 5): a page never fills the answer on its own.
+DOCUMENT_MAX_HITS_PER_PAGE: Final = 2
 _MAX_TERMS: Final = 8
 
 
@@ -67,6 +81,51 @@ class _Scope:
     owner: int
     levels: frozenset[DocumentLevel]
     sources: Sequence[int] | None
+    #: The question's language, the tie-breaker among equal hits; ``None`` is no preference.
+    language: Language | None = None
+
+
+def _holds(section: DocumentSection, words: frozenset[str]) -> bool:
+    """Whether the section holds every specific word, as written or as its folded key.
+
+    «500 mg» in the question then reaches a section that says «500mg», and the other way round.
+    A word folds to a key of one or more words («500mg» to «500 mg»); a key of several words
+    must stand together in the folded text, so «250 mg … 500 ml» does not hold «500mg».
+
+    A word that the document's title holds is held too (ADR 0043 decision 5: «el audio de
+    WhatsApp del taller» names a title, not a sentence): the title or the body satisfies a word,
+    so a name in one title never hides the document whose body holds it, and a word that no
+    title and no body holds still excludes the section (a wrong document finds nothing).
+    """
+    text = f"{section.heading} {section.body}"
+    folded = fold_lexical(text)
+    tokens = normalize_spanish(folded).split()
+    return all(
+        covers(section.title, frozenset([word]))
+        or covers(text, frozenset([word]))
+        or _key_stands(tokens, folded, word)
+        for word in words
+    )
+
+
+def _key_stands(tokens: list[str], folded: str, word: str) -> bool:
+    """Whether the key of *word* is in the folded text, together when it has several words."""
+    key = fold_lexical(word).split()
+    if len(key) == 1:
+        return covers(folded, frozenset(key))
+    return any(tokens[start : start + len(key)] == key for start in range(len(tokens)))
+
+
+def _terms(query: str) -> tuple[str, ...]:
+    """The words the index is asked for: the question folded, its unit keys, then as written.
+
+    The stored text is folded («diez minutos» is «10 min»), so the folded question and the keys
+    of its long unit words reach it; the question as written still reaches what is not folded
+    (a heading, or a unit word with no number). The index query is an ``OR``, so more terms
+    only add candidates, which the gate then judges.
+    """
+    together = " ".join([fold_lexical(query), *unit_keys(query), query])
+    return content_words(together)[:_MAX_TERMS]
 
 
 def production_document_gate() -> Gate:
@@ -77,16 +136,71 @@ def production_document_gate() -> Gate:
     )
 
 
+def _title_words(cue: DocumentCue) -> frozenset[str]:
+    """The named words a title must hold: the name's, the type words left out.
+
+    «¿Qué temas trae el informe de epicrisis posta?» finds the file titled «epicrisis posta».
+    A name made only of type words («el informe de la receta») keeps them all.
+    """
+    named = frozenset(cue.named)
+    return (named - frozenset(DOCUMENT_TYPES)) or named
+
+
 async def _sources_named(
     owner: int, cue: DocumentCue, levels: frozenset[DocumentLevel]
 ) -> list[int]:
-    """The readable sources whose title holds every named word."""
-    named = frozenset(cue.named)
+    """The readable sources whose title holds every named word but the type's."""
+    named = _title_words(cue)
     return [
         source_id
         for source_id, title in await readable_titles(owner_entity_id=owner, levels=levels)
         if covers(title, named)
     ]
+
+
+async def outline_document(
+    owner_entity_id: int, cue: DocumentCue, *, levels: frozenset[DocumentLevel]
+) -> DocumentOutline:
+    """Read the sections of the one document an outline question names (Plan 0092 Task 14).
+
+    The same title step as ``search_documents`` under the same owner and level filters; no
+    ranking and no embedding, since an outline question has nothing to rank by. When several
+    readable titles hold the named words, the one with the fewest words is outlined (the exact
+    «Manual de la lavadora» before «Manual de la lavadora Samsung 2019»), then the oldest.
+
+    Args:
+        owner_entity_id: The owner whose documents are read (already authorized).
+        cue: The outline question; its ``named`` words find the document by its title.
+        levels: The levels the speaker may hear (``document_access.readable_levels``).
+
+    Returns:
+        ``scope_found=False`` when no readable title holds the named words; else the title and
+        the sections in position order (``document_store.OUTLINE_MAX_ENTRIES`` at most).
+
+    Raises:
+        aiosqlite.Error: If the database fails; the caller answers that it does not find it.
+    """
+    named = _title_words(cue)
+    titles = await readable_titles(owner_entity_id=owner_entity_id, levels=levels)
+    holding = [
+        (len(normalize_spanish(title).split()), source_id, title)
+        for source_id, title in titles
+        if covers(title, named)
+    ]
+    if not holding:
+        return DocumentOutline(scope_found=False)
+    _, source_id, title = min(holding)
+    entries = await outline_entries(source_id, owner_entity_id=owner_entity_id, levels=levels)
+    return DocumentOutline(scope_found=True, title=title, entries=tuple(entries))
+
+
+def _page_key(pair: tuple[DocumentSection, float | None]) -> Hashable:
+    """What the per-page cap counts by: a section's source and page; a section with no page (a
+    text document, a camera photo) is alone in its key, so it is never capped."""
+    section = pair[0]
+    if section.page_from is None:
+        return (section.source_id, None, section.id)
+    return (section.source_id, section.page_from)
 
 
 async def _vector_side(
@@ -115,6 +229,32 @@ async def _vector_side(
     return vector, ranked
 
 
+def _language_first_among_ties(
+    order: list[int],
+    lexical: Sequence[int],
+    vector: Sequence[int],
+    signals: Mapping[int, GateSignals],
+    gate: Gate,
+    languages: Mapping[int, str | None],
+    wanted: Language,
+) -> list[int]:
+    """Reorder *order* so that, among hits of the same fused score, the *wanted* language leads.
+
+    The score is the Reciprocal Rank Fusion one, rebuilt from the two qualifying rankings that
+    ``gate_and_fuse`` yields on their own; a hit never moves past one of a better score, and none
+    is dropped. Equal scores of the same language keep the fusion's own tie rule (higher id).
+    """
+    score: defaultdict[int, float] = defaultdict(float)
+    for ranking in (
+        gate_and_fuse(lexical, [], signals, gate)[0],
+        gate_and_fuse([], vector, signals, gate)[0],
+    ):
+        for rank, section_id in enumerate(ranking, start=1):
+            # The same arithmetic as ``retrieval.rrf``, whose scores are not returned.
+            score[section_id] += 1.0 / (RRF_K + rank)
+    return sorted(order, key=lambda i: (-score[i], languages[i] != wanted, -i))
+
+
 async def _gated(
     cue: DocumentCue,
     lexical: Sequence[int],
@@ -135,7 +275,7 @@ async def _gated(
         s.id: GateSignals(
             distance=distances.get(s.id),
             by_words=s.id in words,
-            covers_specific=covers(f"{s.heading} {s.body}", cue.specific),
+            covers_specific=_holds(s, cue.specific),
             has_specific=bool(cue.specific),
         )
         for s in sections
@@ -143,6 +283,16 @@ async def _gated(
     order, rejected = gate_and_fuse(
         lexical, [section_id for section_id, _ in ranked], signals, gate
     )
+    if scope.language is not None:
+        order = _language_first_among_ties(
+            order,
+            lexical,
+            [section_id for section_id, _ in ranked],
+            signals,
+            gate,
+            {s.id: s.language for s in sections},
+            scope.language,
+        )
     by_id = {s.id: s for s in sections}
     return [(by_id[section_id], distances.get(section_id)) for section_id in order], rejected
 
@@ -183,8 +333,13 @@ async def search_documents(
         sources = await _sources_named(owner_entity_id, cue, levels)
         if not sources:
             return DocumentSearch(scope_found=False, hits=())
-    scope = _Scope(owner=owner_entity_id, levels=levels, sources=sources)
-    terms = content_words(cue.query)[:_MAX_TERMS]
+    scope = _Scope(
+        owner=owner_entity_id,
+        levels=levels,
+        sources=sources,
+        language=detect_language(cue.query),
+    )
+    terms = _terms(cue.query)
     lexical = await section_lexical_hits(
         owner_entity_id=owner_entity_id,
         terms=terms,
@@ -197,10 +352,7 @@ async def search_documents(
         cue, lexical, side, scope, production_document_gate() if gate is None else gate
     )
     kept = capped(
-        qualified,
-        key=lambda pair: pair[0].source_id,
-        total=DOCUMENT_MAX_RESULTS,
-        per_key=DOCUMENT_MAX_RESULTS,
+        qualified, key=_page_key, total=DOCUMENT_MAX_RESULTS, per_key=DOCUMENT_MAX_HITS_PER_PAGE
     )
     return DocumentSearch(
         scope_found=True,

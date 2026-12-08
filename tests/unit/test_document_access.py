@@ -22,7 +22,13 @@ from server.cognition.identity_fusion import FusionReason
 from server.cognition.models import AuthorizationAction
 from server.cognition.recall_cues import CueStrength
 from server.memory.document_access import NOT_IN_DOCUMENTS, document_reply
-from server.memory.document_store import DocumentHit, DocumentSearch, DocumentSection
+from server.memory.document_store import (
+    DocumentHit,
+    DocumentOutline,
+    DocumentSearch,
+    DocumentSection,
+    OutlineEntry,
+)
 
 from tests.unit.test_recall_access import _actor
 
@@ -52,11 +58,13 @@ async def _reply(
     answer: AsyncMock | None = None,
     policy: Mock | None = None,
     audit: AsyncMock | None = None,
+    cue: DocumentCue = _CUE,
+    outline: AsyncMock | None = None,
 ) -> DocumentReply:
     async with httpx.AsyncClient() as client:
         return await document_reply(
             actor or _actor(),
-            _CUE,
+            cue,
             question="¿Qué dice el manual de la lavadora sobre el filtro?",
             faces=faces,
             correlation_id=uuid4(),
@@ -66,6 +74,7 @@ async def _reply(
             answer=answer or AsyncMock(return_value="Según Manual: gírelo."),
             policy=policy or Mock(side_effect=evaluate_authorization),
             audit=audit or AsyncMock(),
+            **({} if outline is None else {"outline": outline}),
         )
 
 
@@ -149,6 +158,108 @@ async def test_no_document_named_is_no_scope_and_nothing_found_is_no_text() -> N
 
     assert (no_scope.scope_found, no_scope.text) == (False, None)
     assert (nothing.scope_found, nothing.text, nothing.found) == (True, None, False)
+
+
+_OUTLINE_CUE = DocumentCue(
+    strength=CueStrength.WEAK, named=("manual", "lavadora"), query="", outline=True
+)
+_HEADINGS = ("Instalación", "Filtro", "Garantía")
+
+
+def _outlined(*headings: str, scope: bool = True) -> AsyncMock:
+    entries = tuple(OutlineEntry(heading=h, lead="zzcanaryzz texto") for h in headings)
+    return AsyncMock(
+        return_value=DocumentOutline(scope_found=scope, title="Manual", entries=entries)
+    )
+
+
+async def test_an_outline_reads_after_the_policy_and_the_audit_and_never_searches() -> None:
+    """Plan 0092 Task 14: the outline is a document read like any other: same actor check, same
+    policy, audit row before the read, same levels."""
+    calls: list[str] = []
+    audit = AsyncMock(side_effect=lambda *_: calls.append("audit"))
+    original = _outlined(*_HEADINGS).return_value
+
+    async def reading(*_args: object, **_kwargs: object) -> DocumentOutline:
+        calls.append("outline")
+        return original
+
+    outline = AsyncMock(side_effect=reading)
+    search = _found()
+    policy = Mock(side_effect=evaluate_authorization)
+
+    reply = await _reply(
+        cue=_OUTLINE_CUE, audit=audit, outline=outline, search=search, policy=policy
+    )
+
+    assert calls == ["audit", "outline"]
+    assert reply.found
+    assert reply.text == "Estos son los temas de Manual: Instalación, Filtro y Garantía."
+    search.assert_not_awaited()
+    assert policy.call_args.args[0].action is AuthorizationAction.READ_PERSONAL_DOCUMENT
+    assert outline.call_args.kwargs["levels"] == frozenset({"normal", "sensitive"})
+
+
+async def test_a_second_face_leaves_the_sensitive_level_out_of_the_outline() -> None:
+    outline = _outlined(*_HEADINGS)
+
+    await _reply(cue=_OUTLINE_CUE, faces=FusionReason.VETO_MULTIPLE_FACES, outline=outline)
+
+    assert outline.call_args.kwargs["levels"] == frozenset({"normal"})
+
+
+@pytest.mark.parametrize("role", [HouseholdRole.ADULT, HouseholdRole.CHILD, HouseholdRole.GUEST])
+async def test_another_member_hears_the_denial_and_no_outline_is_read(role: HouseholdRole) -> None:
+    outline = _outlined(*_HEADINGS)
+
+    reply = await _reply(_actor(role=role), cue=_OUTLINE_CUE, outline=outline)
+
+    assert reply.denied
+    assert reply.text is None
+    outline.assert_not_awaited()
+
+
+async def test_a_failing_audit_means_no_outline_read() -> None:
+    outline = _outlined(*_HEADINGS)
+
+    reply = await _reply(
+        cue=_OUTLINE_CUE, audit=AsyncMock(side_effect=RuntimeError("down")), outline=outline
+    )
+
+    assert reply.text == NOT_IN_DOCUMENTS
+    outline.assert_not_awaited()
+
+
+async def test_a_failing_outline_read_never_raises() -> None:
+    reply = await _reply(cue=_OUTLINE_CUE, outline=AsyncMock(side_effect=RuntimeError("db")))
+
+    assert reply.text == NOT_IN_DOCUMENTS
+
+
+async def test_an_outline_of_no_named_document_is_no_scope() -> None:
+    reply = await _reply(cue=_OUTLINE_CUE, outline=_outlined(scope=False))
+
+    assert (reply.scope_found, reply.text, reply.found) == (False, None, False)
+
+
+async def test_an_outline_with_a_refused_heading_answers_the_fixed_phrase() -> None:
+    reply = await _reply(
+        cue=_OUTLINE_CUE, outline=_outlined("Instalación", "La clave del wifi: zorro4821")
+    )
+
+    assert reply.text == NOT_IN_DOCUMENTS
+
+
+async def test_the_outline_log_holds_counts_and_never_a_text(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.INFO):
+        await _reply(cue=_OUTLINE_CUE, outline=_outlined(*_HEADINGS))
+
+    records = [r for r in caplog.records if getattr(r, "event", None) == "document.read"]
+    assert [r.__dict__["outcome"] for r in records] == ["outline"]
+    assert "zzcanaryzz" not in caplog.text
+    assert "Instalación" not in caplog.text
 
 
 async def test_the_log_holds_counts_and_never_a_text(caplog: pytest.LogCaptureFixture) -> None:

@@ -44,8 +44,10 @@ _PURE_CORE_PROBE = textwrap.dedent(
 
     # The neutral text keys (ADR 0024 decision 12) are shared by the core and memory on purpose:
     # a leaf of the standard library only, which a unit test pins. The secret words (Plan 0079
-    # D-2) are shared by the core and the recall classifier: a leaf over the text keys only.
-    shared = {"server.text_keys", "server.secret_values"}
+    # D-2) are shared by the core and the recall classifier: a leaf over the text keys only. The
+    # spoken units (Plan 0092 review fix) are shared by the core's voice and the memory's lexical
+    # search: a leaf of the standard library only, which a unit test pins.
+    shared = {"server.text_keys", "server.secret_values", "server.spoken_units"}
     for name in sorted(sys.modules):
         outside_core = (
             name.startswith("server.")

@@ -25,7 +25,6 @@ from datetime import date, datetime, time
 import itertools
 import json
 import logging
-import math
 import tempfile
 from time import perf_counter
 from typing import TYPE_CHECKING, Final, Literal
@@ -44,6 +43,7 @@ from server.timestamps import instant_text
 import yaml
 
 from scripts import recall_bench_gates
+from scripts.document_bench import gather_provenance, percentile
 from scripts.recall_bench_gates import PARAMETERS
 from server import db
 
@@ -67,6 +67,7 @@ __all__ = [
     "HalfSummary",
     "Midpoint",
     "QuestionScore",
+    "check_verdict",
     "choose",
     "class_metrics",
     "load_bench",
@@ -93,9 +94,10 @@ CLASS_MINIMUMS: Final[dict[str, int]] = {
 }
 #: Questions of *direct by meaning* that ask with a capitalized common noun (D-4).
 MIN_CAPITALIZED_COMMON_NOUNS: Final = 3
-#: D-3: Recall@3 = 100 % on these classes, on both halves. *Direct by meaning* is measured and
-#: reported, not required (D-3 as amended by Pipec on 2026-11-23: the meaning threshold is a
-#: problem apart from the gate).
+#: D-3: Recall@3 = 100 % on these classes, on ``tune`` (the ranking half) and, once the choice is
+#: frozen, on ``check`` (ADR 0043 decision 6). *Direct by meaning* is measured and reported, not
+#: required (D-3 as amended by Pipec on 2026-11-23: the meaning threshold is a problem apart from
+#: the gate).
 HARD_CLASSES: Final = ("direct_words", "lexical_only", "window")
 #: D-3: the classes whose right answer is none.
 NEGATIVE_CLASSES: Final = ("named_never_told", "common_no_name", "common_with_name")
@@ -357,15 +359,25 @@ class Candidate:
 
 
 def _meets_hard(candidate: Candidate) -> bool:
-    return candidate.tune.hard_recall_min >= 1.0 and candidate.check.hard_recall_min >= 1.0
+    """The hard constraints on ``tune`` only: ``check`` never decides who is eligible."""
+    return candidate.tune.hard_recall_min >= 1.0
+
+
+def check_verdict(candidate: Candidate) -> bool:
+    """The held-out verdict on a frozen choice: the hard constraints hold on ``check`` too.
+
+    Read once, after ``choose``; a failure stops the bench and never picks another candidate.
+    """
+    return candidate.check.hard_recall_min >= 1.0
 
 
 def choose(candidates: Sequence[Candidate]) -> Candidate | None:
-    """Apply D-3: the hard constraints on both halves, then the rule that wins on ``tune``.
+    """Apply D-3 (ADR 0043 decision 6): eligibility and ranking read ``tune`` only.
 
-    Among the rules that meet Recall@3 = 100 % on the hard classes in both halves and improve on
-    G0 in *common word, no name*: the highest correct-zero rate, then the fewest parameters, then
-    the widest margin of a swept ``T_w``. ``tune`` ranks; ``check`` only has to hold.
+    Among the rules that meet Recall@3 = 100 % on the hard classes on ``tune`` and improve on G0
+    in *common word, no name*: the highest correct-zero rate, then the fewest parameters, then
+    the widest margin of a swept ``T_w``. ``check`` never enters; it is a verdict on the frozen
+    choice (``check_verdict``).
 
     Returns:
         The winner, or ``None``: no rule is adopted and Pipec decides.
@@ -562,12 +574,6 @@ class _Runner:
         return seen
 
 
-def _percentile(values: Sequence[float], share: float) -> float:
-    """Nearest-rank: the value at 1-indexed rank ``ceil(share * n)`` (Plan 0047's protocol)."""
-    ordered = sorted(values)
-    return round(ordered[max(0, math.ceil(share * len(ordered)) - 1)], 1)
-
-
 @dataclass(frozen=True)
 class RuleResult:
     """One rule measured on the whole bench: the candidate D-3 reads and the full record."""
@@ -587,7 +593,7 @@ async def _measure(
             rule, words, margin, summarize(scores, "tune"), summarize(scores, "check")
         ),
         classes=class_metrics(scores),
-        latency_ms={"p50": _percentile(latencies, 0.5), "p95": _percentile(latencies, 0.95)},
+        latency_ms={"p50": percentile(latencies, 0.5), "p95": percentile(latencies, 0.95)},
     )
 
 
@@ -642,6 +648,11 @@ async def _bench(bench: Bench, rules: Sequence[str]) -> dict[str, object]:
         "t_v": settings.recall_max_distance,
         "sweep_points": len(sweep),
         "chosen": None if chosen is None else {"rule": chosen.rule, "t_w": chosen.words},
+        "check_verdict": (
+            None
+            if chosen is None
+            else {"rule": chosen.rule, "passed": check_verdict(chosen), "half": "check"}
+        ),
         "rules": {rule: _record_of(result) for rule, result in results.items()},
     }
 
@@ -668,7 +679,11 @@ async def _run(fixture: Path, rules: Sequence[str]) -> dict[str, object]:
         await db.open_db()
         try:
             await db.run_migrations()
-            return await _bench(bench, rules)
+            # Before the long work: what cannot be gathered is recorded, never lost with the run.
+            ran = await gather_provenance((settings.embedding_model,))
+            record = await _bench(bench, rules)
+            record["provenance"] = ran
+            return record
         finally:
             await db.close_db()
 
@@ -695,6 +710,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(record, indent=2, ensure_ascii=False), encoding="utf-8")
     logger.info("Recall bench: %s rule(s), chosen %s -> %s", len(rules), record["chosen"], args.out)
+    verdict = record["check_verdict"]
+    if isinstance(verdict, dict) and not verdict["passed"]:
+        logger.error(
+            "The frozen choice (%s) fails the hard constraints on the held-out half: "
+            "Recall@3 = 100 %% on %s. No other candidate is picked; Pipec decides.",
+            verdict["rule"],
+            ", ".join(HARD_CLASSES),
+        )
+        return 1
     return 0
 
 

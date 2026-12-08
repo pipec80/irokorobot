@@ -88,11 +88,159 @@ def test_the_traps_are_no_cue(message: str) -> None:
     assert classify_document_cue(message) is None
 
 
+@pytest.mark.parametrize(
+    "message, strength, named",
+    [
+        ("¿Qué temas trae el manual de la lavadora?", CueStrength.WEAK, ("manual", "lavadora")),
+        ("¿Qué temas tiene el manual de la lavadora?", CueStrength.WEAK, ("manual", "lavadora")),
+        ("¿De qué trata el manual de la lavadora?", CueStrength.WEAK, ("manual", "lavadora")),
+        ("¿Qué contiene el manual de la lavadora?", CueStrength.WEAK, ("manual", "lavadora")),
+        ("¿Qué contiene mi receta del pan?", CueStrength.STRONG, ("receta", "pan")),
+        (
+            "Iroko, ¿qué temas trae la guía del horno, por favor?",
+            CueStrength.WEAK,
+            ("guia", "horno"),
+        ),
+    ],
+)
+def test_the_outline_question_names_its_document_and_asks_for_no_sentence(
+    message: str, strength: CueStrength, named: tuple[str, ...]
+) -> None:
+    """Plan 0092 Task 14 (Q12): a closed list of outline questions (ADR 0043 decision 5)."""
+    cue = classify_document_cue(message)
+
+    assert cue is not None
+    assert cue.outline
+    assert (cue.strength, cue.named, cue.query, cue.specific) == (
+        strength,
+        named,
+        "",
+        frozenset(),
+    )
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "¿Qué temas trae la televisión hoy?",
+        "¿Qué temas trae el manual?",
+        "¿Qué contiene el manual de la lavadora sobre el filtro?",
+        "¿Qué contiene el manual de la lavadora para el filtro?",
+        "¿De qué trata el manual de la lavadora cuando se atasca?",
+        "¿De qué trata la película?",
+        "¿Qué contiene esta caja?",
+        "El manual de la lavadora trae muchos temas.",
+    ],
+)
+def test_a_question_that_is_not_an_outline_question_never_triggers_the_outline(
+    message: str,
+) -> None:
+    cue = classify_document_cue(message)
+
+    assert cue is None or not cue.outline
+
+
+def test_the_ordinary_cue_is_no_outline_cue() -> None:
+    cue = classify_document_cue("¿Qué dice el manual de la lavadora sobre el filtro?")
+
+    assert cue is not None
+    assert not cue.outline
+
+
+def test_an_outline_question_resolves_to_the_document_need() -> None:
+    resolution = resolve_information_need(
+        "¿Qué temas trae el manual de la lavadora?", documents=True
+    )
+
+    assert resolution.need is InformationNeed.DOCUMENT
+
+
 def test_the_named_document_s_words_are_not_specific() -> None:
     cue = classify_document_cue("¿Qué dice la guía de Santiago sobre el error E21?")
 
     assert cue is not None
     assert cue.specific == frozenset({"e21"})
+
+
+@pytest.mark.parametrize(
+    "message, named, query, specific",
+    [
+        (
+            "Según mis documentos, ¿qué dice el manual del horno sobre el vidrio de la puerta?",
+            ("manual", "horno"),
+            "el vidrio de la puerta",
+            frozenset(),
+        ),
+        (
+            "Según mis documentos, ¿qué dice el informe de alta de Canario Dos sobre la pierna?",
+            ("informe", "alta", "canario", "dos"),
+            "la pierna",
+            frozenset(),
+        ),
+        (
+            "Según mis documentos, ¿qué dice mi receta de las lentejas sobre la sal del E21?",
+            ("receta", "lentejas"),
+            "la sal del e21",
+            frozenset({"e21"}),
+        ),
+    ],
+)
+def test_the_framing_phrase_still_extracts_the_type_and_name(
+    message: str, named: tuple[str, ...], query: str, specific: frozenset[str]
+) -> None:
+    """Plan 0092 Task 13 (ADR 0043 decision 5): «según mis documentos, ¿qué dice el {tipo} de
+    {nombre} sobre …?» names its document, so the title step scopes the search."""
+    cue = classify_document_cue(message)
+
+    assert cue is not None
+    assert cue.strength is CueStrength.STRONG
+    assert (cue.named, cue.query, cue.specific) == (named, query, specific)
+
+
+@pytest.mark.parametrize(
+    "message, outline, named",
+    [
+        (
+            "¿Qué temas trae la epicrisis de la clínica canaria?",
+            True,
+            ("epicrisis", "clinica", "canaria"),
+        ),
+        (
+            "¿Qué dice la epicrisis de la clínica canaria sobre el reposo?",
+            False,
+            ("epicrisis", "clinica", "canaria"),
+        ),
+    ],
+)
+def test_an_epicrisis_is_a_listed_type(message: str, outline: bool, named: tuple[str, ...]) -> None:
+    """Plan 0092 Task 18 (hardware): the owner asked about «la epicrisis» of a stored file and
+    the cue did not fire, because «epicrisis» was no listed type."""
+    cue = classify_document_cue(message)
+
+    assert cue is not None
+    assert (cue.outline, cue.named) == (outline, named)
+
+
+def test_a_framed_name_with_no_listed_type_leaves_its_specific_words_to_the_title_match() -> None:
+    # «audio» is no listed type: the cue names nothing, and «WhatsApp» (capitalized) stays a
+    # specific word that the search matches against the stored titles (P3).
+    cue = classify_document_cue(
+        "Según mis documentos, ¿qué dice el audio de WhatsApp del taller sobre la reparación?"
+    )
+
+    assert cue is not None
+    assert cue.strength is CueStrength.STRONG
+    assert cue.named == ()
+    assert cue.specific == frozenset({"whatsapp"})
+    assert "reparacion" in cue.query
+
+
+def test_a_framing_phrase_with_nothing_to_ask_after_the_name_keeps_the_plain_cue() -> None:
+    cue = classify_document_cue("Según mis documentos, ¿qué dice el manual del horno?")
+
+    assert cue is not None
+    assert cue.named == ()
+    assert "manual" in cue.query
 
 
 def test_with_documents_off_every_resolution_is_today_s() -> None:

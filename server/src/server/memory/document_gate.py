@@ -1,11 +1,12 @@
 """The gate every loaded file passes before a parser runs (Plan 0091 Task 3, ADR 0042 decisions 1-2).
 
 A file's extension must be in a closed table (``rule_for``); then ``check_file`` proves its size
-is under its format's cap and its bytes are what the extension says (magic bytes; for an Office
-file its ZIP directory and content types, read without extracting a member but the small
-``[Content_Types].xml``). Nothing here parses a file's content: every parser runs in the child
-process of ``document_extract``, killed at ``time_limit``. Every refusal is one of the closed
-Spanish reasons of ``CLOSED_REASONS``; the parent shows a child's reason only when it is one.
+is under its format's cap and its bytes are what the extension says (magic bytes, also for every
+audio and video container; for an Office file its ZIP directory and content types, read without
+extracting a member but the small ``[Content_Types].xml``). Nothing here parses a file's
+content: every parser runs in the child process of ``document_extract``, killed at its deadline.
+Every refusal is one of the closed Spanish reasons of ``CLOSED_REASONS``; the parent shows a
+child's reason only when it is one.
 """
 
 from __future__ import annotations
@@ -27,6 +28,8 @@ __all__ = [
     "CLOSED_REASONS",
     "EMPTY",
     "HEIC",
+    "MAX_PDF_PAGES",
+    "MEDIA_CONTAINERS",
     "NOT_FOUND",
     "NOT_UTF8",
     "NOT_WHAT_IT_SAYS",
@@ -40,7 +43,6 @@ __all__ = [
     "TOO_MANY_PAGES",
     "TOO_MANY_PIXELS",
     "TOO_MANY_ROWS",
-    "TOO_MANY_SCANNED_PAGES",
     "TOO_SLOW",
     "UNKNOWN_FORMAT",
     "UNREADABLE",
@@ -50,7 +52,6 @@ __all__ = [
     "Progress",
     "check_file",
     "rule_for",
-    "time_limit",
     "too_big",
 ]
 
@@ -79,11 +80,8 @@ EMPTY: Final = "Ese archivo está vacío."
 TOO_SLOW: Final = "Ese archivo tardó demasiado en leerse; no lo guardo."
 NOT_UTF8: Final = "Ese archivo no está en UTF-8; guárdalo como UTF-8 y vuelve a intentarlo."
 NO_TEXT: Final = "Este PDF no tiene texto que pueda leer."
-TOO_MANY_PAGES: Final = "Ese PDF pasa de 200 páginas; no lo leo."
-TOO_MANY_SCANNED_PAGES: Final = "Ese PDF escaneado pasa de 1.000 páginas; no lo leo."
-ACTIVE: Final = (
-    "Este PDF trae enlaces, firmas, códigos QR o de barras, adjuntos o acciones; no lo abro."
-)
+TOO_MANY_PAGES: Final = "Ese PDF pasa de 1.000 páginas; no lo leo."
+ACTIVE: Final = "Este PDF trae enlaces, firmas, adjuntos o acciones; no lo abro."
 TOO_MANY_ROWS: Final = "Esa hoja pasa de 20.000 filas; no la leo."
 NO_TEXT_IN_IMAGE: Final = "No encontré texto en esa foto."
 TOO_MANY_PIXELS: Final = "Esa foto pasa de 40 megapíxeles; no la leo."
@@ -122,27 +120,31 @@ class FormatRule:
         max_bytes: The largest file read.
         child: Parsed in the child process.
         check: Which bytes prove the file is what its extension says.
-        base_s: The child's time limit once its total is known (plus ``per_unit_s`` each).
-        per_unit_s: Seconds the child is given per page or per minute it reports.
-        max_units: The most pages or minutes that count toward the limit.
+        per_unit: Followed with a deadline per page or minute it reports (a PDF or a recording)
+            instead of a total time limit.
+        max_units: The most pages or minutes (the cap that bounds a ``per_unit`` reading): the
+            parent kills a child that reports a total above it.
     """
 
     stored: DocumentFileFormat
     max_bytes: int
     child: bool
     check: _Check
-    base_s: float = 0.0
-    per_unit_s: float = 0.0
+    per_unit: bool = False
     max_units: int = 0
 
 
+#: The most pages any PDF may have, typed or scanned.
+MAX_PDF_PAGES: Final = 1000
+#: The longest recording read, in minutes.
+MAX_RECORDING_MINUTES: Final = 60
 _TEXT_BYTES: Final = 10 * _MB
-_PDF: Final = FormatRule("pdf", 300 * _MB, True, "pdf", base_s=60.0, per_unit_s=5.0, max_units=1000)
+_PDF: Final = FormatRule("pdf", 300 * _MB, True, "pdf", per_unit=True, max_units=MAX_PDF_PAGES)
 _AUDIO: Final = FormatRule(
-    "audio", 500 * _MB, True, "media", base_s=120.0, per_unit_s=120.0, max_units=60
+    "audio", 500 * _MB, True, "media", per_unit=True, max_units=MAX_RECORDING_MINUTES
 )
 _VIDEO: Final = FormatRule(
-    "video", 500 * _MB, True, "media", base_s=120.0, per_unit_s=120.0, max_units=60
+    "video", 500 * _MB, True, "media", per_unit=True, max_units=MAX_RECORDING_MINUTES
 )
 _JPEG: Final = FormatRule("image", 20 * _MB, True, "jpeg")
 _RULES: Final[Mapping[str, FormatRule]] = {
@@ -179,7 +181,6 @@ CLOSED_REASONS: Final = frozenset(
         NOT_UTF8,
         NO_TEXT,
         TOO_MANY_PAGES,
-        TOO_MANY_SCANNED_PAGES,
         ACTIVE,
         TOO_MANY_ROWS,
         NO_TEXT_IN_IMAGE,
@@ -191,10 +192,34 @@ CLOSED_REASONS: Final = frozenset(
     }
 )
 
+#: Each media extension's container, named as PyAV's demuxer for it: the gate checks the bytes of
+#: that container and the child opens the file with that demuxer alone (ADR 0043 decision 3).
+MEDIA_CONTAINERS: Final[Mapping[str, str]] = {
+    ".mp3": "mp3",
+    ".ogg": "ogg",
+    ".opus": "ogg",
+    ".wav": "wav",
+    ".m4a": "mov",
+    ".mp4": "mov",
+    ".mov": "mov",
+}
+
 _MAGIC_WINDOW: Final = 1024
 _CSV_WINDOW: Final = 65_536
 _PDF_MAGIC: Final = b"%PDF-"
 _ZIP_MAGIC: Final = b"PK\x03\x04"
+_ID3_MAGIC: Final = b"ID3"
+_OGG_MAGIC: Final = b"OggS"
+_RIFF_MAGIC: Final = b"RIFF"
+_WAVE_MAGIC: Final = b"WAVE"
+_FTYP_BOX: Final = b"ftyp"
+# An MPEG audio frame starts with eleven set bits; a reserved version (01) or no layer (00, which
+# is AAC's ADTS) is not MPEG audio.
+_MPEG_SYNC: Final = 0xFF
+_MPEG_SYNC_BITS: Final = 0xE0
+_MPEG_VERSION_BITS: Final = 0x18
+_MPEG_RESERVED_VERSION: Final = 0x08
+_MPEG_LAYER_BITS: Final = 0x06
 _MAGIC: Final[Mapping[_Check, bytes]] = {
     "jpeg": b"\xff\xd8\xff",
     "png": b"\x89PNG\r\n\x1a\n",
@@ -232,26 +257,43 @@ def rule_for(path: Path) -> FormatRule:
     return rule
 
 
-def time_limit(rule: FormatRule, total: int | None, *, unknown_s: float = 30.0) -> float:
-    """Seconds the child of *rule* may run, from the total of pages or minutes it reported.
-
-    Args:
-        rule: The file's rule.
-        total: The pages of a scanned PDF or the minutes of a recording, once the child knows
-            them; capped at the rule's ``max_units``, so a child cannot buy itself more time.
-        unknown_s: The limit while no total is known, and for every other format.
-    """
-    if total is None or rule.per_unit_s == 0:
-        return unknown_s
-    return rule.base_s + rule.per_unit_s * min(max(total, 0), rule.max_units)
-
-
 def _head(path: Path, size: int) -> bytes:
     try:
         with path.open("rb") as handle:
             return handle.read(size)
     except OSError as exc:
         raise DocumentRefusedError(UNREADABLE) from exc
+
+
+def _is_mpeg_frame(head: bytes) -> bool:
+    """Whether *head* opens with an MPEG audio frame header (sync bits, real version and layer)."""
+    if len(head) < 2 or head[0] != _MPEG_SYNC:  # noqa: PLR2004 - two bytes of header
+        return False
+    second = head[1]
+    return (
+        second & _MPEG_SYNC_BITS == _MPEG_SYNC_BITS
+        and second & _MPEG_VERSION_BITS != _MPEG_RESERVED_VERSION
+        and second & _MPEG_LAYER_BITS != 0
+    )
+
+
+def _media_magic(head: bytes, container: str | None) -> bool:
+    """Whether *head* is how a file of *container* (``MEDIA_CONTAINERS``) begins.
+
+    ``ID3`` or an MPEG frame for ``mp3``; ``OggS`` for ``ogg``; ``RIFF`` … ``WAVE`` for ``wav``;
+    an ``ftyp`` box at offset 4 for ``mov`` (the ISO family: ``.m4a``, ``.mp4``, ``.mov``).
+    """
+    match container:
+        case "mp3":
+            return head.startswith(_ID3_MAGIC) or _is_mpeg_frame(head)
+        case "ogg":
+            return head.startswith(_OGG_MAGIC)
+        case "wav":
+            return head.startswith(_RIFF_MAGIC) and head[8:12] == _WAVE_MAGIC
+        case "mov":
+            return head[4:8] == _FTYP_BOX
+        case _:
+            return False
 
 
 def _leaves_the_archive(name: str) -> bool:
@@ -306,11 +348,20 @@ def _check_office(path: Path, check: _Check) -> None:
         raise DocumentRefusedError(NOT_WHAT_IT_SAYS)
 
 
+def _check_magic(path: Path, check: _Check) -> None:
+    """An image or an Office file begins with its magic bytes; an Office file is also opened."""
+    if not _head(path, _MAGIC_WINDOW).startswith(_MAGIC[check]):
+        raise DocumentRefusedError(NOT_WHAT_IT_SAYS)
+    if check in _MAIN_PART:
+        _check_office(path, check)
+
+
 def check_file(path: Path, rule: FormatRule) -> None:
     """Refuse *path* unless it is under its cap and its bytes are what its extension says.
 
-    The size is read first, so a file over its cap is never opened. A recording is left to the
-    child's probe (PyAV), and a text to its own reader.
+    The size is read first, so a file over its cap is never opened. A recording must begin as its
+    container does (``_media_magic``), so a playlist or a concat script named as audio never
+    reaches FFmpeg; a text is left to its own reader.
 
     Args:
         path: The file the owner chose.
@@ -331,8 +382,12 @@ def check_file(path: Path, rule: FormatRule) -> None:
     if size == 0:
         raise DocumentRefusedError(EMPTY)
     match rule.check:
-        case "text" | "media":
+        case "text":
             return
+        case "media":
+            container = MEDIA_CONTAINERS.get(path.suffix.lower())
+            if not _media_magic(_head(path, _MAGIC_WINDOW), container):
+                raise DocumentRefusedError(NOT_WHAT_IT_SAYS)
         case "csv":
             if b"\x00" in _head(path, _CSV_WINDOW):
                 raise DocumentRefusedError(NOT_WHAT_IT_SAYS)
@@ -340,7 +395,4 @@ def check_file(path: Path, rule: FormatRule) -> None:
             if _PDF_MAGIC not in _head(path, _MAGIC_WINDOW):
                 raise DocumentRefusedError(NOT_WHAT_IT_SAYS)
         case _:
-            if not _head(path, _MAGIC_WINDOW).startswith(_MAGIC[rule.check]):
-                raise DocumentRefusedError(NOT_WHAT_IT_SAYS)
-            if rule.check in _MAIN_PART:
-                _check_office(path, rule.check)
+            _check_magic(path, rule.check)

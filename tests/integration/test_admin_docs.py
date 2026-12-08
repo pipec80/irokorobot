@@ -20,6 +20,7 @@ from server.memory import (
     conversation_jobs,
     deletion_register,
     document_extract,
+    document_sections,
     document_store,
 )
 from server.memory.admin_audit import list_admin_operations
@@ -187,6 +188,241 @@ async def test_a_document_holding_a_code_is_refused(owner: int, tmp_path: Path) 
     assert "Este documento tiene una clave o un código; no lo guardo." in lines
     assert await _sources(owner) == []
     assert await _audit() == [("add", "document", None, "refused", "secret")]
+
+
+_IBAN = "DE89 3704 0044 0532 0130 00"  # a documentation sample, not an account
+
+
+def _long_canary(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``extract_text`` replaced by a 150-page canary: 100 text pages (the first holds an IBAN),
+    45 sure OCR pages, 3 doubtful ones and 2 empty ones, every page with the same running header."""
+    header = "Clínica Canario · Manual"
+    pages: list[str] = []
+    confidences: list[float | None] = []
+    for number in range(1, 151):
+        if number > 148:
+            pages.append("")
+            confidences.append(None)
+            continue
+        extra = f" Cuenta {_IBAN}." if number == 1 else ""
+        tag = "".join(chr(ord("a") + int(digit)) for digit in str(number))  # letters, no digits
+        body = (
+            f"zzinicio {tag} del canario.",  # the edge lines are unique and have no digits
+            f"zzhoja {number} gire el filtro.{extra}",
+            f"zzdosis {number} cada ocho horas.",
+            f"zzfin {tag} del canario.",
+            f"zzcierre {tag}.",
+        )
+        pages.append("\n".join((header, *body)))
+        confidences.append(None if number <= 100 else (1.0 if number <= 145 else 0.30))
+    text = document_extract.ExtractedText(
+        format="pdf", pages=tuple(pages), confidences=tuple(confidences)
+    )
+
+    def extract(_path: Path, *, progress: Callable[[int, int], None] | None = None) -> object:
+        return text
+
+    monkeypatch.setattr(admin_docs, "extract_text", extract)
+
+
+async def test_the_report_before_si_counts_what_the_reading_found_and_never_a_text(
+    owner: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _long_canary(monkeypatch)
+    path = tmp_path / "manual150.pdf"
+    path.write_bytes(b"%PDF-1.7 zz")
+
+    code, lines = await _run(_add(path), "SI")
+
+    assert code == 0, lines
+    assert "Páginas: 100 con texto, 48 leídas por OCR, 2 vacías, 3 dudosas." in lines
+    # The exact header keeps its first page: 147 of its 148 copies go (F4a).
+    assert "Líneas repetidas quitadas: 147." in lines
+    assert "Quité 1 sección porque tenía una clave o un código." in lines
+    assert any(line.startswith("Lectura: ") for line in lines)
+    assert any("147 secciones" in line for line in lines)
+    assert "DE89" not in "\n".join(lines)  # not even in the first lines it previews
+    assert lines.index("Quité 1 sección porque tenía una clave o un código.") < next(
+        i for i, line in enumerate(lines) if line.startswith("Formato:")
+    )
+
+
+async def test_a_flagged_section_is_dropped_and_every_other_one_stored(
+    owner: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _long_canary(monkeypatch)
+    path = tmp_path / "manual150.pdf"
+    path.write_bytes(b"%PDF-1.7 zz")
+
+    code, _lines = await _run(_add(path), "SI")
+
+    assert code == 0
+    (source,) = await _sources(owner)
+    assert source.sections == 147  # 148 pages with text, one of them dropped
+    await db.open_db()
+    try:
+        cursor = await db.get_conn().execute(
+            "SELECT count(*) FROM document_sections WHERE body LIKE '%DE89%'"
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+    finally:
+        await db.close_db()
+    assert row is not None
+    assert row[0] == 0
+
+
+async def test_the_audit_row_holds_the_dropped_count_and_no_text(
+    owner: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _long_canary(monkeypatch)
+    path = tmp_path / "manual150.pdf"
+    path.write_bytes(b"%PDF-1.7 zz")
+
+    assert (await _run(_add(path), "SI"))[0] == 0
+
+    (source,) = await _sources(owner)
+    audit = await _audit()
+    assert audit == [("add", "document", str(source.id), "applied", "dropped_sections:1")]
+    assert "DE89" not in json.dumps(audit)
+
+
+_SPLIT = "La clave del wifi es\n\nZorro4821 y nada más.\n\nzzreceta tibia.\n\nzzhorno tibio."
+_THREE_WAY = "zzreceta tibia.\n\nla clave\n\ndel\n\nwifi es Zorro4821\n\nzzhorno tibio."
+
+
+async def test_a_secret_split_across_two_sections_drops_both_and_is_never_shown(
+    owner: int, tmp_path: Path
+) -> None:
+    path = tmp_path / "receta.txt"
+    path.write_bytes(_SPLIT.encode())
+
+    code, lines = await _run(_add(path), "SI")
+
+    assert code == 0, lines
+    assert "Quité 2 secciones porque tenían una clave o un código." in lines
+    assert any("zzreceta" in line for line in lines)  # the preview shows what was kept
+    shown = "\n".join(lines)
+    assert "Zorro4821" not in shown
+    assert "La clave del wifi" not in shown  # not even as a first line of the dropped section
+    (source,) = await _sources(owner)
+    assert source.sections == 2
+    assert (await _audit())[0][4] == "dropped_sections:2"
+
+
+async def test_a_code_in_a_heading_is_dropped_and_never_shown_in_the_preview(
+    owner: int, tmp_path: Path
+) -> None:
+    path = tmp_path / "wifi.md"
+    path.write_bytes(
+        b"# Clave del wifi: Zorro4821\n\nzzreceta tibia.\n\n# Horno\n\nzzhorno tibio.\n"
+    )
+
+    code, lines = await _run(_add(path), "SI")
+
+    assert code == 0, lines
+    assert "Quité 1 sección porque tenía una clave o un código." in lines
+    assert "Zorro4821" not in "\n".join(lines)
+    assert any("zzhorno" in line for line in lines)
+    (source,) = await _sources(owner)
+    assert source.sections == 1
+
+
+async def test_a_value_after_a_flagged_sentence_is_dropped_and_never_previewed(
+    owner: int, tmp_path: Path
+) -> None:
+    path = tmp_path / "notas.txt"
+    path.write_bytes(
+        b"Pin: 1234. La clave del wifi es la siguiente.\n\nZorro4821 y no la compartas.\n\n"
+        b"zzhorno tibio."
+    )
+
+    code, lines = await _run(_add(path), "SI")
+
+    assert code == 0, lines
+    assert "Quité 2 secciones porque tenían una clave o un código." in lines
+    assert "Zorro4821" not in "\n".join(lines)
+    assert any("zzhorno" in line for line in lines)
+
+
+async def test_a_value_after_an_edge_sentence_with_two_secret_words_is_never_previewed(
+    owner: int, tmp_path: Path
+) -> None:
+    path = tmp_path / "notas.txt"
+    path.write_bytes(
+        b"La clave del wifi es Gato1234 y la clave del router es la siguiente.\n\n"
+        b"Zorro4821 y nada.\n\nzzhorno tibio."
+    )
+
+    code, lines = await _run(_add(path), "SI")
+
+    assert code == 0, lines
+    assert "Quité 2 secciones porque tenían una clave o un código." in lines
+    assert "Zorro4821" not in "\n".join(lines)
+
+
+async def test_a_value_under_a_deeper_heading_is_never_previewed(
+    owner: int, tmp_path: Path
+) -> None:
+    path = tmp_path / "notas.md"
+    path.write_bytes(
+        b"# Notas\n\nPin: 1234. La clave del wifi es la siguiente.\n\n"
+        b"## Router\n\nZorro4821 y nada.\n\n## Horno\n\nzzhorno tibio.\n"
+    )
+
+    code, lines = await _run(_add(path), "SI")
+
+    assert code == 0, lines
+    assert "Zorro4821" not in "\n".join(lines)
+    assert "Quité 2 secciones porque tenían una clave o un código." in lines
+
+
+async def test_too_many_sections_is_audited_as_too_long(
+    owner: int, manual: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(document_sections, "MAX_SECTIONS", 1)  # the manual has two sections
+
+    code, lines = await _run(_add(manual), "SI")
+
+    assert code == 1
+    assert "Ese documento es demasiado largo; no lo guardo." in lines
+    assert await _audit() == [("add", "document", None, "refused", "too_long")]
+
+
+async def test_a_secret_only_the_whole_text_shows_refuses_the_document(
+    owner: int, tmp_path: Path
+) -> None:
+    path = tmp_path / "receta.txt"
+    path.write_bytes(_THREE_WAY.encode())
+
+    code, lines = await _run(_add(path), "SI")
+
+    assert code == 1
+    assert "Este documento tiene una clave o un código; no lo guardo." in lines
+    assert await _sources(owner) == []
+    assert await _audit() == [("add", "document", None, "refused", "secret")]
+
+
+async def test_fit_sections_gets_the_title_and_the_format_and_its_refusal_is_too_long(
+    owner: int, manual: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, object] = {}
+
+    async def refusing(
+        _client: object, _sections: object, *, title: str, stored_format: str
+    ) -> list[object]:
+        seen.update(title=title, stored_format=stored_format)
+        raise document_extract.DocumentRefusedError(admin_docs.TOO_LONG)
+
+    monkeypatch.setattr(admin_docs, "fit_sections", refusing)
+
+    code, lines = await _run(_add(manual), "SI")
+
+    assert code == 1
+    assert seen == {"title": _TITLE, "stored_format": "md"}
+    assert "Ese documento es demasiado largo; no lo guardo." in lines
+    assert await _audit() == [("add", "document", None, "refused", "too_long")]
+    assert await _sources(owner) == []
 
 
 async def test_an_unreadable_format_is_refused_with_its_reason(owner: int, tmp_path: Path) -> None:

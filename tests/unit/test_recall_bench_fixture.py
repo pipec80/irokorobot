@@ -278,7 +278,7 @@ def _summary(*, hard: float, zero: float, common: float) -> recall_bench.HalfSum
     return recall_bench.HalfSummary(hard_recall_min=hard, correct_zero=zero, common_no_name=common)
 
 
-def test_the_selection_keeps_the_hard_constraints_on_both_halves() -> None:
+def test_the_selection_reads_the_hard_constraints_and_the_ranking_on_tune_only() -> None:
     g0 = recall_bench.Candidate(
         "G0",
         None,
@@ -290,18 +290,54 @@ def test_the_selection_keeps_the_hard_constraints_on_both_halves() -> None:
         "G2",
         None,
         None,
-        _summary(hard=1, zero=0.9, common=0.0),
-        _summary(hard=0.9, zero=0.9, common=0.0),
+        _summary(hard=0.9, zero=0.9, common=0.8),
+        _summary(hard=1, zero=0.9, common=0.8),
     )
     g1 = recall_bench.Candidate(
         "G1",
         0.5,
         0.1,
         _summary(hard=1, zero=0.6, common=0.5),
-        _summary(hard=1, zero=0.6, common=0.5),
+        _summary(hard=0.5, zero=0.0, common=0.0),
     )
 
+    # G2 is better everywhere on check but misses the hard constraint on tune: out. G1 misses it
+    # on check only: still the winner; the verdict on check comes after, once.
     assert recall_bench.choose([g0, g2, g1]) is g1
+    assert recall_bench.check_verdict(g1) is False
+    assert recall_bench.check_verdict(g0) is True
+
+
+@pytest.mark.parametrize(
+    "winner_check, loser_check",
+    [
+        (_summary(hard=0, zero=0, common=0), _summary(hard=1, zero=1, common=1)),
+        (_summary(hard=1, zero=1, common=1), _summary(hard=0, zero=0, common=0)),
+        (_summary(hard=0, zero=0, common=0), _summary(hard=0, zero=0, common=0)),
+        (_summary(hard=1, zero=1, common=1), _summary(hard=1, zero=1, common=1)),
+    ],
+)
+def test_changing_every_check_result_never_changes_the_choice(
+    winner_check: recall_bench.HalfSummary, loser_check: recall_bench.HalfSummary
+) -> None:
+    """The check figures differ per candidate and run against tune: the tune winner (G3) has the
+    worst check, every tune loser the best, so a choice that ranked on check would move."""
+    tune = _summary(hard=1, zero=0.6, common=0.5)
+    candidates = [
+        recall_bench.Candidate(
+            "G0", None, None, _summary(hard=1, zero=0.2, common=0.0), loser_check
+        ),
+        recall_bench.Candidate("G1", 0.5, 0.01, tune, loser_check),
+        recall_bench.Candidate("G1", 0.6, 0.20, tune, loser_check),
+        recall_bench.Candidate(
+            "G3", 0.6, 0.10, _summary(hard=1, zero=0.7, common=0.5), winner_check
+        ),
+    ]
+
+    chosen = recall_bench.choose(candidates)
+
+    assert chosen is not None
+    assert (chosen.rule, chosen.words) == ("G3", 0.6)
 
 
 def test_the_winner_must_improve_on_g0_with_one_common_word() -> None:
@@ -355,8 +391,12 @@ def test_the_runner_measures_every_rule_through_the_production_search(
     async def fake_embed(*_args: object, **_kwargs: object) -> list[float]:
         return [1.0] + [0.0] * 767
 
+    async def fake_provenance(models: tuple[str, ...]) -> dict[str, object]:
+        return {"d3_variant": "0092-tune-only", "models": list(models)}
+
     monkeypatch.setattr(recall_bench, "ollama_embed", fake_embed)
     monkeypatch.setattr(recall_search, "ollama_embed", fake_embed)
+    monkeypatch.setattr(recall_bench, "gather_provenance", fake_provenance)
     monkeypatch.setattr(settings, "brain_db_path", settings.brain_db_path)
     monkeypatch.setattr(settings, "occurred_time_enabled", settings.occurred_time_enabled)
     monkeypatch.setattr(db, "_conn", None)
@@ -371,6 +411,7 @@ def test_the_runner_measures_every_rule_through_the_production_search(
     )
 
     record = json.loads(out.read_text(encoding="utf-8"))
+    assert record["provenance"]["d3_variant"] == "0092-tune-only"
     assert set(record["rules"]) == {"G0", "G1", "G2", "G3", "production"}
     assert record["rules"]["G0"]["classes"]["window"]["tune"]["recall_at_3"] == 1.0
     # The production gate is G3 (ADR 0040): the same rule, the same numbers.

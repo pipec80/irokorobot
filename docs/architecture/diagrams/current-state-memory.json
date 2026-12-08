@@ -48,7 +48,7 @@
           "admin",
           "ollama"
         ],
-        "note": "Off by default: iroko-admin docs or the alta loads them; a document cue is answered by quoting the document, with no model."
+        "note": "Off by default: iroko-admin docs or the alta loads them page by page; a cue is answered by quoting the document and its page, no model."
       }
     ]
   },
@@ -101,7 +101,7 @@
       "id": "memory",
       "type": "database",
       "label": "SQLite",
-      "sublabel": "schema v23 · documents",
+      "sublabel": "schema v25 · documents",
       "pos": [
         670,
         270

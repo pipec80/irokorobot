@@ -163,6 +163,17 @@ hardware; the [operational board](../README.md#operational-board) has the full c
   data dictionary and `iroko-admin health`. Accepted on real hardware (schema version 20, health 0)
   on 2026-11-17; ADR 0038 `Accepted`, ADR 0032 decision 1 implemented.
   [Record](../../evals/0085-storage-foundation-acceptance.md).
+- [Plan 0092](0092-document-reading-quality.md): document reading quality (row 9d, first half).
+  - A PDF read page by page (text layer or OCR, a deadline per page, a memory cap on the child);
+    every section traceable to its pages with its OCR confidence; repeated headers removed;
+    guards that drop a section with a code or a key instead of refusing the file. Migration 025,
+    schema version 25.
+  - Answers quoted with their document and page, a prohibition or exception quoted whole or as a
+    pointer, a doubtful reading said so, an outline question, units spoken in words; no model.
+  - The bench: page Recall@3 0.0 to 0.808 on the canaries. Accepted on real hardware on
+    2026-12-08 (the 750-page scan read whole in 67 minutes, 1,430 sections); two fixes found
+    there (a title without its type word, a weak cue on a held document). ADR 0043 decisions 1
+    to 7 `Accepted`. [Record](../../evals/0092-document-quality-acceptance.md).
 - [Plan 0091](0091-more-document-formats.md): more document formats (row 9b, R2b).
   - One gate for every file (ADR 0042): a closed table of extensions with size caps, magic bytes,
     Office ZIPs checked without extracting; every format but Markdown and text parsed in a child

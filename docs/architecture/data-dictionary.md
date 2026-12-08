@@ -279,7 +279,7 @@ The table is STRICT. `length` of a BLOB counts bytes on every supported SQLite (
 - **Owner module:** `memory/document_store.py`
 - **Domain:** memory
 - **Classification:** document content (origin `document`; transformation `original` for `md` and `txt`, `extracted` for `pdf` and `camera`, read from the source's format)
-- **Retention:** Deleted with its source (CASCADE); the triggers remove its word-index row and its vector in the same statement. Its `heading` and `body` never change (a trigger refuses it).
+- **Retention:** Deleted with its source (CASCADE); the triggers remove its word-index row and its vector in the same statement. Its `heading`, `body` and `lexical_body` never change (a trigger refuses it).
 
 | Column | Type | Rules |
 |---|---|---|
@@ -291,6 +291,11 @@ The table is STRICT. `length` of a BLOB counts bytes on every supported SQLite (
 | `body_sha256` | TEXT | NOT NULL, the body's SHA-256 (64 hex characters) |
 | `embedding_model` | TEXT | the model that computed its vector, or NULL while it has none |
 | `vector_refused_by` | TEXT | the model that refused it as longer than its window, or NULL; such a section stays searchable by its words |
+| `page_from` | INTEGER | the first page its text came from, NULL or at least 1; NULL for Markdown, text and the camera, and for every row stored before migration 025 (Plan 0092). Written by `insert_source` from `NewSection` |
+| `page_to` | INTEGER | the last page, NULL or at least 1 and not before `page_from`; NULL exactly when `page_from` is (two triggers enforce the pair) |
+| `ocr_confidence` | REAL | the lowest OCR line confidence of its text, 0 to 1; NULL when no OCR read it and before migration 025 |
+| `language` | TEXT | `es`, `en` or `pt`; NULL when unknown and before migration 025 |
+| `lexical_body` | TEXT | derived, immutable: the text the word index reads. Set once at insert by `insert_source` (today equal to `body`; Plan 0092 Task 9 folds it); equal to `body` for the rows before migration 025. `body` stays the original text the answer quotes |
 
 | Index | Columns | Query it serves |
 |---|---|---|
@@ -300,7 +305,7 @@ The table is STRICT. `length` of a BLOB counts bytes on every supported SQLite (
 
 ### document_sections_fts
 
-- **Purpose:** The word index over `document_sections.heading` and `body` (FTS5, external content, no accents, `secure-delete` on). A virtual table: its shadow tables are not described.
+- **Purpose:** The word index over `document_sections.heading` and `lexical_body` (since migration 025; before it, `body`) (FTS5, external content, no accents, `secure-delete` on). A virtual table: its shadow tables are not described.
 - **Owner module:** `memory/document_store.py`
 - **Domain:** memory
 - **Classification:** document content
@@ -309,7 +314,7 @@ The table is STRICT. `length` of a BLOB counts bytes on every supported SQLite (
 | Column | Type | Rules |
 |---|---|---|
 | `heading` | FTS5 | the indexed heading path |
-| `body` | FTS5 | the indexed text, the same as `document_sections.body` |
+| `lexical_body` | FTS5 | the indexed text, the same as `document_sections.lexical_body` |
 
 ### document_sections_vec
 
@@ -348,6 +353,7 @@ The table is STRICT. `length` of a BLOB counts bytes on every supported SQLite (
 | `loaded_by_entity_id` | INTEGER | FK `entities`, SET NULL: who loaded it |
 | `sections` | INTEGER | NOT NULL, how many sections it has |
 | `characters` | INTEGER | NOT NULL, how many characters its sections hold |
+| `pipeline_version` | TEXT | NOT NULL, 1 to 200 characters, default `legacy`: the extractor, chunker, contextualizer and embedding model that read it (Plan 0092, migration 025). `legacy` marks every row stored before the migration and any caller that sets none; written by `insert_source` from `NewSource` |
 
 | Index | Columns | Query it serves |
 |---|---|---|
