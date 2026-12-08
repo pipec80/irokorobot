@@ -31,7 +31,7 @@ import wave
 
 import httpx
 import numpy as np
-from piper import PiperVoice, SynthesisConfig
+from piper_tts import PiperVoice, SynthesisConfig
 from robot.camera_capture import capture_frame
 from robot.exceptions import CameraError
 from server.settings import settings

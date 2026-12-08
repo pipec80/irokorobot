@@ -20,7 +20,7 @@ import time
 import wave
 
 import numpy as np
-from piper import PiperVoice, SynthesisConfig
+from piper_tts import PiperVoice, SynthesisConfig
 import sounddevice as sd
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")

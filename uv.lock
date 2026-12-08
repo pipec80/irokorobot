@@ -3055,7 +3055,7 @@ requires-dist = [
     { name = "opencv-python", specifier = ">=5.0.0.93,<6.0.0.0" },
     { name = "openpyxl", specifier = ">=3.1.5,<4.0.0" },
     { name = "pillow", specifier = ">=13.0.0,<14.0.0" },
-    { name = "piper-tts", specifier = ">=1.4.2,<2.0.0" },
+    { name = "piper-tts", specifier = ">=1.9.0,<2.0.0" },
     { name = "pydantic", specifier = ">=2.13.3,<3.0.0" },
     { name = "pydantic-settings", specifier = ">=2.15.0,<3.0.0" },
     { name = "pypdf", specifier = ">=7.1.1,<8.0.0" },
