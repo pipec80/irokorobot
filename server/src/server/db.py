@@ -81,6 +81,7 @@ _MIGRATIONS: tuple[Migration, ...] = (
     Migration(23, "migration_023_documents.sql", rebuild=True),
     Migration(24, "migration_024_document_formats.sql", rebuild=True),
     Migration(25, "migration_025_document_traceability.sql", rebuild=True),
+    Migration(26, "migration_026_document_queue.sql"),
 )
 _conn: aiosqlite.Connection | None = None
 

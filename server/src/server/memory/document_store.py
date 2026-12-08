@@ -24,9 +24,11 @@ from server.memory.export_model import StoredRows, fetch_count, fetch_stored_row
 from server.memory.recall_store import count_rows
 from server.memory.retrieval import match_expression
 from server.settings import settings
+from server.timestamps import day_text
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from datetime import date
 
     import aiosqlite
 
@@ -116,7 +118,8 @@ class NewSource:
     """One source to insert; its ``repr`` never shows the title.
 
     ``pipeline_version`` is the current one unless the caller names another (a source read by an
-    older pipeline).
+    older pipeline). ``document_date`` is the day the document is about, or ``None`` when the owner
+    gave none (stored as ``YYYY-MM-DD``).
     """
 
     owner_entity_id: int
@@ -128,6 +131,7 @@ class NewSource:
     loaded_at: str
     loaded_by_entity_id: int | None
     pipeline_version: str = field(default_factory=current_pipeline_version)
+    document_date: date | None = None
 
 
 @dataclass(frozen=True)
@@ -279,8 +283,8 @@ async def insert_source(
     try:
         cursor = await conn.execute(
             "INSERT INTO document_sources (owner_entity_id, title, file_sha256, format, level, "
-            "channel, loaded_at, loaded_by_entity_id, sections, characters, pipeline_version) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "channel, loaded_at, loaded_by_entity_id, sections, characters, pipeline_version, "
+            "document_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 source.owner_entity_id,
                 source.title,
@@ -293,6 +297,7 @@ async def insert_source(
                 len(sections),
                 sum(len(section.body) for section in sections),
                 source.pipeline_version,
+                None if source.document_date is None else day_text(source.document_date),
             ),
         )
     except sqlite3.IntegrityError as exc:
