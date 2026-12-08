@@ -487,7 +487,9 @@ class CognitiveController:
                 source=ResponseSource.DETERMINISTIC,
                 response=reply.text,
             )
-        if cue.strength is not CueStrength.STRONG:
+        # A weak cue converses only when the owner holds no such document (or was not asked): a
+        # held document is never spoken for by the model (Plan 0092 Task 18, ADR 0043 dec. 5).
+        if cue.strength is not CueStrength.STRONG and (reply.denied or not reply.scope_found):
             return None
         if reply.denied:
             return _unknown_plan(InformationNeed.DOCUMENT, _PROFILE_SUMMARY_UNKNOWN_RESPONSE)
