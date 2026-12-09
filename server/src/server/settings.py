@@ -233,6 +233,10 @@ class Settings(BaseSettings):
     # of every turn, during which no background piece (the diary, the recall vectors, the
     # document queue) calls the model. A starting value; Task 14 measures it on Pipec's laptop.
     document_queue_quiet_s: PositiveInt = 120
+    # ADR 0043 decision 8 (Plan 0093 Task 2): the folder the owner drops files into. It holds
+    # `inbox/normal/` and `inbox/sensitive/` (the level the folder suggests) and `queue/<job>/`
+    # (a taken file, under a fixed name). One volume, so taking a file is one atomic rename.
+    documents_dir: Path = Path("data/documents")
     robot_character: str = "iroko"
     # Re-read character markdown profiles from disk on every request when
     # they change (prompt-engineering aid). OFF by default: production loads

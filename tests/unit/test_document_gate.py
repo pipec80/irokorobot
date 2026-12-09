@@ -6,12 +6,14 @@ Canary bytes only, written into a temporary folder; nothing here parses a file's
 from __future__ import annotations
 
 import io
+import struct
 from typing import TYPE_CHECKING
 import zipfile
 
 import pytest
 from server.memory import document_gate
-from server.memory.document_gate import DocumentRefusedError, check_file, rule_for
+from server.memory.document_gate import DocumentRefusedError, check_file, lane_of, rule_for
+from server.memory.document_jobs import Lane
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -361,3 +363,58 @@ def test_a_pdf_and_a_recording_are_followed_per_unit_the_rest_by_a_total_limit(
 ) -> None:
     """ADR 0043 decision 4 amends ADR 0042 decision 4: a deadline per page or minute."""
     assert rule_for(tmp_path / name).per_unit is per_unit
+
+
+@pytest.mark.parametrize(
+    "name, lane",
+    [
+        ("a.md", Lane.LIGHT),
+        ("a.txt", Lane.LIGHT),
+        ("a.csv", Lane.LIGHT),
+        ("a.docx", Lane.LIGHT),
+        ("a.xlsx", Lane.LIGHT),
+        ("a.jpg", Lane.LIGHT),
+        ("a.png", Lane.LIGHT),
+        ("a.pdf", Lane.LIGHT),
+        ("a.mp3", Lane.HEAVY),
+        ("a.wav", Lane.HEAVY),
+        ("a.mp4", Lane.HEAVY),
+        ("a.mov", Lane.HEAVY),
+    ],
+)
+def test_the_lane_follows_the_rule_alone_and_a_pdf_starts_light(
+    tmp_path: Path, name: str, lane: Lane
+) -> None:
+    """A PDF that needs OCR is moved to the heavy lane by the worker, not decided here."""
+    assert lane_of(rule_for(tmp_path / name)) is lane
+
+
+def _utf8_flagged_zip_with_invalid_name(path: Path) -> Path:
+    """A ZIP whose members claim UTF-8 names (general-purpose bit 11) and one name is not UTF-8."""
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("[Content_Types].xml", "x")
+    data = bytearray(path.read_bytes())
+    for signature, offset in ((b"PK", 6), (b"PK", 8)):
+        at = data.find(signature)
+        flags = struct.unpack_from("<H", data, at + offset)[0] | 0x800
+        struct.pack_into("<H", data, at + offset, flags)
+    name = b"[Content_Types].xml"
+    at = data.find(name)
+    while at != -1:
+        data[at] = 0xFF  # not a UTF-8 start byte
+        at = data.find(name, at + 1)
+    path.write_bytes(bytes(data))
+    return path
+
+
+@pytest.mark.parametrize("name", ["hostil.docx", "hostil.xlsx"])
+def test_a_member_name_that_is_not_utf8_is_the_closed_office_refusal(
+    tmp_path: Path, name: str
+) -> None:
+    """The ZIP reader raises a ``UnicodeDecodeError``; the gate answers with a closed reason."""
+    path = _utf8_flagged_zip_with_invalid_name(tmp_path / name)
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        _checked(path)
+
+    assert raised.value.reason == document_gate.OFFICE_NOT_SAFE

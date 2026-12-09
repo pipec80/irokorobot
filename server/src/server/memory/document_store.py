@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import sqlite3
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final, Literal, cast
 
 import sqlite_vec
 
@@ -66,6 +66,7 @@ __all__ = [
     "sections_by_id",
     "sections_for_export",
     "sections_without_vector",
+    "source_by_hash",
     "source_id_of",
     "sources_for_export",
     "sources_of",
@@ -338,6 +339,27 @@ async def source_id_of(*, owner_entity_id: int, file_sha256: str) -> int | None:
     row = await cursor.fetchone()
     await cursor.close()
     return None if row is None else int(row[0])
+
+
+async def source_by_hash(
+    *, owner_entity_id: int, file_sha256: str
+) -> tuple[int, str, DocumentLevel] | None:
+    """The owner's source with this file hash, its pipeline version and level, or ``None``.
+
+    The intake of the loading queue compares the version with ``current_pipeline_version``: equal,
+    the file is a duplicate; another, it is a re-read of that source, which keeps its level.
+    """
+    cursor = await db.get_conn().execute(
+        "SELECT id, pipeline_version, level FROM document_sources "
+        "WHERE owner_entity_id = ? AND file_sha256 = ?",
+        (owner_entity_id, file_sha256),
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    if row is None:
+        return None
+    # The column's CHECK keeps the level in the set (migration 023); ``cast`` only tells the types.
+    return int(row[0]), str(row[1]), cast("DocumentLevel", str(row[2]))
 
 
 async def sources_of(*, owner_entity_id: int) -> list[DocumentSource]:
