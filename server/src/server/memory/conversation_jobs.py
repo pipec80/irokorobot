@@ -7,6 +7,11 @@ with a live conversation (Plan 0076 D-9). With ``RECALL_ENABLED``, under the sam
 embeds the few recall units that have no vector yet (Plan 0078). With the pending topics on, it
 deletes the expired ones and names at most one (Plan 0084). Every error is logged by class and
 swallowed.
+
+Every piece that calls a model first asks the idle gate (Plan 0093, D-29): none while a request is
+in flight, none until the quiet period after start-up and after each turn has passed, and a turn
+that arrives during a piece stops the tick before the next one. Closing idle records and expiring
+the pending topics call no model, so they run first whatever the gate says.
 """
 
 from __future__ import annotations
@@ -22,6 +27,7 @@ import httpx
 
 from server.cognition.clock import utc_now
 from server.exceptions import LLMError
+from server.idle_gate import idle_gate
 from server.memory.conversation_episodes import write_episode
 from server.memory.conversation_record import (
     EpisodeStatus,
@@ -55,6 +61,10 @@ __all__ = ["run_once", "start_background_job", "stop_background_job"]
 _task: asyncio.Task[None] | None = None
 # A topic whose naming failed this many times is deleted, so one broken row never blocks the rest.
 _MAX_NAMING_ATTEMPTS: Final = 3
+
+
+class _TickInterrupted(Exception):  # noqa: N818 - a signal that ends the tick, not an error
+    """The idle gate closed: a turn is in flight or its quiet period has not passed."""
 
 
 class NamingOutcome(StrEnum):
@@ -93,17 +103,43 @@ def _text_model() -> str:
     return settings.consolidation_model or settings.ollama_model
 
 
+def _require_idle(piece: str) -> None:
+    """Let the piece start only while nobody is talking to the robot (Plan 0093, D-29).
+
+    Args:
+        piece: The closed name of the work about to call a model.
+
+    Raises:
+        _TickInterrupted: If a request is in flight or the quiet period has not passed; one
+            closed line is logged at DEBUG, with the reason (``busy`` or ``quiet``).
+    """
+    if idle_gate.is_idle(utc_now()):
+        return
+    reason = "busy" if idle_gate.busy.is_set() else "quiet"
+    logger.debug(
+        "Conversation job: skipped reason=%s piece=%s",
+        reason,
+        piece,
+        extra={"event": "conversation.job", "outcome": "skipped", "reason": reason, "piece": piece},
+    )
+    raise _TickInterrupted
+
+
 async def _timed(piece: str, model: str, work: Callable[[], Awaitable[_Done | None]]) -> None:
     """Run one piece of the tick and log what it did and cost (Plan 0089 D-13).
 
     A piece with nothing to do logs nothing. An error or a cancellation is logged, then
-    re-raised, so the tick behaves as before.
+    re-raised, so the tick behaves as before. The idle gate is asked first.
 
     Args:
         piece: The closed name of the work (``episode``, ``recall_vectors``, ...).
         model: The Ollama model the piece calls.
         work: The piece; it returns its row and closed outcome, or ``None`` when idle.
+
+    Raises:
+        _TickInterrupted: If the idle gate is closed; ``run_once`` ends the tick quietly.
     """
+    _require_idle(piece)
     started = time.perf_counter()
     try:
         done = await work()
@@ -161,6 +197,10 @@ async def run_once(client: httpx.AsyncClient, now: datetime) -> None:
         await close_idle_records(now)
         if not settings.conversation_record_enabled or await has_open_record():
             return
+        if settings.memory_enabled:
+            # Rows kept while the switch was on expire even after it is turned off. It calls no
+            # model, so it runs whatever the idle gate says, like closing idle records.
+            await _expire_pending_topics(now)
         if settings.conversation_episodes_enabled:
             await _timed("episode", _text_model(), lambda: _write_one_episode(client, now))
         if settings.recall_enabled:
@@ -169,11 +209,10 @@ async def run_once(client: httpx.AsyncClient, now: datetime) -> None:
         if settings.documents_enabled:
             # The document sections `iroko-admin docs add` left without a vector (Plan 0088 D-16).
             await _timed("document_sections", settings.embedding_model, lambda: _sections(client))
-        if settings.memory_enabled:
-            # Rows kept while the switch was on expire even after it is turned off.
-            await _expire_pending_topics(now)
         if pending_topics_on():
             await _timed("pending_naming", _text_model(), lambda: _name_one_pending_topic(client))
+    except _TickInterrupted:
+        return  # a turn needs the model: the next tick tries again
     except Exception as exc:  # background loop: the next tick tries again
         logger.warning("Conversation job failed (%s)", type(exc).__name__)
 

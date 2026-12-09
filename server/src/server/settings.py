@@ -229,6 +229,10 @@ class Settings(BaseSettings):
     # Object limits its committed memory): no cap is set on Linux until a Linux host is measured
     # (Pipec, fix round 1); the per-unit deadline and the pixel caps remain there.
     document_child_memory_mb: int = Field(default=1500, gt=0, le=65_536)
+    # ADR 0043 decision 8 (Plan 0093 Task 3, D-29): the seconds after start-up, and after the end
+    # of every turn, during which no background piece (the diary, the recall vectors, the
+    # document queue) calls the model. A starting value; Task 14 measures it on Pipec's laptop.
+    document_queue_quiet_s: PositiveInt = 120
     robot_character: str = "iroko"
     # Re-read character markdown profiles from disk on every request when
     # they change (prompt-engineering aid). OFF by default: production loads

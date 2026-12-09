@@ -20,6 +20,7 @@ from server.cognition.clock import utc_now
 from server.cognition.owner_authentication import owner_unlock_service
 from server.db import close_db, open_db, run_migrations
 from server.exceptions import VisionError
+from server.idle_gate import InFlightMiddleware, idle_gate
 from server.logging_setup import configure_logging
 from server.memory import (
     candidates,
@@ -127,6 +128,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             await _warm_up("Speaker model", speaker_embedding.warm_up)
         # Only warns: a server that starts before Ollama still starts (Plan 0064).
         await probe_ollama(http_client)
+        # Arm the idle gate before any background job starts: the first tick runs as soon as its
+        # job does, and an unarmed gate would let it call the model (D-29, pinned by a test).
+        # The quiet period counts from this instant, not from the server being ready.
+        idle_gate.started(utc_now())
+        stack.callback(idle_gate.stopped)
 
         if cfg.memory_enabled:
             await open_db()
@@ -251,6 +257,9 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
     # middleware: the correlation id must be stamped even on a 413, and the
     # context must cover the whole request.
     new_app.add_middleware(RequestContextMiddleware)
+    # Outermost of all, so the count of requests in flight spans everything below it — a 413 from
+    # the body limit included — and ends only when the response is fully sent (Plan 0093).
+    new_app.add_middleware(InFlightMiddleware, gate=idle_gate, clock=utc_now)
     new_app.add_exception_handler(RequestValidationError, _validation_error_without_input)  # type: ignore[arg-type]  # FastAPI narrows the handler's exception type
 
     new_app.include_router(system.router)
