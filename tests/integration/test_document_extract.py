@@ -6,6 +6,7 @@ an invented canary written into a temporary folder; the bench's PDF is the track
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -1045,3 +1046,53 @@ def test_a_rendered_page_is_a_view_of_the_bitmap_that_outlives_the_document(
     assert frame.shape[2] == 3  # BGR, as the OCR reads it (the renderer rounds the size up)
     assert not frame.flags.owndata
     assert int(frame.min()) == 0  # still readable: the black text is in the buffer
+
+
+# --- the child's side of a range (Plan 0093 Task 4; its parent is ``document_range``) -------------
+
+_GUIDE_PDF = _FIXTURES / "guia-cuidados-rodilla.pdf"
+
+
+def test_the_child_is_asked_for_a_range_after_its_memory_cap_and_before_the_file() -> None:
+    command = document_extract._child_command(_GUIDE_PDF, "pdf", "zz", unit_range=(10, 5))
+
+    assert list(command[-5:-1]) == ["--first", "10", "--count", "5"]
+    assert command[-1].endswith(_GUIDE_PDF.name)
+    assert "--first" not in document_extract._child_command(_GUIDE_PDF, "pdf", "zz")
+
+
+def test_the_real_child_emits_exactly_the_pages_of_its_range_with_the_same_protocol_lines() -> None:
+    command = [
+        sys.executable, "-I", "-m", "server.memory.document_extract",
+        "--format", "pdf", "--token", "zz", "--first", "1", "--count", "1", str(_GUIDE_PDF),
+    ]  # fmt: skip
+
+    done = subprocess.run(command, capture_output=True, timeout=60, check=False)  # noqa: S603
+
+    assert done.returncode == 0
+    lines = done.stdout.splitlines()
+    assert len(lines) == 1  # one unit, nothing else on stdout
+    assert lines[0].startswith(b"zz unit ")
+    unit = json.loads(lines[0].removeprefix(b"zz unit "))
+    assert unit["index"] == 1
+    assert "cada ocho horas" in unit["text"]
+    assert (unit["confidence"], unit["ocr"]) == (None, False)
+    protocol = [line for line in done.stderr.splitlines() if line.startswith(b"zz progress")]
+    assert protocol == [b"zz progress 0 3", b"zz progress 2 3"]
+
+
+def test_extract_text_keeps_its_synchronous_whole_file_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``iroko-admin docs add`` reads the whole file with no range and no event loop."""
+    seen: list[tuple[object, ...]] = []
+
+    def command(*arguments: object, **options: object) -> Sequence[str]:
+        seen.append((*arguments, *options.items()))
+        return [sys.executable, "-c", _SAY + "sys.stdout.write(P('zzcanaryzz'))", str(arguments[2])]
+
+    monkeypatch.setattr(document_extract, "_child_command", command)
+
+    assert extract_text(_GUIDE_PDF).pages == ("zzcanaryzz",)
+    assert len(seen) == 1
+    assert len(seen[0]) == 3  # path, stored format, token: no range

@@ -26,6 +26,14 @@ OCR's pages keep only the window of a unit. A PDF that returns more pages than i
 refused as unreadable. The token is random for each run, so a
 line a parser library prints (which may carry a file's words) can never pass for the protocol
 and buy the child more time; any other stderr line is ignored.
+
+A range (Plan 0093, ADR 0043 decision 8) is the same child asked for ``--first K --count N``: it
+opens the file, counts the pages as before, and writes each of the N pages from K as soon as it
+is read, one stdout line ``<token> unit <json>`` (``{"index", "text", "confidence", "ocr"}``,
+the index from zero), with the same progress, ``layer``, ``scan`` and refusal lines on stderr.
+``document_range.read_range`` is its parent inside the server (this module is only the child's
+side of that protocol, and the entry point of the child); ``extract_text``, the synchronous
+whole-file call of ``iroko-admin docs add``, is unchanged.
 """
 
 from __future__ import annotations
@@ -34,6 +42,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import functools
 import json
+import os
 from pathlib import Path
 import queue
 import secrets
@@ -66,22 +75,40 @@ from server.memory.document_gate import (
 if TYPE_CHECKING:
     from types import TracebackType
 
+    from pypdf import PageObject, PdfReader
     import pypdfium2 as pdfium
 
+    from server.memory.document_scanned import ScannedPages
+
 __all__ = [
+    "CONFIDENCE_KEY",
     "DOUBTFUL_OCR_BELOW",
     "EXTRACTORS",
     "EXTRACT_TIMEOUT_S",
+    "INDEX_KEY",
+    "MAX_CHILD_OUTPUT",
     "MAX_FILE_BYTES",
+    "MINUTES",
+    "OCR_KEY",
+    "READ_CHUNK",
     "STUB_LAYER_CHARS",
+    "TEXT_KEY",
+    "TOKEN_BYTES",
     "TOO_HEAVY",
+    "UNIT_WORD",
+    "ChildRun",
+    "ChildWatch",
     "DocumentFileFormat",
     "DocumentRefusedError",
     "ExtractedText",
     "Extractor",
     "ReadPage",
+    "clean_text",
+    "exit_refusal",
     "extract_text",
     "progress_printer",
+    "read_page",
+    "read_utf8",
 ]
 
 #: The largest Markdown or text file read.
@@ -117,15 +144,15 @@ _REFUSED: Final = "refused"
 _LAYER: Final = "layer"
 _SCAN: Final = "scan"
 # The two keys of each page the child writes on stdout, and no other.
-_TEXT_KEY: Final = "text"
-_CONFIDENCE_KEY: Final = "confidence"
+TEXT_KEY: Final = "text"
+CONFIDENCE_KEY: Final = "confidence"
 # The child's output read at most: far above a 1,000-page text, far below the laptop's memory.
-_MAX_CHILD_OUTPUT: Final = 64_000_000
+MAX_CHILD_OUTPUT: Final = 64_000_000
 _MAX_LINE: Final = 4096
-_TOKEN_BYTES: Final = 16
+TOKEN_BYTES: Final = 16
 # A long reading counts minutes for a recording and pages for the rest.
-_MINUTES: Final = frozenset({"audio", "video"})
-_READ_CHUNK: Final = 65_536
+MINUTES: Final = frozenset({"audio", "video"})
+READ_CHUNK: Final = 65_536
 
 #: The closed reason for a page the child could not read inside its memory cap (Plan 0092 Task 15).
 #: It lives here, not in ``document_gate``, because only this module's child can produce it.
@@ -142,6 +169,18 @@ _MEGABYTE: Final = 1024 * 1024
 # fails with a peak past this share of its cap failed of memory, whatever exception it raised
 # (numpy's MemoryError, ONNX Runtime's «bad allocation», PDFium's refusal to make a bitmap).
 _MEMORY_SHARE: Final = 0.75
+
+# A range (Plan 0093): the child's extra command-line flags, and the words of its stdout lines
+# (``<token> unit <json>``; ``document_range`` is the parent that reads them).
+_FIRST_FLAG: Final = "--first"
+_COUNT_FLAG: Final = "--count"
+UNIT_WORD: Final = "unit"
+INDEX_KEY: Final = "index"
+OCR_KEY: Final = "ocr"
+# What a whole file's text is when a format has no pages: one unit, joined by a blank line.
+_UNIT_JOIN: Final = "\n\n"
+# A range's child lowers its own priority off Windows (the parent sets the Windows class).
+_NICE_INCREMENT: Final = 10
 
 
 #: One page as the child reads it: its text and the lowest OCR line score (0 to 1), or ``None``
@@ -196,7 +235,7 @@ def _looks_binary(raw: bytes, text: str) -> bool:
     return controls > max(_MAX_STRAY_CONTROLS, len(text) * _MAX_CONTROL_SHARE)
 
 
-def _read_utf8(path: Path) -> str:
+def read_utf8(path: Path) -> str:
     try:
         raw = path.read_bytes()
     except OSError as exc:
@@ -216,19 +255,27 @@ def _read_utf8(path: Path) -> str:
 
 
 def _utf8_text(path: Path, rule: FormatRule, _progress: Progress | None) -> ExtractedText:
-    return ExtractedText(format=rule.stored, pages=(_read_utf8(path),))
+    return ExtractedText(format=rule.stored, pages=(read_utf8(path),))
 
 
-def _child_command(path: Path, stored: str, token: str) -> Sequence[str]:
+def _child_command(
+    path: Path, stored: str, token: str, unit_range: tuple[int, int] | None = None
+) -> Sequence[str]:
     """The child that parses a file: this interpreter, isolated, running this module.
 
     On Windows a PDF's or a photograph's child is also told its memory cap in MB
     (``settings.document_child_memory_mb``); no other child, and no child on another system.
+    With *unit_range*, ``(first, count)``, it reads only those units and writes each as it goes.
     """
     from server.settings import settings  # noqa: PLC0415 - the child never needs the settings
 
     capped = sys.platform == "win32" and stored in _CAPPED_FORMATS
     cap = [_MEMORY_FLAG, str(settings.document_child_memory_mb)] if capped else []
+    span = (
+        []
+        if unit_range is None
+        else [_FIRST_FLAG, str(unit_range[0]), _COUNT_FLAG, str(unit_range[1])]
+    )
     return [
         sys.executable,
         "-I",
@@ -239,14 +286,15 @@ def _child_command(path: Path, stored: str, token: str) -> Sequence[str]:
         "--token",
         token,
         *cap,
+        *span,
         str(path),
     ]
 
 
 def _drain(stream: IO[bytes], into: bytearray) -> None:
-    """Read *stream* to its end into *into*, keeping at most ``_MAX_CHILD_OUTPUT`` bytes."""
-    while chunk := stream.read(_READ_CHUNK):
-        if len(into) <= _MAX_CHILD_OUTPUT:
+    """Read *stream* to its end into *into*, keeping at most ``MAX_CHILD_OUTPUT`` bytes."""
+    while chunk := stream.read(READ_CHUNK):
+        if len(into) <= MAX_CHILD_OUTPUT:
             into.extend(chunk)
 
 
@@ -266,7 +314,7 @@ def _parse_progress(line: str) -> tuple[int, int] | None:
 
 
 @dataclass
-class _ChildRun:
+class ChildRun:
     """What the parent learnt from the child's stderr while it ran."""
 
     done: int = -1
@@ -281,7 +329,7 @@ def _window_s(rule: FormatRule) -> float:
     return settings.document_unit_stall_s if rule.per_unit else EXTRACT_TIMEOUT_S
 
 
-def _credible(rule: FormatRule, run: _ChildRun, done: int, total: int) -> bool:
+def _credible(rule: FormatRule, run: ChildRun, done: int, total: int) -> bool:
     """Whether a child's report can be true: the parent does not trust it.
 
     ``done`` is within ``total``, ``total`` is within the rule's cap and, once reported, never
@@ -340,7 +388,7 @@ class _LayerClock:
 
 
 def _renews_window(
-    rule: FormatRule, run: _ChildRun, layers: _LayerClock, done: int, total: int
+    rule: FormatRule, run: ChildRun, layers: _LayerClock, done: int, total: int
 ) -> bool:
     """Whether a progress report gives the child a new window (a per-unit child's next unit).
 
@@ -359,16 +407,74 @@ def _renews_window(
     return done > run.done
 
 
+class ChildWatch:
+    """The parent's reading of a child's stderr: its deadline, its reports and its refusal.
+
+    One window for the whole run, or one per unit the child reports (``_window_s``), with a PDF's
+    text layers sharing one budget (``_LayerClock``). Both followers, the synchronous one of
+    ``extract_text`` and the async one of ``read_range``, feed it the child's lines and read the
+    time that remains from it. Only a line that starts with the run's token is the protocol.
+    """
+
+    def __init__(self, rule: FormatRule, token: str, progress: Progress | None) -> None:
+        """Start the first window.
+
+        Args:
+            rule: The format's rule: whether the child reports units, and their cap.
+            token: The run's random token.
+            progress: Told ``(done, total)`` as the child reports; ``None`` to tell no one.
+        """
+        self.run = ChildRun()
+        self._rule = rule
+        self._prefix = f"{token} "
+        self._progress = progress
+        self._layers = _LayerClock(watching=rule.per_unit)
+        self._window_s = _window_s(rule)
+        self._deadline = time.monotonic() + self._window_s
+
+    def remaining(self) -> float:
+        """Seconds left to the child, the text-layer budget counting while a layer is read."""
+        return self._layers.limit(self._deadline) - time.monotonic()
+
+    def grace(self) -> float:
+        """Seconds a child whose output ended still has to exit (at least a hundredth)."""
+        return max(self._deadline - time.monotonic(), 0.01)
+
+    def hear(self, line: str) -> None:
+        """Act on one stderr line of the child; a line without the token is ignored.
+
+        Raises:
+            DocumentRefusedError: ``TOO_SLOW`` for a report that cannot be true or when the text
+                layers have used their budget.
+        """
+        if not line.startswith(self._prefix):
+            return
+        line = line.removeprefix(self._prefix)
+        if (reported := _parse_progress(line)) is not None:
+            done, total = reported
+            if _renews_window(self._rule, self.run, self._layers, done, total):
+                self._deadline = time.monotonic() + self._window_s
+            self.run.done = max(self.run.done, done)
+            self.run.total = total
+            if self._progress is not None:
+                self._progress(*reported)
+        elif line in {_LAYER, _SCAN}:
+            self._layers.hear(line)
+        elif line.startswith(f"{_REFUSED} "):
+            reason = line.removeprefix(f"{_REFUSED} ")
+            self.run.refusal = reason if reason in _CHILD_REASONS else UNREADABLE
+
+
 def _follow(
     child: subprocess.Popen[bytes], rule: FormatRule, token: str, progress: Progress | None
-) -> _ChildRun:
+) -> ChildRun:
     """Follow the child's stderr until it ends; kill it at its deadline.
 
     A child of a rule with ``per_unit`` must report its first unit, and each next one, within
     the window: a report that goes further than the last one gives it a new window, silence past
     it is ``TOO_SLOW``, and so is a report that is not credible (``_credible``). The text layers
     of a PDF also share one budget in all (``_LayerClock``). Any other child has one window in
-    all. Only a line that starts with the run's *token* is read as the protocol.
+    all. Only a line that starts with the run's *token* is read as the protocol (``ChildWatch``).
 
     Raises:
         DocumentRefusedError: ``TOO_SLOW`` at the deadline or for a report that cannot be true.
@@ -376,12 +482,9 @@ def _follow(
     assert child.stderr is not None  # noqa: S101 - Popen was given stderr=PIPE
     events: queue.Queue[str | None] = queue.Queue()
     threading.Thread(target=_lines, args=(child.stderr, events), daemon=True).start()
-    run = _ChildRun()
-    layers = _LayerClock(watching=rule.per_unit)
-    window_s = _window_s(rule)
-    deadline = time.monotonic() + window_s
+    watch = ChildWatch(rule, token, progress)
     while True:
-        remaining = layers.limit(deadline) - time.monotonic()
+        remaining = watch.remaining()
         if remaining <= 0:
             raise DocumentRefusedError(TOO_SLOW)
         try:
@@ -390,34 +493,19 @@ def _follow(
             continue
         if line is None:
             break
-        if not line.startswith(f"{token} "):
-            continue
-        line = line.removeprefix(f"{token} ")
-        if (reported := _parse_progress(line)) is not None:
-            done, total = reported
-            if _renews_window(rule, run, layers, done, total):
-                deadline = time.monotonic() + window_s
-            run.done = max(run.done, done)
-            run.total = total
-            if progress is not None:
-                progress(*reported)
-        elif line in {_LAYER, _SCAN}:
-            layers.hear(line)
-        elif line.startswith(f"{_REFUSED} "):
-            reason = line.removeprefix(f"{_REFUSED} ")
-            run.refusal = reason if reason in _CHILD_REASONS else UNREADABLE
+        watch.hear(line)
     try:
-        child.wait(timeout=max(deadline - time.monotonic(), 0.01))
+        child.wait(timeout=watch.grace())
     except subprocess.TimeoutExpired as exc:
         raise DocumentRefusedError(TOO_SLOW) from exc
-    return run
+    return watch.run
 
 
-def _read_page(entry: object) -> ReadPage | None:
+def read_page(entry: object) -> ReadPage | None:
     """*entry* as a page when it is exactly ``{"text": <str>, "confidence": <null or 0..1>}``."""
-    if not isinstance(entry, dict) or entry.keys() != {_TEXT_KEY, _CONFIDENCE_KEY}:
+    if not isinstance(entry, dict) or entry.keys() != {TEXT_KEY, CONFIDENCE_KEY}:
         return None
-    text, confidence = entry[_TEXT_KEY], entry[_CONFIDENCE_KEY]
+    text, confidence = entry[TEXT_KEY], entry[CONFIDENCE_KEY]
     if not isinstance(text, str):
         return None
     if confidence is None:
@@ -442,17 +530,24 @@ def _pages_of(output: bytes) -> list[ReadPage]:
         raise DocumentRefusedError(UNREADABLE)
     pages: list[ReadPage] = []
     for entry in entries:
-        page = _read_page(entry)
+        page = read_page(entry)
         if page is None:
             raise DocumentRefusedError(UNREADABLE)
         pages.append(page)
     return pages
 
 
+def exit_refusal(returncode: int | None, run: ChildRun) -> str | None:
+    """Why a child that has ended is a refusal: its own closed reason, or a crash; else ``None``."""
+    if returncode == _EXIT_REFUSED and run.refusal is not None:
+        return run.refusal
+    return UNREADABLE if returncode != 0 else None
+
+
 def _in_child(path: Path, rule: FormatRule, progress: Progress | None) -> ExtractedText:
     """Parse *path* in the child; the parent reads only its JSON and its closed lines."""
     output = bytearray()
-    token = secrets.token_hex(_TOKEN_BYTES)
+    token = secrets.token_hex(TOKEN_BYTES)
     with subprocess.Popen(  # noqa: S603 - a fixed command; the path is an argument, never a shell
         _child_command(path, rule.stored, token), stdout=subprocess.PIPE, stderr=subprocess.PIPE
     ) as child:
@@ -465,9 +560,9 @@ def _in_child(path: Path, rule: FormatRule, progress: Progress | None) -> Extrac
             if child.poll() is None:
                 child.kill()
         reader.join()
-    if child.returncode == _EXIT_REFUSED and run.refusal is not None:
-        raise DocumentRefusedError(run.refusal)
-    if child.returncode != 0 or len(output) > _MAX_CHILD_OUTPUT:
+    if (refusal := exit_refusal(child.returncode, run)) is not None:
+        raise DocumentRefusedError(refusal)
+    if len(output) > MAX_CHILD_OUTPUT:
         raise DocumentRefusedError(UNREADABLE)
     pages = _pages_of(bytes(output))
     # The parent counts the pages itself: a child that returns more than the cap is not believed.
@@ -515,7 +610,7 @@ def progress_printer(path: Path, write_text: Callable[[str], None]) -> Progress:
         write_text: Prints one line (the terminal of `iroko-admin` or of the alta).
     """
     try:
-        unit = "minuto" if rule_for(path).stored in _MINUTES else "página"
+        unit = "minuto" if rule_for(path).stored in MINUTES else "página"
     except DocumentRefusedError:
         unit = "página"  # the extraction refuses it with its own reason right after
 
@@ -623,18 +718,15 @@ class _PagePictures:
         return bool(width > 0 and height > 0 and covered >= PICTURE_SHARE * width * height)
 
 
-def _pdf_pages(path: Path, progress: Progress) -> Sequence[ReadPage]:
-    """A PDF's pages, each from its text layer or else read by the OCR (ADR 0043 decision 1).
+def _open_pdf(path: Path, progress: Progress) -> tuple[PdfReader, int]:
+    """A PDF opened by pypdf, its pages counted and told, its guards run; with its page count.
 
-    A text-layer page has no confidence; a page the OCR read has its lowest line score.
+    The checks run in this order: encrypted; more than 1,000 pages; active content, always.
+    Progress is told as soon as the pages are counted, before the active-content check, so the
+    parent follows its deadline from the first report.
 
-    The checks run in this order: encrypted; more than 1,000 pages; active content, always. Then
-    each page keeps its text when it has any; a page with none is rendered and read by the OCR,
-    and so is a page whose layer is only a stamp (under ``STUB_LAYER_CHARS``) over a picture that
-    covers most of it (a scan stamped «Pag. 3 de 9»), the stamp staying when the OCR reads nothing.
-    No code in an image is ever looked for, decoded or followed, and none refuses the PDF.
-    Progress is told as soon as the pages are counted and after every page, so the parent follows
-    its deadline per page.
+    Raises:
+        DocumentRefusedError: ``NO_TEXT`` (encrypted), ``TOO_MANY_PAGES`` or ``ACTIVE``.
     """
     from pypdf import PdfReader, overwrite_configuration  # noqa: PLC0415 - only the child parses
 
@@ -642,10 +734,7 @@ def _pdf_pages(path: Path, progress: Progress) -> Sequence[ReadPage]:
         zlib_maximum_output_length=_MAX_DECOMPRESSED_BYTES,
         maximum_declared_stream_length=_MAX_DECOMPRESSED_BYTES,
     )
-    from server.memory.document_scanned import (  # noqa: PLC0415 - loads numpy
-        MAX_SCANNED_PAGES,
-        ScannedPages,
-    )
+    from server.memory.document_scanned import MAX_SCANNED_PAGES  # noqa: PLC0415 - loads numpy
     from server.memory.pdf_inspect import holds_active_content  # noqa: PLC0415
 
     reader = PdfReader(path)
@@ -657,23 +746,83 @@ def _pdf_pages(path: Path, progress: Progress) -> Sequence[ReadPage]:
     progress(0, total)
     if holds_active_content(reader):
         raise DocumentRefusedError(ACTIVE)
+    return reader, total
+
+
+def _read_pdf_page(
+    page: PageObject, index: int, scanned: ScannedPages, pictures: _PagePictures
+) -> tuple[ReadPage, bool]:
+    """One page, from its text layer if it has one, else by the OCR; and whether the OCR path ran.
+
+    Each page keeps its text when it has any; a page with none is rendered and read by the OCR,
+    and so is a page whose layer is only a stamp (under ``STUB_LAYER_CHARS``) over a picture that
+    covers most of it (a scan stamped «Pag. 3 de 9»), the stamp staying when the OCR reads nothing.
+    The parent hears ``layer`` before the text layer and ``scan`` before the OCR.
+    """
+    _tell_parent(_LAYER)  # the parent budgets the text layers of all pages together
+    layer = (page.extract_text() or "").strip()
+    if layer and not (len(layer) < STUB_LAYER_CHARS and pictures.mostly_a_picture(index)):
+        return (layer, None), False
+    _tell_parent(_SCAN)  # from here the page is the OCR's: only its unit window counts
+    read = scanned.read(index)
+    # A stamp over a scan the OCR finds nothing in is still the page's only text.
+    return (read if read[0] or not layer else (layer, None)), True
+
+
+def _pdf_pages(path: Path, progress: Progress) -> Sequence[ReadPage]:
+    """A PDF's pages, each from its text layer or else read by the OCR (ADR 0043 decision 1).
+
+    A text-layer page has no confidence; a page the OCR read has its lowest line score.
+    The guards are ``_open_pdf``'s and the pages are ``_read_pdf_page``'s. No code in an image
+    is ever looked for, decoded or followed, and none refuses the PDF. Progress is told after
+    every page, so the parent follows its deadline per page.
+
+    Raises:
+        DocumentRefusedError: A guard's reason, or ``NO_TEXT`` when no page has any text.
+    """
+    from server.memory.document_scanned import ScannedPages  # noqa: PLC0415 - loads numpy
+
+    reader, total = _open_pdf(path, progress)
     pages: list[ReadPage] = []
     with ScannedPages(path) as scanned, _PagePictures(path) as pictures:
         for index, page in enumerate(reader.pages):
-            _tell_parent(_LAYER)  # the parent budgets the text layers of all pages together
-            layer = (page.extract_text() or "").strip()
-            if layer and not (len(layer) < STUB_LAYER_CHARS and pictures.mostly_a_picture(index)):
-                pages.append((layer, None))
-                progress(index + 1, total)
-                continue
-            _tell_parent(_SCAN)  # from here the page is the OCR's: only its unit window counts
-            read = scanned.read(index)
-            # A stamp over a scan the OCR finds nothing in is still the page's only text.
-            pages.append(read if read[0] or not layer else (layer, None))
+            pages.append(_read_pdf_page(page, index, scanned, pictures)[0])
             progress(index + 1, total)
     if not any(text for text, _confidence in pages):
         raise DocumentRefusedError(NO_TEXT)
     return pages
+
+
+type _UnitEmitter = Callable[[int, ReadPage, bool], None]
+
+
+def _pdf_range(path: Path, first: int, count: int, progress: Progress, emit: _UnitEmitter) -> None:
+    """The pages *first* to *first + count - 1* of a PDF, each handed to *emit* as it is read.
+
+    The same guards and pages as ``_pdf_pages``, but only the pages of the range, clipped at the
+    last one (``document_scanned.page_range``). Whether the whole document has any text is not
+    asked here: a batch of blank pages is normal, and the worker judges the units it staged.
+    Progress is told once the pages are counted, then after every page, by its absolute number,
+    so the parent's window renews for each page of the batch.
+
+    Args:
+        path: A PDF the gate accepted.
+        first: The first page of the batch, from zero.
+        count: How many pages the batch holds.
+        progress: Told ``(done, total)``.
+        emit: Told each page's index, its ``ReadPage`` and whether the OCR path read it.
+
+    Raises:
+        DocumentRefusedError: A guard's reason (``_open_pdf``).
+    """
+    from server.memory.document_scanned import ScannedPages, page_range  # noqa: PLC0415
+
+    reader, total = _open_pdf(path, progress)
+    with ScannedPages(path) as scanned, _PagePictures(path) as pictures:
+        for index in page_range(first, count, total):
+            page, ocr = _read_pdf_page(reader.pages[index], index, scanned, pictures)
+            emit(index, page, ocr)
+            progress(index + 1, total)
 
 
 def _office_pages(path: Path, _progress: Progress) -> Sequence[ReadPage]:
@@ -840,45 +989,136 @@ def _died_of_memory(exc: Exception, limit_mb: int) -> bool:
     return isinstance(exc, MemoryError) or _peak_memory() >= limit_mb * _MEGABYTE * _MEMORY_SHARE
 
 
-def _child_arguments(argv: Sequence[str]) -> tuple[str, str, int, str] | None:
-    """``(stored, token, memory cap in MB or 0, file)`` from the child's command line, or ``None``."""
+@dataclass(frozen=True)
+class _ChildArguments:
+    """What the child's command line says: the format, the run's token, its limits and its file."""
+
+    stored: str
+    token: str
+    memory_mb: int
+    file: str = field(repr=False)
+    unit_range: tuple[int, int] | None = None
+
+
+def _whole(digits: str, *, above_zero: bool = False) -> bool:
+    """Whether *digits* is a whole number written in ASCII digits (and above zero if asked)."""
+    return digits.isascii() and digits.isdigit() and (int(digits) > 0 or not above_zero)
+
+
+# The flags that may come before the file, in the only orders the parent writes them.
+_OPTION_ORDERS: Final = (
+    (),
+    (_MEMORY_FLAG,),
+    (_FIRST_FLAG, _COUNT_FLAG),
+    (_MEMORY_FLAG, _FIRST_FLAG, _COUNT_FLAG),
+)
+
+
+def _child_options(options: Sequence[str]) -> tuple[int, tuple[int, int] | None] | None:
+    """``(memory cap in MB or 0, (first, count) or None)`` from the flags before the file.
+
+    ``None`` for an odd number of words, an order the parent never writes, or a number that
+    is not a whole one (a memory cap and a count are above zero).
+    """
+    keys = tuple(options[::2])
+    if len(options) % 2 or keys not in _OPTION_ORDERS:
+        return None
+    given = dict(zip(keys, options[1::2], strict=True))
+    megabytes = given.get(_MEMORY_FLAG, "1")
+    first, count = given.get(_FIRST_FLAG, "0"), given.get(_COUNT_FLAG, "1")
+    if not (
+        _whole(megabytes, above_zero=True) and _whole(first) and _whole(count, above_zero=True)
+    ):
+        return None
+    unit_range = (int(first), int(count)) if _FIRST_FLAG in given else None
+    return (int(megabytes) if _MEMORY_FLAG in given else 0), unit_range
+
+
+def _child_arguments(argv: Sequence[str]) -> _ChildArguments | None:
+    """The child's arguments from its command line, or ``None`` when it is not a valid one.
+
+    ``--format F --token T [--memory-mb N] [--first K --count N] FILE``.
+    """
     match argv:
-        case ["--format", stored, "--token", token, file]:
-            megabytes = 0
-        case ["--format", stored, "--token", token, "--memory-mb", digits, file] if (
-            digits.isdigit() and int(digits) > 0
+        case ["--format", stored, "--token", token, *options, file] if (
+            stored in _CHILD_READERS and token
         ):
-            megabytes = int(digits)
-        case _:
-            return None
-    return (stored, token, megabytes, file) if stored in _CHILD_READERS and token else None
+            parsed = _child_options(options)
+            if parsed is not None:
+                return _ChildArguments(stored, token, parsed[0], file, parsed[1])
+    return None
+
+
+def _lower_priority() -> None:
+    """Lower this process's scheduling priority off Windows (a range's child, ``os.nice``).
+
+    On Windows the parent started the child in the below-normal priority class already, and the
+    venv's launcher passes it on to the interpreter that reads, so there is nothing to do.
+    """
+    if sys.platform != "win32":
+        os.nice(_NICE_INCREMENT)
+
+
+def _tell_unit(index: int, page: ReadPage, ocr: bool) -> None:
+    """Write one unit to stdout as soon as it is read: ``<token> unit <json>``, one line.
+
+    The JSON escapes every line break, so the unit is exactly one line whatever its text.
+    """
+    text, confidence = page
+    entry = {INDEX_KEY: index, TEXT_KEY: text, CONFIDENCE_KEY: confidence, OCR_KEY: ocr}
+    sys.stdout.buffer.write(f"{_token} {UNIT_WORD} {json.dumps(entry)}\n".encode())
+    sys.stdout.buffer.flush()
+
+
+def _whole_unit(stored: str, path: Path, first: int) -> None:
+    """A format without pages: its whole text is the unit 0, written when *first* is 0."""
+    if first > 0:
+        return
+    pages = _CHILD_READERS[stored](path, _report)
+    scores = [confidence for _text, confidence in pages if confidence is not None]
+    text = _UNIT_JOIN.join(text for text, _confidence in pages)
+    _tell_unit(0, (text, min(scores) if scores else None), stored == "image")
+
+
+def _stream_units(stored: str, path: Path, unit_range: tuple[int, int]) -> None:
+    """Read the units of *unit_range* and write each one as it is read."""
+    first, count = unit_range
+    if stored == "pdf":
+        _pdf_range(path, first, count, _report, _tell_unit)
+    else:
+        _whole_unit(stored, path, first)
 
 
 def _child(argv: Sequence[str]) -> int:
-    """Read ``--format F --token T [--memory-mb N] FILE``; write its pages as JSON; the exit code.
+    """Read ``--format F --token T [--memory-mb N] [--first K --count N] FILE``; the exit code.
 
-    With ``--memory-mb`` the child limits its own memory first. A reading that fails for lack of
-    it is told to the parent as ``TOO_HEAVY``; any other failure is raised, as before.
+    A whole reading writes its pages as JSON when it is done. A range lowers its own priority
+    off Windows and writes each unit as it is read (``_stream_units``). With ``--memory-mb`` the
+    child limits its own memory first. A reading that fails for lack of it is told to the parent
+    as ``TOO_HEAVY``; any other failure is raised, as before.
     """
     arguments = _child_arguments(argv)
     if arguments is None:
         return 2
-    stored, token, megabytes, file = arguments
     global _token  # noqa: PLW0603 - the child's one run; set once, before any line is told
-    _token = token
+    _token = arguments.token
     try:
-        if megabytes:
-            _limit_memory(megabytes * _MEGABYTE)
-        pages = _CHILD_READERS[stored](Path(file), _report)
+        if arguments.memory_mb:
+            _limit_memory(arguments.memory_mb * _MEGABYTE)
+        if arguments.unit_range is not None:
+            _lower_priority()
+            _stream_units(arguments.stored, Path(arguments.file), arguments.unit_range)
+            return 0
+        pages = _CHILD_READERS[arguments.stored](Path(arguments.file), _report)
     except DocumentRefusedError as exc:
         _tell_parent(f"{_REFUSED} {exc.reason}")
         return _EXIT_REFUSED
     except Exception as exc:
-        if not _died_of_memory(exc, megabytes):
+        if not _died_of_memory(exc, arguments.memory_mb):
             raise
         _tell_parent(f"{_REFUSED} {TOO_HEAVY}")
         return _EXIT_REFUSED
-    entries = [{_TEXT_KEY: text, _CONFIDENCE_KEY: confidence} for text, confidence in pages]
+    entries = [{TEXT_KEY: text, CONFIDENCE_KEY: confidence} for text, confidence in pages]
     sys.stdout.buffer.write(json.dumps(entries).encode("utf-8"))
     return 0
 
