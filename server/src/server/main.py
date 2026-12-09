@@ -26,6 +26,7 @@ from server.memory import (
     candidates,
     conversation_jobs,
     deletion_register,
+    document_queue,
     recall_index,
     retention,
 )
@@ -152,6 +153,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
                 # nobody is talking (Plan 0076).
                 conversation_jobs.start_background_job(http_client)
                 stack.push_async_callback(conversation_jobs.stop_background_job)
+            if cfg.document_queue_enabled:
+                # Takes the files of the inbox and reads the queued documents in batches while
+                # nobody is talking; a turn cuts a batch short (Plan 0093). Off: byte-identical.
+                document_queue.start_queue()
+                stack.push_async_callback(document_queue.stop_queue)
             if cfg.recall_enabled:
                 # The first recall after a restart must not pay the cold load (ADR 0028 d. 10).
                 await _warm_up("Embedding model", partial(recall_index.warm_up, http_client))

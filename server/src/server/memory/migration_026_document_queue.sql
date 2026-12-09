@@ -7,7 +7,9 @@
 -- the counts, the state, the reason and the times, no personal text). A partial unique index makes
 -- the same file unique among the live jobs (a finished job frees it). `refusal_reason` holds one of
 -- the closed Spanish reasons (the code checks the set; the table only bounds the length, as 023 to
--- 025 do), and a refused job must have one (a cancelled job may carry one too). An approved job has
+-- 025 do), and a refused job must have one (a cancelled job may carry one too). `read_now` is the
+-- owner's mark «read this one now» (`docs queue --now`, written while the server runs): the worker
+-- reads a heavy job outside its night window only when it is 1. An approved job has
 -- the title and level the owner approved; `document_date` is the date the document is about, an ISO
 -- day or NULL. `document_job_units` is the text of each unit (a page, a minute, a sheet) read so
 -- far, so a reading that a restart interrupted goes on from the last unit; it is the job's text and
@@ -31,6 +33,7 @@ CREATE TABLE document_jobs (
     units_total         INTEGER NOT NULL DEFAULT 0 CHECK (units_total >= 0),
     units_done          INTEGER NOT NULL DEFAULT 0 CHECK (units_done >= 0),
     unit_failures       INTEGER NOT NULL DEFAULT 0 CHECK (unit_failures >= 0),
+    read_now            INTEGER NOT NULL DEFAULT 0 CHECK (read_now IN (0, 1)),
     refusal_reason      TEXT CHECK (refusal_reason IS NULL OR length(refusal_reason) BETWEEN 1 AND 200),
     replaces_source_id  INTEGER REFERENCES document_sources(id) ON DELETE SET NULL,
     title               TEXT CHECK (title IS NULL OR length(title) BETWEEN 1 AND 120),

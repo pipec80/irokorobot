@@ -546,6 +546,7 @@ async def test_migration_026_creates_the_job_and_unit_tables(owner: int) -> None
         "units_total",
         "units_done",
         "unit_failures",
+        "read_now",
         "refusal_reason",
         "replaces_source_id",
         "title",
@@ -557,6 +558,7 @@ async def test_migration_026_creates_the_job_and_unit_tables(owner: int) -> None
     assert set(units) == {"job_id", "unit_index", "text", "ocr_confidence"}
     assert jobs["state"] == ("TEXT", 1, "'queued'")
     assert jobs["units_total"] == ("INTEGER", 1, "0")
+    assert jobs["read_now"] == ("INTEGER", 1, "0")
     assert jobs["title"] == ("TEXT", 0, None)
     assert (await _columns("document_sources"))["document_date"] == ("TEXT", 0, None)
 
@@ -586,6 +588,8 @@ async def test_a_new_job_starts_queued_with_zero_units(owner: int) -> None:
         {"units_total": -1},
         {"units_done": -1},
         {"unit_failures": -1},
+        {"read_now": 2},
+        {"read_now": -1},
         {"refusal_reason": ""},
         {"refusal_reason": "x" * 201},
         {"state": "refused"},

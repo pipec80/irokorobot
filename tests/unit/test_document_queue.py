@@ -1,0 +1,185 @@
+"""The document queue's pure parts: the night window, the pause, the section count, the settings.
+
+Plan 0093 Task 5. Nothing here touches a database, a disk or a model: the worker itself is in
+``tests/integration/test_document_queue.py``. Canary text only.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, time
+from pathlib import Path
+
+from pydantic import ValidationError
+import pytest
+from server.memory import document_queue, document_sections
+from server.memory.document_jobs import StagedUnit
+from server.settings import Settings, settings
+
+pytestmark = pytest.mark.unit
+
+_ENV_EXAMPLE = Path(__file__).resolve().parents[2] / ".env.example"
+_SANTIAGO = "America/Santiago"
+
+
+def _utc(month: int, day: int, hour: int, minute: int = 0) -> datetime:
+    return datetime(2026, month, day, hour, minute, tzinfo=UTC)
+
+
+@pytest.fixture
+def santiago(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The household lives in Santiago: UTC-3 in the southern summer, UTC-4 in winter."""
+    monkeypatch.setattr(settings, "household_timezone", _SANTIAGO)
+
+
+def _window(monkeypatch: pytest.MonkeyPatch, text: str) -> None:
+    monkeypatch.setattr(settings, "document_queue_window", text)
+
+
+# --- the night window --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "utc_hour, utc_minute, inside",
+    [
+        (3, 59, False),  # 00:59 in Santiago (summer, UTC-3)
+        (4, 0, True),  # 01:00: the window opens
+        (8, 59, True),  # 05:59
+        (9, 0, False),  # 06:00: the window is closed again
+        (15, 0, False),
+    ],
+)
+def test_the_default_window_is_one_to_six_in_the_household_zone(
+    santiago: None, utc_hour: int, utc_minute: int, inside: bool
+) -> None:
+    assert document_queue.in_window(_utc(12, 9, utc_hour, utc_minute)) is inside
+
+
+def test_the_window_follows_the_zone_through_the_change_of_hour(santiago: None) -> None:
+    # In July Santiago is UTC-4: 01:00 there is 05:00 UTC, and 04:00 UTC is still 00:00.
+    assert not document_queue.in_window(_utc(7, 15, 4, 0))
+    assert document_queue.in_window(_utc(7, 15, 5, 0))
+    assert not document_queue.in_window(_utc(7, 15, 10, 0))
+
+
+@pytest.mark.parametrize(
+    "utc_hour, inside",
+    [
+        (0, False),  # 21:00 local
+        (1, True),  # 22:00: opens
+        (4, True),  # 01:00, after midnight
+        (5, False),  # 02:00: closed
+        (12, False),
+    ],
+)
+def test_a_window_may_cross_midnight(
+    santiago: None, monkeypatch: pytest.MonkeyPatch, utc_hour: int, inside: bool
+) -> None:
+    _window(monkeypatch, "22:00-02:00")
+
+    assert document_queue.in_window(_utc(12, 9, utc_hour)) is inside
+
+
+def test_a_window_that_starts_where_it_ends_is_never_open(
+    santiago: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _window(monkeypatch, "03:00-03:00")
+
+    assert not any(document_queue.in_window(_utc(12, 9, hour)) for hour in range(24))
+
+
+def test_the_window_text_reads_as_two_times() -> None:
+    assert document_queue.window_bounds("01:00-06:00") == (time(1, 0), time(6, 0))
+    assert document_queue.window_bounds("22:30-02:15") == (time(22, 30), time(2, 15))
+
+
+# --- the pause between batches -----------------------------------------------------------------
+
+
+def test_the_loop_waits_the_pause_after_a_batch_and_the_poll_otherwise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "document_queue_pause_s", 5.0)
+    monkeypatch.setattr(settings, "document_queue_poll_s", 10.0)
+
+    assert document_queue.wait_after(ran_batch=True) == 5.0
+    assert document_queue.wait_after(ran_batch=False) == 10.0
+
+
+# --- the sections a reading will cut into ------------------------------------------------------
+
+
+def _units(*texts: str) -> list[StagedUnit]:
+    return [StagedUnit(unit_index=i, text=text) for i, text in enumerate(texts)]
+
+
+def test_a_paged_text_counts_the_sections_the_store_will_cut() -> None:
+    units = _units("informe canario, primera pagina.", "segunda pagina canaria.")
+
+    assert document_queue.sections_so_far("pdf", units) == 2
+
+
+def test_a_text_over_the_cap_counts_as_one_more_than_the_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(document_sections, "MAX_PDF_SECTIONS", 3)
+    # Letters, not numbers: the cleaning drops a line that repeats on page after page.
+    units = _units(*(f"pagina canaria {chr(97 + i)}{chr(110 + i)}." for i in range(5)))
+
+    assert document_queue.sections_so_far("pdf", units) == 4
+
+
+# --- the settings ------------------------------------------------------------------------------
+
+
+def test_the_queue_settings_start_where_the_plan_says() -> None:
+    fields = Settings.model_fields
+
+    assert fields["document_queue_enabled"].default is False
+    assert fields["document_queue_poll_s"].default == 10.0
+    assert fields["document_queue_window"].default == "01:00-06:00"
+    assert fields["document_queue_batch_pages"].default == 10
+    assert fields["document_queue_pause_s"].default == 5.0
+    assert fields["document_queue_min_free_mb"].default == 2500
+
+
+def test_the_env_example_names_every_queue_setting_with_its_starting_value() -> None:
+    text = _ENV_EXAMPLE.read_text(encoding="utf-8")
+
+    for line in (
+        "DOCUMENT_QUEUE_ENABLED=false",
+        "DOCUMENT_QUEUE_POLL_S=10.0",
+        "DOCUMENT_QUEUE_WINDOW=01:00-06:00",
+        "DOCUMENT_QUEUE_BATCH_PAGES=10",
+        "DOCUMENT_QUEUE_PAUSE_S=5.0",
+        "DOCUMENT_QUEUE_MIN_FREE_MB=2500",
+    ):
+        assert f"\n{line}\n" in text
+
+
+@pytest.mark.parametrize("window", ["01:00-06:00", "00:00-23:59", "22:00-02:00", "03:00-03:00"])
+def test_a_window_of_two_times_is_accepted(window: str) -> None:
+    assert Settings(document_queue_window=window).document_queue_window == window
+
+
+@pytest.mark.parametrize(
+    "window",
+    ["", "01:00", "1:00-6:00", "01:00-24:00", "25:00-06:00", "01:60-06:00", "01:00 - 06:00", "a-b"],
+)
+def test_a_window_that_is_not_two_times_is_refused(window: str) -> None:
+    with pytest.raises(ValidationError):
+        Settings(document_queue_window=window)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["document_queue_poll_s", "document_queue_pause_s"],
+)
+def test_the_waits_are_above_zero(name: str) -> None:
+    with pytest.raises(ValidationError):
+        Settings.model_validate({name: 0})
+
+
+@pytest.mark.parametrize("name", ["document_queue_batch_pages", "document_queue_min_free_mb"])
+def test_the_counts_are_above_zero(name: str) -> None:
+    with pytest.raises(ValidationError):
+        Settings.model_validate({name: 0})

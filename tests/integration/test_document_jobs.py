@@ -6,13 +6,19 @@ Canary rows only: no real title, file name or text.
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 import logging
 import sqlite3
 from typing import TYPE_CHECKING
 
 import pytest
-from server.memory import document_gate, document_jobs, document_store
+from server.memory import (
+    document_extract,
+    document_gate,
+    document_jobs,
+    document_sections,
+    document_store,
+)
 from server.memory.declarative import upsert_entity
 from server.memory.document_jobs import (
     REFUSAL_REASONS,
@@ -765,3 +771,219 @@ async def test_every_state_change_logs_closed_fields_and_never_a_title_or_text(
     )
     for secret in (_CANARY_NAME, _CANARY_TITLE, _CANARY_TEXT):
         assert secret not in logged
+
+
+# --- what the worker needs (Plan 0093 Task 5) --------------------------------------------------
+
+
+async def _flag_of(job_id: int) -> bool:
+    return bool((await _only_job(job_id)).read_now)
+
+
+async def test_a_new_job_is_not_marked_to_read_now(queue: None) -> None:
+    job_id = await _insert(_new())
+
+    assert await _flag_of(job_id) is False
+
+
+async def test_mark_now_sets_the_flag_inside_the_callers_transaction(queue: None) -> None:
+    job_id = await _insert(_new(lane=Lane.HEAVY))
+
+    async with db.transaction() as conn:
+        await document_jobs.mark_now(conn, job_id)
+    async with db.transaction() as conn:  # marking twice is no error
+        await document_jobs.mark_now(conn, job_id)
+
+    assert await _flag_of(job_id) is True
+    assert await _state_of(job_id) == "queued"
+
+
+async def _mark_then_fail(job_id: int) -> None:
+    async with db.transaction() as conn:
+        await document_jobs.mark_now(conn, job_id)
+        raise RuntimeError("rollback")
+
+
+async def test_mark_now_is_rolled_back_with_the_callers_transaction(queue: None) -> None:
+    job_id = await _insert(_new(lane=Lane.HEAVY))
+
+    with pytest.raises(RuntimeError, match="rollback"):
+        await _mark_then_fail(job_id)
+
+    assert await _flag_of(job_id) is False
+
+
+async def test_mark_now_marks_a_job_that_is_reading_too(queue: None) -> None:
+    job_id = await _insert(_new(lane=Lane.HEAVY))
+    await document_jobs.claim_next(_HEAVY)
+
+    async with db.transaction() as conn:
+        await document_jobs.mark_now(conn, job_id)
+
+    assert await _flag_of(job_id) is True
+
+
+async def test_mark_now_refuses_a_job_that_is_read_ended_or_missing(queue: None) -> None:
+    read = await _read_job("1")
+    ended = await _insert(_new("2"))
+    await document_jobs.finish(ended, JobState.CANCELLED)
+
+    for job_id, message in ((read, "read"), (ended, "cancelled"), (9999, "no such job")):
+        with pytest.raises(ValueError, match=message):
+            async with db.transaction() as conn:
+                await document_jobs.mark_now(conn, job_id)
+
+
+async def test_set_lane_moves_a_job_that_is_being_read(queue: None) -> None:
+    job_id = await _insert(_new())
+    await document_jobs.claim_next(_LIGHT)
+
+    await document_jobs.set_lane(job_id, Lane.HEAVY)
+
+    job = await _only_job(job_id)
+    assert (job.lane, job.state) == (Lane.HEAVY, JobState.READING)
+    assert await document_jobs.claim_next(_LIGHT) is None
+    resumed = await document_jobs.claim_next(_HEAVY)
+    assert resumed is not None
+    assert resumed.id == job_id
+
+
+async def test_set_lane_refuses_a_job_that_is_not_live_for_reading(queue: None) -> None:
+    read = await _read_job("1")
+    with pytest.raises(ValueError, match="read"):
+        await document_jobs.set_lane(read, Lane.HEAVY)
+    with pytest.raises(ValueError, match="no such job"):
+        await document_jobs.set_lane(9999, Lane.HEAVY)
+
+
+async def test_count_unit_failure_counts_at_the_same_unit_and_returns_the_total(
+    queue: None,
+) -> None:
+    first = await _insert(_new("1"))
+    second = await _insert(_new("2"))
+    await document_jobs.claim_next(_LIGHT)
+
+    assert await document_jobs.count_unit_failure(first) == 1
+    assert await document_jobs.count_unit_failure(first) == 2
+    with pytest.raises(ValueError, match="reading"):
+        await document_jobs.count_unit_failure(second)  # still queued
+
+    assert (await _only_job(first)).unit_failures == 2
+    assert (await _only_job(second)).unit_failures == 0
+
+
+async def test_staging_a_new_unit_clears_the_failures_in_the_same_write(queue: None) -> None:
+    job_id = await _insert(_new())
+    await document_jobs.claim_next(_LIGHT)
+    await document_jobs.stage_unit(job_id, 0, "primera", None)
+    await document_jobs.count_unit_failure(job_id)
+    await document_jobs.count_unit_failure(job_id)
+
+    await document_jobs.stage_unit(job_id, 1, "segunda", None)  # the job got past the failed unit
+
+    job = await _only_job(job_id)
+    assert (job.units_done, job.unit_failures) == (2, 0)
+    assert await document_jobs.count_unit_failure(job_id) == 1  # the next failure is the first
+
+
+async def test_staging_a_unit_again_keeps_the_failures(queue: None) -> None:
+    job_id = await _insert(_new())
+    await document_jobs.claim_next(_LIGHT)
+    await document_jobs.stage_unit(job_id, 0, "primera", None)
+    await document_jobs.count_unit_failure(job_id)
+
+    await document_jobs.stage_unit(job_id, 0, "primera, de nuevo", 0.5)  # an upsert: no progress
+
+    job = await _only_job(job_id)
+    assert (job.units_done, job.unit_failures) == (1, 1)
+
+
+def test_now_utc_is_an_aware_utc_instant() -> None:
+    moment = document_jobs.now_utc()
+
+    assert moment.tzinfo is not None
+    assert moment.utcoffset() == timedelta(0)
+
+
+async def test_set_units_total_records_what_the_child_counted(queue: None) -> None:
+    job_id = await _insert(_new())
+    await document_jobs.claim_next(_LIGHT)
+
+    await document_jobs.set_units_total(job_id, 42)
+
+    assert (await _only_job(job_id)).units_total == 42
+    with pytest.raises(ValueError, match="units"):
+        await document_jobs.set_units_total(job_id, -1)
+
+
+async def test_claim_next_takes_a_heavy_job_only_when_it_is_marked_now(queue: None) -> None:
+    unmarked = await _insert(_new("1", lane=Lane.HEAVY))
+    marked = await _insert(_new("2", lane=Lane.HEAVY))
+    async with db.transaction() as conn:
+        await document_jobs.mark_now(conn, marked)
+
+    claimed = await document_jobs.claim_next(_LIGHT, only_marked=_HEAVY)
+    again = await document_jobs.claim_next(_LIGHT, only_marked=_HEAVY)
+
+    assert claimed is not None
+    assert claimed.id == marked  # the older, unmarked one waits for the window
+    assert again is not None
+    assert again.id == marked  # a resume: it is reading now
+    assert await _state_of(unmarked) == "queued"
+
+
+async def test_claim_next_does_not_resume_an_unmarked_heavy_job_outside_its_lanes(
+    queue: None,
+) -> None:
+    heavy = await _insert(_new("1", lane=Lane.HEAVY))
+    light = await _insert(_new("2", lane=Lane.LIGHT))
+    await document_jobs.claim_next(_HEAVY)  # a window that has closed left it reading
+
+    claimed = await document_jobs.claim_next(_LIGHT, only_marked=_HEAVY)
+
+    assert claimed is not None
+    assert claimed.id == light
+    assert await _state_of(heavy) == "reading"
+
+
+async def test_claim_next_with_the_heavy_lane_open_ignores_the_mark(queue: None) -> None:
+    heavy = await _insert(_new("1", lane=Lane.HEAVY))
+
+    claimed = await document_jobs.claim_next(_BOTH, only_marked=_HEAVY)
+
+    assert claimed is not None
+    assert claimed.id == heavy
+
+
+async def test_claim_next_skips_the_formats_and_the_ids_it_is_told_to(queue: None) -> None:
+    audio = await _insert(
+        NewJob("1" * 64, _CANARY_NAME, "audio", Lane.LIGHT, "normal", units_total=0)
+    )
+    broken = await _insert(_new("2"))
+    fine = await _insert(_new("3"))
+
+    claimed = await document_jobs.claim_next(
+        _LIGHT, skip_formats=frozenset({"audio"}), skip_ids=frozenset({broken})
+    )
+
+    assert claimed is not None
+    assert claimed.id == fine
+    assert await _state_of(audio) == "queued"
+    assert await _state_of(broken) == "queued"
+
+
+def test_the_worker_refusal_reasons_are_closed_and_distinct() -> None:
+    reasons = (
+        document_jobs.ORIGINAL_MISSING,
+        document_jobs.ORIGINAL_CHANGED,
+        document_jobs.UNREADABLE_PAGES,
+    )
+
+    assert len(set(reasons)) == len(reasons)
+    assert set(reasons) <= REFUSAL_REASONS
+    assert document_sections.TOO_LONG in REFUSAL_REASONS
+    assert document_extract.TOO_HEAVY in REFUSAL_REASONS
+    assert not set(reasons) & document_gate.CLOSED_REASONS
+    for reason in reasons:
+        assert reason.endswith(".")
+        assert "vos" not in reason.split()  # tuteo neutro, never voseo

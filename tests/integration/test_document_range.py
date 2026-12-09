@@ -352,6 +352,20 @@ async def test_a_cancel_already_set_starts_no_child(
     assert asked == []
 
 
+async def test_a_child_that_cannot_be_started_is_the_machines_failure_not_the_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def no_room(*_args: object, **_kwargs: object) -> None:
+        raise OSError(1455, "paging file too small")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", no_room)
+
+    outcome, handed = await _range(_fake_file(tmp_path, "pdf"), 0, 1)
+
+    assert outcome == RangeOutcome(unavailable=True)  # no refusal: the file may be fine
+    assert handed == []
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="the priority class is a Windows one")
 async def test_the_child_runs_below_normal_priority_on_windows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

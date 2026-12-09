@@ -311,7 +311,8 @@ The table is STRICT. `length` of a BLOB counts bytes on every supported SQLite (
 | `state` | TEXT | NOT NULL, `queued` (default), `reading`, `read`, `approved`, `stored`, `refused` or `cancelled`; the last three are final |
 | `units_total` | INTEGER | NOT NULL, default 0, at least 0: how many units the file has (0 when unknown) |
 | `units_done` | INTEGER | NOT NULL, default 0: how many units are staged (set by `stage_unit`) |
-| `unit_failures` | INTEGER | NOT NULL, default 0: how many units failed to read |
+| `unit_failures` | INTEGER | NOT NULL, default 0: how many times in a row the job has failed at the same unit, its next unread one (a batch that reads past it resets it to 0; the worker refuses the job at the third) |
+| `read_now` | INTEGER | NOT NULL, default 0, `0` or `1`: the owner's mark «read this one now» (`docs queue --now`, written while the server runs); the worker reads a heavy job outside the night window only when it is `1` |
 | `refusal_reason` | TEXT | 1 to 200 characters, one of the closed Spanish reasons (the code checks the set); required when the state is `refused`; a `cancelled` job may carry one |
 | `replaces_source_id` | INTEGER | FK `document_sources`, SET NULL: the source a re-read or an approved new version replaces |
 | `title` | TEXT | 1 to 120 characters; set by `approve`, required when the state is `approved`, NULL once the job has ended |

@@ -23,12 +23,14 @@ from typing import TYPE_CHECKING, Final, cast, get_args
 from server import db
 from server.exceptions import BrainMemoryError
 from server.memory import document_gate
+from server.memory.document_extract import TOO_HEAVY
 from server.memory.document_gate import DocumentFileFormat
+from server.memory.document_sections import TOO_LONG
 from server.memory.document_store import DocumentLevel
 from server.timestamps import day_text, instant_text
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     import aiosqlite
 
@@ -37,9 +39,13 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "DUPLICATE",
+    "EVENT",
     "FINAL_STATES",
     "LIVE_STATES",
+    "ORIGINAL_CHANGED",
+    "ORIGINAL_MISSING",
     "REFUSAL_REASONS",
+    "UNREADABLE_PAGES",
     "DocumentJob",
     "DocumentJobExistsError",
     "JobApproval",
@@ -50,22 +56,38 @@ __all__ = [
     "advance",
     "approve",
     "claim_next",
+    "count_unit_failure",
     "finish",
     "insert_job",
     "live_jobs",
+    "mark_now",
+    "now_utc",
+    "set_lane",
+    "set_units_total",
     "stage_unit",
     "staged_units",
 ]
 
 #: The SQLite error name of a violated unique index (the live-file index of migration 026).
 _UNIQUE_VIOLATION: Final = "SQLITE_CONSTRAINT_UNIQUE"
-#: The log event of every state change of a job.
-_EVENT: Final = "document.job"
+#: The log event of every state change of a job, and of every step the worker takes on one.
+EVENT: Final = "document.job"
 
 #: Refusals of the queue itself, closed Spanish sentences like ``document_gate.CLOSED_REASONS``.
 DUPLICATE: Final = "Ese documento ya está cargado o esperando en la cola."
-#: The reasons of the queue's own refusals; a refusal may also carry any gate reason.
-REFUSAL_REASONS: Final = frozenset({DUPLICATE})
+#: The original left ``queue/<job_id>/`` (the folder or the file is gone) before it was read.
+ORIGINAL_MISSING: Final = "Ese archivo ya no está en la cola; vuelve a copiarlo."
+#: The original is not the file that was queued (another hash, a link, a second name for it).
+ORIGINAL_CHANGED: Final = "Ese archivo cambió después de entrar en la cola; vuelve a copiarlo."
+#: Pages that failed to read again and again: three failures end the job.
+UNREADABLE_PAGES: Final = "Hay páginas que no pude leer tras varios intentos; no lo guardo."
+#: The reasons of the queue's own refusals, and the two the reading adds to the gate's: a page too
+#: heavy for the child (``document_extract.TOO_HEAVY``) and a document that would cut into more
+#: sections than its format allows (``document_sections.TOO_LONG``). A refusal may also carry any
+#: gate reason.
+REFUSAL_REASONS: Final = frozenset(
+    {DUPLICATE, ORIGINAL_MISSING, ORIGINAL_CHANGED, UNREADABLE_PAGES, TOO_HEAVY, TOO_LONG}
+)
 _ALLOWED_REASONS: Final = REFUSAL_REASONS | document_gate.CLOSED_REASONS
 
 
@@ -106,7 +128,7 @@ _LIVE_MARKS: Final = ", ".join("?" for _ in LIVE_STATES)
 _LIVE_VALUES: Final = tuple(sorted(state.value for state in LIVE_STATES))
 _JOB_COLUMNS: Final = (
     "id, file_sha256, file_name, format, lane, suggested_level, state, units_total, units_done, "
-    "unit_failures, refusal_reason, replaces_source_id, title, level, document_date"
+    "unit_failures, refusal_reason, replaces_source_id, title, level, document_date, read_now"
 )
 
 
@@ -172,7 +194,8 @@ class DocumentJob:
     """One job as the queue reads it; its ``repr`` never shows the file name or the title.
 
     ``file_name``, ``title`` and ``document_date`` are ``None`` once the job has ended (``finish``
-    erases them); ``live_jobs`` returns live jobs, whose file name is always set.
+    erases them); ``live_jobs`` returns live jobs, whose file name is always set. ``read_now`` is the
+    owner's mark «read this one now»: it opens the heavy lane for the job outside its window.
     """
 
     id: int
@@ -190,15 +213,21 @@ class DocumentJob:
     title: str | None = field(repr=False)
     level: DocumentLevel | None
     document_date: date | None
+    read_now: bool = False
+
+
+def now_utc() -> datetime:
+    """The current aware UTC instant: the one clock of the document modules.
+
+    Read here and not through ``cognition.clock``: a ``memory`` module does not import the
+    cognition layer (an architecture guard), and the worker's loop uses this one too.
+    """
+    return datetime.now(UTC)
 
 
 def _instant() -> str:
-    """The current instant as the 32-character UTC text every writer stores.
-
-    Read here and not through ``cognition.clock``: a ``memory`` module does not import the
-    cognition layer (an architecture guard).
-    """
-    return instant_text(datetime.now(UTC))
+    """The current instant as the 32-character UTC text every writer stores."""
+    return instant_text(now_utc())
 
 
 _FORMATS: Final[frozenset[str]] = frozenset(get_args(DocumentFileFormat.__value__))
@@ -237,6 +266,7 @@ def _job_from(row: sqlite3.Row | tuple[object, ...]) -> DocumentJob:
         title=None if row[12] is None else str(row[12]),
         level=None if row[13] is None else _level_of(str(row[13])),
         document_date=None if row[14] is None else date.fromisoformat(str(row[14])),
+        read_now=bool(row[15]),
     )
 
 
@@ -250,7 +280,7 @@ def _log_change(
         "new" if before is None else before.value,
         after.value,
         extra={
-            "event": _EVENT,
+            "event": EVENT,
             "job_id": job_id,
             "from_state": None if before is None else before.value,
             "to_state": after.value,
@@ -334,48 +364,99 @@ async def insert_job(conn: aiosqlite.Connection, job: NewJob) -> int:
     return job_id
 
 
+@dataclass(frozen=True)
+class _Eligible:
+    """The ``WHERE`` terms (and their values) saying which jobs one claim may take."""
+
+    sql: str
+    values: tuple[str | int, ...]
+
+
+def _marks(values: Sequence[object]) -> str:
+    return ", ".join("?" for _ in values)
+
+
+def _eligible(
+    lanes: frozenset[Lane],
+    only_marked: frozenset[Lane],
+    skip_formats: frozenset[DocumentFileFormat],
+    skip_ids: frozenset[int],
+) -> _Eligible | None:
+    """The terms of a claim, or ``None`` when no lane can be read at all."""
+    open_lanes = sorted(lane.value for lane in lanes)
+    marked = sorted(lane.value for lane in only_marked - lanes)
+    terms: list[str] = []
+    values: list[str | int] = []
+    if open_lanes:
+        terms.append(f"lane IN ({_marks(open_lanes)})")
+        values += open_lanes
+    if marked:
+        terms.append(f"(lane IN ({_marks(marked)}) AND read_now = 1)")
+        values += marked
+    if not terms:
+        return None
+    sql = f"({' OR '.join(terms)})"
+    if skip_formats:
+        sql += f" AND format NOT IN ({_marks(sorted(skip_formats))})"
+        values += sorted(skip_formats)
+    if skip_ids:
+        sql += f" AND id NOT IN ({_marks(sorted(skip_ids))})"
+        values += sorted(skip_ids)
+    return _Eligible(sql, tuple(values))
+
+
 async def _oldest(
-    conn: aiosqlite.Connection, state: JobState, lanes: list[str]
+    conn: aiosqlite.Connection, state: JobState, eligible: _Eligible
 ) -> DocumentJob | None:
-    marks = ", ".join("?" for _ in lanes)
     cursor = await conn.execute(
         f"SELECT {_JOB_COLUMNS} FROM document_jobs "  # noqa: S608
-        f"WHERE state = ? AND lane IN ({marks}) ORDER BY id LIMIT 1",
-        (state.value, *lanes),
+        f"WHERE state = ? AND {eligible.sql} ORDER BY id LIMIT 1",
+        (state.value, *eligible.values),
     )
     row = await cursor.fetchone()
     await cursor.close()
     return None if row is None else _job_from(row)
 
 
-async def claim_next(lanes: frozenset[Lane]) -> DocumentJob | None:
+async def claim_next(
+    lanes: frozenset[Lane],
+    *,
+    only_marked: frozenset[Lane] = frozenset(),
+    skip_formats: frozenset[DocumentFileFormat] = frozenset(),
+    skip_ids: frozenset[int] = frozenset(),
+) -> DocumentJob | None:
     """Take the next job of *lanes* to read: ``queued`` -> ``reading``, or a resume.
 
     The oldest job already ``reading`` comes first (a restart left it there; no state changes);
-    otherwise the oldest ``queued`` one moves to ``reading``. Oldest is the lowest id.
+    otherwise the oldest ``queued`` one moves to ``reading``. Oldest is the lowest id. A lane in
+    *only_marked* (and not in *lanes*) lends only the jobs the owner marked «now» (``mark_now``),
+    whether they are reading or queued.
 
     Args:
-        lanes: The lanes this worker reads.
+        lanes: The lanes this worker reads whatever the mark.
+        only_marked: The lanes it reads only for the jobs marked «now».
+        skip_formats: Stored formats it does not read (the worker has no reader for them yet).
+        skip_ids: Jobs it has given up on in this process.
 
     Returns:
-        The job, or ``None`` when no job of those lanes is reading or queued.
+        The job, or ``None`` when no eligible job is reading or queued.
     """
-    names = sorted(lane.value for lane in lanes)
-    if not names:
+    eligible = _eligible(lanes, only_marked, skip_formats, skip_ids)
+    if eligible is None:
         return None
     # Read first, without the write lock: an idle worker polling an empty queue must not contend
     # with the owner's approval or a turn's write. Only a queued row to move opens a transaction.
     conn = db.get_conn()
-    resumed = await _oldest(conn, JobState.READING, names)
+    resumed = await _oldest(conn, JobState.READING, eligible)
     if resumed is not None:
         return resumed
-    if await _oldest(conn, JobState.QUEUED, names) is None:
+    if await _oldest(conn, JobState.QUEUED, eligible) is None:
         return None
     async with db.transaction() as write:
-        resumed = await _oldest(write, JobState.READING, names)  # checked again under the lock
+        resumed = await _oldest(write, JobState.READING, eligible)  # checked again under the lock
         if resumed is not None:
             return resumed
-        queued = await _oldest(write, JobState.QUEUED, names)
+        queued = await _oldest(write, JobState.QUEUED, eligible)
         if queued is None:
             return None
         await write.execute(
@@ -390,6 +471,8 @@ async def stage_unit(job_id: int, unit_index: int, text: str, ocr_confidence: fl
     """Keep one unit's text of a job being read, replacing the one at that index (no state change).
 
     A job's ``units_done`` is the number of units staged, so a unit read again does not count twice.
+    A new unit also resets ``unit_failures`` to 0 in the same write: the job got past the unit it
+    had failed at.
 
     Args:
         job_id: A job in ``reading``.
@@ -414,10 +497,15 @@ async def stage_unit(job_id: int, unit_index: int, text: str, ocr_confidence: fl
             "DO UPDATE SET text = excluded.text, ocr_confidence = excluded.ocr_confidence",
             (job_id, unit_index, text, ocr_confidence),
         )
+        # One write: a unit that is new moves the job past the unit it may have failed at, so the
+        # failures at that unit end with it (a unit staged again changes neither count).
         await conn.execute(
-            "UPDATE document_jobs SET updated_at = ?, units_done = "
-            "(SELECT COUNT(*) FROM document_job_units WHERE job_id = ?) WHERE id = ?",
-            (_instant(), job_id, job_id),
+            "UPDATE document_jobs SET updated_at = ?, "
+            "unit_failures = CASE WHEN "
+            "(SELECT COUNT(*) FROM document_job_units WHERE job_id = ?) > units_done "
+            "THEN 0 ELSE unit_failures END, "
+            "units_done = (SELECT COUNT(*) FROM document_job_units WHERE job_id = ?) WHERE id = ?",
+            (_instant(), job_id, job_id, job_id),
         )
 
 
@@ -438,6 +526,140 @@ async def staged_units(job_id: int) -> list[StagedUnit]:
         )
         for row in rows
     ]
+
+
+_WAITING_OR_READING: Final = frozenset({JobState.QUEUED, JobState.READING})
+_READING: Final = frozenset({JobState.READING})
+
+
+async def _update_job(
+    conn: aiosqlite.Connection,
+    job_id: int,
+    allowed: frozenset[JobState],
+    assignment: str,
+    value: int | str,
+    what: str,
+) -> None:
+    """Set one column of a job whose state is in *allowed*, inside the caller's transaction.
+
+    Args:
+        conn: The connection of an open write transaction.
+        job_id: The job.
+        allowed: The states the write may be made in.
+        assignment: ``"<column> = ?"``, written by this module, never by a caller.
+        value: What the placeholder takes.
+        what: The write, for the error when the state is wrong.
+
+    Raises:
+        ValueError: If the job does not exist or is in a state outside *allowed*.
+    """
+    state = await _current_state(conn, job_id)
+    if state not in allowed:
+        raise ValueError(f"{what}: the job is {state.value}")
+    await conn.execute(
+        f"UPDATE document_jobs SET {assignment}, updated_at = ? WHERE id = ?",  # noqa: S608
+        (value, _instant(), job_id),
+    )
+
+
+async def mark_now(conn: aiosqlite.Connection, job_id: int) -> None:
+    """Mark a job «read this one now» inside the caller's transaction (no state change).
+
+    The worker then reads it in the heavy lane outside the night window too. The CLI writes it
+    while the server runs (Plan 0093 Task 7); marking twice is no error.
+
+    Args:
+        conn: The connection of an open write transaction.
+        job_id: A job that is ``queued`` or ``reading``.
+
+    Raises:
+        ValueError: If the job does not exist or is not ``queued`` or ``reading``.
+    """
+    await _update_job(
+        conn,
+        job_id,
+        _WAITING_OR_READING,
+        "read_now = ?",
+        1,
+        "a job is marked now only while it is read",
+    )
+
+
+async def set_lane(job_id: int, lane: Lane) -> None:
+    """Move a job that is ``queued`` or ``reading`` to another lane (no state change).
+
+    Args:
+        job_id: The job.
+        lane: The lane that reads it from now on.
+
+    Raises:
+        ValueError: If the job does not exist or is not ``queued`` or ``reading``.
+    """
+    async with db.transaction() as conn:
+        await _update_job(
+            conn,
+            job_id,
+            _WAITING_OR_READING,
+            "lane = ?",
+            lane.value,
+            "a lane changes before the job is read",
+        )
+
+
+async def set_units_total(job_id: int, units_total: int) -> None:
+    """Record how many units the child counted in a job that is ``reading`` (no state change).
+
+    Args:
+        job_id: The job.
+        units_total: The pages (or 1) of the file; at least 0.
+
+    Raises:
+        ValueError: If *units_total* is negative, the job does not exist or is not ``reading``.
+    """
+    if units_total < 0:
+        raise ValueError("a file has zero units or more")
+    async with db.transaction() as conn:
+        await _update_job(
+            conn,
+            job_id,
+            _READING,
+            "units_total = ?",
+            units_total,
+            "units are counted while reading",
+        )
+
+
+async def count_unit_failure(job_id: int) -> int:
+    """Count one failure at the job's next unread unit and return the count (no state change).
+
+    The count is of consecutive failures at the same unit: ``stage_unit`` resets it when the job
+    reads past that unit, so isolated failures never add up to the third (the worker refuses the
+    job at the third).
+
+    Args:
+        job_id: The job, ``reading``.
+
+    Returns:
+        How many times in a row the job has failed at its next unread unit.
+
+    Raises:
+        ValueError: If the job does not exist or is not ``reading``.
+    """
+    async with db.transaction() as conn:
+        await _update_job(
+            conn,
+            job_id,
+            _READING,
+            "unit_failures = unit_failures + ?",
+            1,
+            "a failure counts while reading",
+        )
+        cursor = await conn.execute(
+            "SELECT unit_failures FROM document_jobs WHERE id = ?", (job_id,)
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+    return 0 if row is None else int(row[0])
 
 
 async def live_jobs() -> list[DocumentJob]:

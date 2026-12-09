@@ -120,6 +120,9 @@ class RangeOutcome:
         refusal: A closed reason (``document_gate.CLOSED_REASONS`` or ``TOO_HEAVY``): the batch
             gave up and the worker decides what the job does with it.
         cancelled: The batch was stopped by its cancel event; the units already handed over stay.
+        unavailable: The child could not be started (the machine had no room for a process): the
+            failure is the machine's, not the file's, so there is no refusal and no unit; the
+            worker leaves the job as it is and tries again.
     """
 
     units_total: int = 0
@@ -128,6 +131,7 @@ class RangeOutcome:
     failed_unit: int | None = None
     refusal: str | None = None
     cancelled: bool = False
+    unavailable: bool = False
 
 
 def projected_too_many_sections(
@@ -511,7 +515,7 @@ async def _read_in_child(
         )
     except OSError:
         logger.warning("The document child could not be started", exc_info=True)
-        return RangeOutcome(refusal=UNREADABLE)
+        return RangeOutcome(unavailable=True)
     watch = ChildWatch(rule, token, None)
     unit_bytes = MAX_PAGE_BYTES if rule.per_unit else MAX_CHILD_OUTPUT
     feed = _UnitFeed(token, first, count, unit_bytes, on_unit, cancel, watch.run)
@@ -576,8 +580,10 @@ async def read_range(
 
     What the worker does with an outcome. ``refusal is None``: the batch is done (``cancelled``
     or not). ``failed_unit`` set: that one unit failed (its deadline, a crash, a page too heavy,
-    a malformed unit); the three strikes on one unit (``document_jobs.unit_failures``) are the
-    worker's, which holds the job's row, and the batch may be tried again until they are used up.
+    a malformed unit); the three strikes in a row on that same unit (``document_jobs.unit_failures``)
+    are the worker's, which holds the job's row, and the batch may be tried again until they are
+    used up. ``unavailable``: no child could be started; nothing is the file's fault, the worker
+    retries later and never refuses the job for it.
     ``refusal`` set with ``failed_unit is None``: the file itself is refused (a link, no text,
     too many pages, a gate reason) or the child failed before it counted the pages (a parser that
     hangs on a crafted file): the job ends with that reason and is not retried.

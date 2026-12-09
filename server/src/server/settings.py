@@ -237,6 +237,29 @@ class Settings(BaseSettings):
     # `inbox/normal/` and `inbox/sensitive/` (the level the folder suggests) and `queue/<job>/`
     # (a taken file, under a fixed name). One volume, so taking a file is one atomic rename.
     documents_dir: Path = Path("data/documents")
+    # ADR 0043 decision 8 (Plan 0093 Task 5): the worker that takes the inbox's files and reads the
+    # queued jobs in batches inside the running server. Kill-switch, off in the code: with it off the
+    # worker is never started and the intake never runs. It also needs MEMORY_ENABLED. Every number
+    # below is a starting value, measured in Task 14 on Pipec's laptop.
+    document_queue_enabled: bool = False
+    # Seconds between two ticks of the worker when it had no batch to run; the inbox's stability
+    # rule (the same size and time on two ticks) means a dropped file is taken two ticks later.
+    document_queue_poll_s: float = Field(default=10.0, gt=0.0)
+    # The heavy lane (a scan to OCR, a recording) reads only inside this window, in the household's
+    # local time, or for a job marked «now». `HH:MM-HH:MM`; a window may cross midnight; a window
+    # that ends where it starts is never open.
+    document_queue_window: str = Field(
+        default="01:00-06:00",
+        pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]-([01][0-9]|2[0-3]):[0-5][0-9]$",
+    )
+    # Pages one batch reads before the worker lets go of the child and the gate is looked at again.
+    document_queue_batch_pages: PositiveInt = 10
+    # Seconds the worker waits after a batch before it looks for the next one.
+    document_queue_pause_s: float = Field(default=5.0, gt=0.0)
+    # A batch starts only above this much free memory, in MB: the child's own cap
+    # (DOCUMENT_CHILD_MEMORY_MB, 1500) plus about 1 GB, so the model of a turn that arrives
+    # mid-batch still finds room while the child is being killed. Unknown free memory starts none.
+    document_queue_min_free_mb: PositiveInt = 2500
     robot_character: str = "iroko"
     # Re-read character markdown profiles from disk on every request when
     # they change (prompt-engineering aid). OFF by default: production loads
