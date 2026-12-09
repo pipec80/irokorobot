@@ -254,6 +254,11 @@ class Settings(BaseSettings):
     )
     # Pages one batch reads before the worker lets go of the child and the gate is looked at again.
     document_queue_batch_pages: PositiveInt = 10
+    # Minutes of a recording one batch reads (decoded, then heard one window at a time by the
+    # server's own Whisper) before the gate is looked at again. A starting value, measured in Task
+    # 14. At most 20: a batch's windows (2.56 MB each in base64) travel on the child's stdout,
+    # which the reader bounds at 64 MB.
+    document_queue_batch_minutes: int = Field(default=5, gt=0, le=20)
     # Seconds the worker waits after a batch before it looks for the next one.
     document_queue_pause_s: float = Field(default=5.0, gt=0.0)
     # A batch starts only above this much free memory, in MB: the child's own cap

@@ -9,6 +9,9 @@ chunks, filtered at the byte level, with the decoding of a unit done in a thread
 unit and the memory cap are the whole-file reader's (``ChildWatch``, ``document_extract._child_command``); the child's
 side of the protocol, and its entry point, stay in ``document_extract``, which this module imports
 and which never imports it. Nothing here logs a text, a title or a path.
+
+This module reads pages. A recording's minute windows are read through the same child by
+``document_range_media``, which imports ``read_in_child`` from here.
 """
 
 from __future__ import annotations
@@ -60,7 +63,9 @@ __all__ = [
     "MIN_UNITS_PROJECTED",
     "RangeOutcome",
     "UnitSink",
+    "check_range",
     "projected_too_many_sections",
+    "read_in_child",
     "read_range",
 ]
 
@@ -123,6 +128,9 @@ class RangeOutcome:
         unavailable: The child could not be started (the machine had no room for a process): the
             failure is the machine's, not the file's, so there is no refusal and no unit; the
             worker leaves the job as it is and tries again.
+        end_unproven: A recording's batch was full, so it did not see the end of the recording
+            (``units_total`` is the declared length, which may be short): the worker does not
+            finish the job on it. Always ``False`` for pages, whose total the child counts.
     """
 
     units_total: int = 0
@@ -132,6 +140,7 @@ class RangeOutcome:
     refusal: str | None = None
     cancelled: bool = False
     unavailable: bool = False
+    end_unproven: bool = False
 
 
 def projected_too_many_sections(
@@ -306,14 +315,15 @@ async def _follow_stderr(stream: asyncio.StreamReader, watch: ChildWatch, token:
 
 
 def _unit_of(
-    payload: bytes, *, first: int, count: int, expected: int, total: int | None
+    payload: bytes, *, first: int, count: int, expected: int, total: int | None, clean: bool = True
 ) -> tuple[int, str, float | None, bool]:
     """A unit from the child's JSON: ``(index, text, confidence, went through the OCR)``.
 
     The child is never trusted: exactly the four keys, the right types, a confidence from 0 to 1,
     and the index the batch is up to (the child reads in order, so none is skipped nor repeated),
     inside the range and the pages it counted. It runs in a thread: a big unit is parsed and
-    cleaned there, not on the loop.
+    cleaned there, not on the loop. With ``clean=False`` the text is kept as it came (a recording
+    window's base64, which is no text to clean).
 
     Raises:
         DocumentRefusedError: ``UNREADABLE`` for anything else.
@@ -335,7 +345,8 @@ def _unit_of(
         raise DocumentRefusedError(UNREADABLE)
     if not first <= index < first + count or (total is not None and index >= total):
         raise DocumentRefusedError(UNREADABLE)
-    return index, clean_text(page[0]).strip(), page[1], ocr
+    text = clean_text(page[0]).strip() if clean else page[0]
+    return index, text, page[1], ocr
 
 
 @dataclass
@@ -353,6 +364,9 @@ class _UnitFeed:
     ocr: int = 0
     last: int | None = None
     closed: bool = False
+    #: The units are a recording's windows: their text is base64 audio (never cleaned) and the
+    #: total the child reported is an estimate (a window past it is still a window).
+    recording: bool = False
 
     def _stopped(self) -> bool:
         return self.closed or self.cancel.is_set()
@@ -394,7 +408,8 @@ class _UnitFeed:
             first=self.first,
             count=self.count,
             expected=expected,
-            total=self.run.total,
+            total=None if self.recording else self.run.total,
+            clean=not self.recording,
         )
         if self._stopped():
             return
@@ -493,14 +508,28 @@ def _units_expected(rule: FormatRule, first: int, count: int, run: ChildRun) -> 
     return None if run.total is None else len(page_range(first, count, run.total))
 
 
-async def _read_in_child(
+async def read_in_child(
     path: Path,
     rule: FormatRule,
     unit_range: tuple[int, int],
     on_unit: UnitSink,
     cancel: asyncio.Event,
+    *,
+    window_bytes: int | None = None,
 ) -> RangeOutcome:
-    """One batch through the isolated child, started below normal priority."""
+    """One batch through the isolated child, started below normal priority.
+
+    Args:
+        path: The file.
+        rule: Its rule.
+        unit_range: The first unit and how many.
+        on_unit: Handed each unit as it arrives.
+        cancel: Set to kill the child.
+        window_bytes: Set only by a recording's reader (``document_range_media``): the units are
+            raw audio windows in base64, not pages. Each may take this many bytes on stdout, its
+            text is handed over as it came (never cleaned), the child's total is an estimate, and
+            a batch shorter than its range is no loss (it met the end of the recording).
+    """
     first, count = unit_range
     token = secrets.token_hex(TOKEN_BYTES)
     # The one name the tests replace (the whole-file reader looks it up in the same module).
@@ -517,14 +546,20 @@ async def _read_in_child(
         logger.warning("The document child could not be started", exc_info=True)
         return RangeOutcome(unavailable=True)
     watch = ChildWatch(rule, token, None)
-    unit_bytes = MAX_PAGE_BYTES if rule.per_unit else MAX_CHILD_OUTPUT
-    feed = _UnitFeed(token, first, count, unit_bytes, on_unit, cancel, watch.run)
+    recording = window_bytes is not None
+    unit_bytes = window_bytes or (MAX_PAGE_BYTES if rule.per_unit else MAX_CHILD_OUTPUT)
+    feed = _UnitFeed(
+        token, first, count, unit_bytes, on_unit, cancel, watch.run, recording=recording
+    )
     cancelled, refusal = False, None
     try:
         cancelled = await _supervise(child, watch, feed, cancel)
         if not cancelled:
             refusal = exit_refusal(child.returncode, watch.run)
-            if refusal is None and feed.read != _units_expected(rule, first, count, watch.run):
+            # A recording that ends sooner than its batch is no loss: its end is what the batch
+            # found (the declared length is an estimate); only pages are counted against a range.
+            missing = not recording and feed.read != _units_expected(rule, first, count, watch.run)
+            if refusal is None and missing:
                 refusal = UNREADABLE  # a child that ends well with units missing lost pages
     except DocumentRefusedError as exc:
         refusal = exc.reason
@@ -534,7 +569,8 @@ async def _read_in_child(
         # The unit after the last one handed over, if it is inside this batch and the document:
         # a crash after the batch was handed over whole belongs to no unit of it.
         on = first if feed.last is None else feed.last + 1
-        failed_unit = on if on < min(first + count, total) else None
+        end = first + count if recording else min(first + count, total)
+        failed_unit = on if on < end else None
     return RangeOutcome(
         units_total=total,
         units_read=feed.read,
@@ -549,6 +585,12 @@ async def _read_text_unit(path: Path, on_unit: UnitSink) -> RangeOutcome:
     """A Markdown or text file's one unit, read in a thread (it is parsed by nothing else)."""
     await on_unit(0, await asyncio.to_thread(read_utf8, path), None)
     return RangeOutcome(units_total=1, units_read=1)
+
+
+def check_range(first: int, count: int) -> None:
+    """Refuse a range that starts below zero or counts nothing (a programming error)."""
+    if first < 0 or count <= 0:
+        raise ValueError(f"a range starts at 0 or more and counts at least 1: {first}, {count}")
 
 
 async def read_range(
@@ -604,8 +646,7 @@ async def read_range(
     """
     if rule.stored in MINUTES:
         raise ValueError("a recording is read by minute windows, not by this reader")
-    if first < 0 or count <= 0:
-        raise ValueError(f"a range starts at 0 or more and counts at least 1: {first}, {count}")
+    check_range(first, count)
     if cancel.is_set():
         return RangeOutcome(cancelled=True)
     try:
@@ -616,4 +657,4 @@ async def read_range(
             return await _read_text_unit(path, on_unit)
     except DocumentRefusedError as exc:
         return RangeOutcome(refusal=exc.reason)
-    return await _read_in_child(path, rule, (first, count), on_unit, cancel)
+    return await read_in_child(path, rule, (first, count), on_unit, cancel)

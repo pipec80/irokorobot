@@ -33,11 +33,15 @@ is read, one stdout line ``<token> unit <json>`` (``{"index", "text", "confidenc
 the index from zero), with the same progress, ``layer``, ``scan`` and refusal lines on stderr.
 ``document_range.read_range`` is its parent inside the server (this module is only the child's
 side of that protocol, and the entry point of the child); ``extract_text``, the synchronous
-whole-file call of ``iroko-admin docs add``, is unchanged.
+whole-file call of ``iroko-admin docs add``, is unchanged. A recording's range (Plan 0093 Task 6)
+only decodes: each unit is one minute's raw PCM (16 kHz, mono, int16) in base64 as the unit's
+``text`` (no confidence, no OCR), and the child never loads Whisper; the server's own process
+hears the windows (``document_range_media.read_recording_range``).
 """
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import functools
@@ -1080,11 +1084,27 @@ def _whole_unit(stored: str, path: Path, first: int) -> None:
     _tell_unit(0, (text, min(scores) if scores else None), stored == "image")
 
 
+def _media_range(path: Path, first: int, count: int) -> None:
+    """The minutes *first* to *first + count - 1* of a recording, each written as it is decoded.
+
+    Audio contract: each unit's ``text`` is the minute's raw PCM, 16 kHz, mono, int16 (no WAV
+    header), base64-encoded. No Whisper is loaded here.
+    """
+    from server.memory.document_media import media_windows  # noqa: PLC0415 - loads PyAV only
+
+    def emit(index: int, pcm: bytes) -> None:
+        _tell_unit(index, (base64.b64encode(pcm).decode("ascii"), None), False)
+
+    media_windows(path, first, count, progress=_report, emit=emit)
+
+
 def _stream_units(stored: str, path: Path, unit_range: tuple[int, int]) -> None:
     """Read the units of *unit_range* and write each one as it is read."""
     first, count = unit_range
     if stored == "pdf":
         _pdf_range(path, first, count, _report, _tell_unit)
+    elif stored in MINUTES:
+        _media_range(path, first, count)
     else:
         _whole_unit(stored, path, first)
 

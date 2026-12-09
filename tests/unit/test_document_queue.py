@@ -8,12 +8,17 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from pydantic import ValidationError
 import pytest
 from server.memory import document_queue, document_sections
+from server.memory.document_extract import ExtractedText
 from server.memory.document_jobs import StagedUnit
 from server.settings import Settings, settings
+
+if TYPE_CHECKING:
+    from server.memory.document_gate import DocumentFileFormat
 
 pytestmark = pytest.mark.unit
 
@@ -138,6 +143,7 @@ def test_the_queue_settings_start_where_the_plan_says() -> None:
     assert fields["document_queue_poll_s"].default == 10.0
     assert fields["document_queue_window"].default == "01:00-06:00"
     assert fields["document_queue_batch_pages"].default == 10
+    assert fields["document_queue_batch_minutes"].default == 5
     assert fields["document_queue_pause_s"].default == 5.0
     assert fields["document_queue_min_free_mb"].default == 2500
 
@@ -150,6 +156,7 @@ def test_the_env_example_names_every_queue_setting_with_its_starting_value() -> 
         "DOCUMENT_QUEUE_POLL_S=10.0",
         "DOCUMENT_QUEUE_WINDOW=01:00-06:00",
         "DOCUMENT_QUEUE_BATCH_PAGES=10",
+        "DOCUMENT_QUEUE_BATCH_MINUTES=5",
         "DOCUMENT_QUEUE_PAUSE_S=5.0",
         "DOCUMENT_QUEUE_MIN_FREE_MB=2500",
     ):
@@ -179,7 +186,50 @@ def test_the_waits_are_above_zero(name: str) -> None:
         Settings.model_validate({name: 0})
 
 
-@pytest.mark.parametrize("name", ["document_queue_batch_pages", "document_queue_min_free_mb"])
+@pytest.mark.parametrize(
+    "name",
+    ["document_queue_batch_pages", "document_queue_batch_minutes", "document_queue_min_free_mb"],
+)
 def test_the_counts_are_above_zero(name: str) -> None:
     with pytest.raises(ValidationError):
         Settings.model_validate({name: 0})
+
+
+def test_a_batch_of_minutes_stays_within_what_the_childs_output_can_carry() -> None:
+    assert Settings(document_queue_batch_minutes=20).document_queue_batch_minutes == 20
+    with pytest.raises(ValidationError):
+        Settings(document_queue_batch_minutes=21)
+
+
+def _minutes(count: int, *, silent: frozenset[int] = frozenset()) -> list[StagedUnit]:
+    """*count* canary minutes of speech (about 700 characters each); *silent* ones are empty."""
+    return _units(
+        *(
+            ""
+            if index in silent
+            else " ".join(f"minuto {index} palabra canaria {word}." for word in range(30))
+            for index in range(count)
+        )
+    )
+
+
+@pytest.mark.parametrize("stored", ["audio", "video"])
+def test_a_recording_counts_its_sections_the_way_docs_add_stores_it(
+    stored: DocumentFileFormat,
+) -> None:
+    """``docs add`` joins the minutes into one page before the store cuts it (not a page each)."""
+    units = _minutes(30, silent=frozenset({3, 11}))
+    joined = "\n".join(unit.text for unit in units if unit.text)
+    as_stored = ExtractedText(stored, (joined,), (None,))
+    expected = len(
+        document_sections.cut_sections(as_stored, max_chars=document_sections.SECTION_MAX_CHARS)
+    )
+
+    counted = document_queue.sections_so_far(stored, units)
+
+    assert counted == expected
+    assert counted < len(units)  # a page per minute would give at least one section each
+
+
+def test_a_recording_of_only_silence_counts_no_section() -> None:
+    assert document_queue.sections_so_far("audio", _minutes(5, silent=frozenset(range(5)))) == 0

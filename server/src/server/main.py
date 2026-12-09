@@ -156,7 +156,9 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             if cfg.document_queue_enabled:
                 # Takes the files of the inbox and reads the queued documents in batches while
                 # nobody is talking; a turn cuts a batch short (Plan 0093). Off: byte-identical.
-                document_queue.start_queue()
+                # The queue never imports the speech module: the server's own Whisper is injected
+                # (ADR 0031 decision 11), so a recording's windows are heard by it, and only idle.
+                document_queue.start_queue(transcribe=stt.transcribe_recording_window)
                 stack.push_async_callback(document_queue.stop_queue)
             if cfg.recall_enabled:
                 # The first recall after a restart must not pay the cold load (ADR 0028 d. 10).

@@ -1049,3 +1049,13 @@ def test_the_range_reader_has_one_name_for_the_child_command_and_one_chunk_size(
     assert not hasattr(document_extract, "child_command")
     assert not hasattr(document_range, "child_command")
     assert document_range.READ_CHUNK is document_extract.READ_CHUNK
+
+
+async def test_the_pages_of_a_pdf_are_still_held_to_the_total_the_child_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_range_child(monkeypatch, "PR(0, 1)\nU(0)\nPR(1, 1)\nU(1)\n")
+
+    outcome, _handed = await _range(_fake_file(tmp_path, "pdf"), 0, 5)
+
+    assert outcome.refusal == _REFUSED_READING

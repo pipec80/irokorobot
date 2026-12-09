@@ -19,7 +19,10 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
+import wave
+import zlib
 
+import numpy as np
 from PIL import Image
 import pytest
 from server.idle_gate import IdleGate
@@ -29,17 +32,20 @@ from server.memory import (
     document_queue,
     document_sections,
 )
+from server.memory.document_gate import rule_for
 from server.memory.document_jobs import DocumentJob, JobState, Lane, NewJob
 from server.memory.document_range import RangeOutcome
+from server.memory.document_range_media import read_recording_range
 from server.settings import settings
 
 from server import db
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
 
     from server.memory.document_gate import DocumentFileFormat, FormatRule
     from server.memory.document_range import UnitSink
+    from server.memory.document_range_media import Transcribe
 
 pytestmark = pytest.mark.integration
 
@@ -73,6 +79,26 @@ _serial = counter(1)
 _DEFAULT_DATA = {".pdf": b"%%PDF-1.4 %s"}
 
 
+@dataclass
+class _Hearer:
+    """Stands in for ``stt.transcribe_recording_window``: a text that depends on the window's WAV."""
+
+    wavs: list[bytes] = field(default_factory=list, repr=False)
+    silent: bool = False
+    on_window: Callable[[int], None] | None = None
+
+    async def __call__(self, wav: bytes) -> str:
+        position = len(self.wavs)
+        self.wavs.append(wav)
+        if self.on_window is not None:
+            self.on_window(position)
+        return "" if self.silent else _heard(wav)
+
+
+def _heard(wav: bytes) -> str:
+    return f"minuto canario {zlib.crc32(wav):08x}"
+
+
 @dataclass(frozen=True)
 class _World:
     """What a test needs: the documents folder, the gate and the intake's stand-in."""
@@ -80,6 +106,7 @@ class _World:
     root: Path
     gate: IdleGate
     intake: AsyncMock
+    transcribe: _Hearer
 
 
 @pytest.fixture
@@ -106,7 +133,7 @@ async def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterato
     monkeypatch.setattr(document_queue, "available_ram_mb", lambda: 8000)
     monkeypatch.setattr(document_queue, "_state", document_queue._State())
     try:
-        yield _World(root=root, gate=gate, intake=intake)
+        yield _World(root=root, gate=gate, intake=intake, transcribe=_Hearer())
     finally:
         await document_queue.stop_queue()
         await db.close_db()
@@ -233,9 +260,10 @@ async def _unit_texts(job_id: int) -> list[tuple[int, str, float | None]]:
     ]
 
 
-async def _tick(now: datetime, times: int = 1) -> None:
+async def _tick(world: _World, now: datetime, times: int = 1) -> None:
+    transcribe = world.transcribe
     for _ in range(times):
-        await document_queue.run_tick(now)
+        await document_queue.run_tick(now, transcribe)
 
 
 def _job_logs(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
@@ -267,9 +295,9 @@ async def test_a_light_job_is_read_in_batches_until_all_its_units_are_staged(
     fake = _use(monkeypatch, _Fake(_pages(7)))
     job_id = await _queue_job(world)
 
-    await _tick(_DAY)
+    await _tick(world, _DAY)
     assert (await _row(job_id))[:4] == ("reading", "light", 3, 7)
-    await _tick(_DAY, 2)
+    await _tick(world, _DAY, 2)
 
     assert fake.calls == [(0, 3), (3, 3), (6, 3)]
     assert (await _row(job_id))[:4] == ("read", "light", 7, 7)
@@ -283,7 +311,7 @@ async def test_the_intake_runs_every_idle_tick_before_the_batch(
     _use(monkeypatch, _Fake(_pages(2)))
     await _queue_job(world)
 
-    await _tick(_DAY)
+    await _tick(world, _DAY)
 
     world.intake.assert_awaited_once_with(_DAY)
 
@@ -295,7 +323,7 @@ async def test_one_tick_runs_one_batch_of_one_job(
     first = await _queue_job(world)
     second = await _queue_job(world)
 
-    await _tick(_DAY)
+    await _tick(world, _DAY)
 
     assert len(fake.calls) == 1
     assert await _state(first) == "reading"
@@ -309,10 +337,10 @@ async def test_the_oldest_job_is_read_to_the_end_before_the_next_one_starts(
     first = await _queue_job(world)
     second = await _queue_job(world)
 
-    await _tick(_DAY, 2)
+    await _tick(world, _DAY, 2)
 
     assert (await _state(first), await _state(second)) == ("read", "queued")
-    await _tick(_DAY, 2)
+    await _tick(world, _DAY, 2)
     assert await _state(second) == "read"
 
 
@@ -326,7 +354,7 @@ async def test_a_request_in_flight_stops_the_tick_before_the_intake_and_the_clai
     job_id = await _queue_job(world)
     world.gate.request_started()
 
-    await _tick(_DAY)
+    await _tick(world, _DAY)
 
     assert fake.calls == []
     world.intake.assert_not_awaited()
@@ -342,9 +370,9 @@ async def test_the_quiet_period_after_a_turn_keeps_the_worker_waiting(
     world.gate.request_finished()
     world.gate.turn_ended(_DAY)
 
-    await _tick(_DAY + _QUIET - timedelta(seconds=1))
+    await _tick(world, _DAY + _QUIET - timedelta(seconds=1))
     assert fake.calls == []
-    await _tick(_DAY + _QUIET)
+    await _tick(world, _DAY + _QUIET)
 
     assert len(fake.calls) == 1
     assert await _state(job_id) == "read"
@@ -357,7 +385,7 @@ async def test_an_open_conversation_keeps_the_worker_waiting(
     job_id = await _queue_job(world)
     monkeypatch.setattr(document_queue, "has_open_record", AsyncMock(return_value=True))
 
-    await _tick(_DAY)
+    await _tick(world, _DAY)
 
     assert fake.calls == []
     world.intake.assert_not_awaited()
@@ -380,7 +408,7 @@ async def test_a_request_during_the_originals_check_skips_the_batch(
 
     monkeypatch.setattr(document_queue.files, "sha256_of", hashing)
 
-    await _tick(_DAY)
+    await _tick(world, _DAY)
 
     assert fake.calls == []
     assert await _state(job_id) == "reading"  # claimed, not refused, and read later
@@ -399,7 +427,7 @@ async def test_one_batch_waits_the_pause_and_an_empty_tick_the_poll(
             raise asyncio.CancelledError
 
     with pytest.raises(asyncio.CancelledError):
-        await document_queue._loop(clock=lambda: _DAY, sleep=sleep)
+        await document_queue._loop(transcribe=world.transcribe, clock=lambda: _DAY, sleep=sleep)
 
     assert waits == [5.0, 5.0, 10.0]  # two batches, then nothing to do
     assert await _state(job_id) == "read"
@@ -413,7 +441,7 @@ async def test_a_batch_starts_only_at_or_above_the_free_memory_floor(
     job_id = await _queue_job(world)
     monkeypatch.setattr(document_queue, "available_ram_mb", lambda: free)
 
-    await _tick(_DAY)
+    await _tick(world, _DAY)
 
     assert bool(fake.calls) is starts
     assert await _state(job_id) == ("read" if starts else "queued")  # not claimed without room
@@ -427,7 +455,7 @@ async def test_unknown_free_memory_is_logged_once_not_every_tick(
     await _queue_job(world)
     monkeypatch.setattr(document_queue, "available_ram_mb", lambda: None)
 
-    await _tick(_DAY, 3)
+    await _tick(world, _DAY, 3)
 
     assert _outcomes(caplog).count("memory_unknown") == 1
 
@@ -441,10 +469,10 @@ async def test_a_heavy_job_waits_for_the_window(
     fake = _use(monkeypatch, _Fake(_pages(3)))
     job_id = await _queue_job(world, suffix=".pdf", stored="pdf", lane=Lane.HEAVY)
 
-    await _tick(_DAY)
+    await _tick(world, _DAY)
     assert fake.calls == []
     assert await _state(job_id) == "queued"
-    await _tick(_NIGHT)
+    await _tick(world, _NIGHT)
 
     assert len(fake.calls) == 1
     assert await _state(job_id) == "read"
@@ -459,7 +487,7 @@ async def test_a_heavy_job_marked_now_is_read_outside_the_window(
     async with db.transaction() as conn:
         await document_jobs.mark_now(conn, marked)
 
-    await _tick(_DAY, 2)
+    await _tick(world, _DAY, 2)
 
     assert (await _state(waiting), await _state(marked)) == ("queued", "read")
     assert len(fake.calls) == 2
@@ -471,10 +499,10 @@ async def test_a_heavy_job_left_reading_when_the_window_closes_is_not_resumed_by
     fake = _use(monkeypatch, _Fake(_pages(6)))
     heavy = await _queue_job(world, suffix=".pdf", stored="pdf", lane=Lane.HEAVY)
     light = await _queue_job(world)
-    await _tick(_NIGHT)  # heavy: its first batch inside the window
+    await _tick(world, _NIGHT)  # heavy: its first batch inside the window
     assert (await _row(heavy))[:3] == ("reading", "heavy", 3)
 
-    await _tick(_DAY, 3)  # the window is closed: only the light job moves
+    await _tick(world, _DAY, 3)  # the window is closed: only the light job moves
 
     assert (await _row(heavy))[:3] == ("reading", "heavy", 3)
     assert await _state(light) == "read"
@@ -487,11 +515,11 @@ async def test_a_light_job_that_needed_the_ocr_moves_to_the_heavy_lane_and_stops
     fake = _use(monkeypatch, _Fake(_pages(8), ocr_at=frozenset({1, 2})))
     job_id = await _queue_job(world, suffix=".pdf", stored="pdf")
 
-    await _tick(_DAY)
+    await _tick(world, _DAY)
     assert (await _row(job_id))[:3] == ("reading", "heavy", 3)
-    await _tick(_DAY, 2)  # by day nothing more happens to it
+    await _tick(world, _DAY, 2)  # by day nothing more happens to it
     assert len(fake.calls) == 1
-    await _tick(_NIGHT, 2)  # the window finishes it
+    await _tick(world, _NIGHT, 2)  # the window finishes it
 
     assert fake.calls[1:] == [(3, 3), (6, 3)]
     assert await _state(job_id) == "read"
@@ -503,26 +531,315 @@ async def test_a_photograph_read_by_the_ocr_in_one_batch_is_simply_read(
     _use(monkeypatch, _Fake(["texto de la foto canaria"], ocr_at=frozenset({0})))
     job_id = await _queue_job(world, suffix=".png", stored="image", data=_png())
 
-    await _tick(_DAY)
+    await _tick(world, _DAY)
 
     assert (await _row(job_id))[:3] == ("read", "light", 1)
 
 
-@pytest.mark.parametrize("suffix, stored", [(".wav", "audio"), (".mp4", "video")])
-async def test_a_recording_stays_queued_for_task_six(
-    world: _World, monkeypatch: pytest.MonkeyPatch, suffix: str, stored: DocumentFileFormat
+# --- a recording, read by minute windows through the injected transcriber (Plan 0093 Task 6) ---
+# The real reader and the real child decode a canary WAV; the transcriber is a fake. The server's
+# own Whisper never loads here.
+
+_RATE = 16_000
+
+
+def _canary_wav(seconds: int, pitch: float = 441.37) -> bytes:
+    """A 16 kHz mono int16 WAV of *seconds* of a tone whose phase differs in every window.
+
+    The pitch gives a fractional number of cycles per minute, so no two windows are alike; a
+    different *pitch* makes a different file (the queue refuses two live jobs of the same bytes).
+    """
+    count = _RATE * seconds
+    tone = (np.sin(2 * np.pi * pitch * np.arange(count) / _RATE) * 8000).astype(np.int16)
+    out = BytesIO()
+    with wave.open(out, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(_RATE)
+        handle.writeframes(tone.tobytes())
+    return out.getvalue()
+
+
+async def _queue_recording(world: _World, seconds: int, pitch: float | None = None) -> int:
+    """A queued voice note of *seconds* seconds, in the heavy lane as the intake leaves it.
+
+    Each call without a *pitch* is a file of its own (a pitch from the test serial).
+    """
+    data = _canary_wav(seconds, 441.37 + 0.11 * next(_serial) if pitch is None else pitch)
+    return await _queue_job(world, suffix=".wav", stored="audio", lane=Lane.HEAVY, data=data)
+
+
+async def _heard_whole(world: _World, job_id: int) -> list[tuple[int, str, float | None]]:
+    """What one batch as long as the recording hears of the job's original (no queue, no stage)."""
+    original = _original(world, job_id, ".wav")
+    heard: list[tuple[int, str, float | None]] = []
+
+    async def keep(index: int, text: str, confidence: float | None) -> None:
+        heard.append((index, text, confidence))
+
+    outcome = await read_recording_range(
+        original,
+        rule_for(original),
+        0,
+        20,
+        transcribe=_Hearer(),
+        on_unit=keep,
+        cancel=asyncio.Event(),
+        idle=lambda: True,
+    )
+    assert outcome.refusal is None
+    return heard
+
+
+def _minutes_per_batch(monkeypatch: pytest.MonkeyPatch, minutes: int) -> None:
+    monkeypatch.setattr(settings, "document_queue_batch_minutes", minutes)
+
+
+async def test_a_recording_is_read_in_batches_of_minutes_through_the_injected_transcriber(
+    world: _World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    fake = _use(monkeypatch, _Fake(_pages(3)))
-    recording = await _queue_job(world, suffix=suffix, stored=stored, lane=Lane.HEAVY)
+    _minutes_per_batch(monkeypatch, 2)
+    job_id = await _queue_recording(world, 250)  # five windows, the last of ten seconds
+
+    await _tick(world, _NIGHT)
+    assert (await _row(job_id))[:4] == ("reading", "heavy", 2, 5)
+    await _tick(world, _NIGHT, 2)
+
+    assert (await _row(job_id))[:4] == ("read", "heavy", 5, 5)
+    units = [text for _index, text, _confidence in await _unit_texts(job_id)]
+    assert units == [_heard(wav) for wav in world.transcribe.wavs]
+    assert len(units) == 5
+    assert world.transcribe.wavs[0] != world.transcribe.wavs[1]  # each minute is its own audio
+
+
+async def test_a_recording_read_in_batches_stages_what_one_batch_would(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _minutes_per_batch(monkeypatch, 2)
+    split = await _queue_recording(world, 250)
+    await _tick(world, _NIGHT, 3)
+
+    assert await _state(split) == "read"
+    assert await _unit_texts(split) == await _heard_whole(world, split)
+
+
+async def test_a_recording_that_ends_on_a_batch_boundary_needs_one_empty_batch_to_finish(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _minutes_per_batch(monkeypatch, 2)
+    job_id = await _queue_recording(world, 120)  # exactly two windows
+
+    await _tick(world, _NIGHT)
+    # The declared length is right, so the total says it from the first batch; but the batch was
+    # full, so the end is not proven and the job is not finished on it.
+    assert (await _row(job_id))[:4] == ("reading", "heavy", 2, 2)
+    await _tick(world, _NIGHT)
+
+    assert (await _row(job_id))[:4] == ("read", "heavy", 2, 2)  # the total never moved
+    assert len(world.transcribe.wavs) == 2  # the empty batch heard nothing
+
+
+async def test_a_recording_is_always_in_the_heavy_lane_so_it_waits_for_the_window(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _minutes_per_batch(monkeypatch, 5)
+    waiting = await _queue_recording(world, 70)
+    marked = await _queue_recording(world, 70)
     async with db.transaction() as conn:
-        await document_jobs.mark_now(conn, recording)  # even marked, even at night
-    text = await _queue_job(world)
+        await document_jobs.mark_now(conn, marked)
 
-    await _tick(_NIGHT, 2)
+    await _tick(world, _DAY, 2)  # by day only the job marked «now» moves
 
-    assert await _state(recording) == "queued"
-    assert await _state(text) == "read"  # the recording does not block the jobs behind it
-    assert all(path != _original(world, recording, suffix) for path in fake.paths)
+    assert (await _state(waiting), await _state(marked)) == ("queued", "read")
+    await _tick(world, _NIGHT)
+    assert await _state(waiting) == "read"
+
+
+async def test_a_minute_with_no_speech_is_staged_empty_and_the_job_is_still_read(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _minutes_per_batch(monkeypatch, 5)
+    world.transcribe.on_window = lambda position: setattr(world.transcribe, "silent", position == 1)
+    job_id = await _queue_recording(world, 130)
+
+    await _tick(world, _NIGHT)
+
+    assert (await _row(job_id))[:4] == ("read", "heavy", 3, 3)
+    assert [bool(text) for _index, text, _confidence in await _unit_texts(job_id)] == [
+        True,
+        False,
+        True,
+    ]
+
+
+async def test_a_recording_in_which_nothing_was_heard_is_refused_as_no_speech(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _minutes_per_batch(monkeypatch, 5)
+    world.transcribe.silent = True
+    job_id = await _queue_recording(world, 130)
+
+    await _tick(world, _NIGHT)
+
+    row = await _row(job_id)
+    assert (row[0], row[5], row[6]) == ("refused", document_gate.NO_SPEECH, None)
+    assert not (world.root / "queue" / str(job_id)).exists()  # its file is deleted
+    assert await _unit_texts(job_id) == []
+
+
+async def test_a_turn_during_a_window_drops_it_and_the_minute_is_heard_again_later(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _minutes_per_batch(monkeypatch, 5)
+    job_id = await _queue_recording(world, 130)
+    expected = await _heard_whole(world, job_id)
+    world.transcribe.wavs.clear()
+    world.transcribe.on_window = lambda position: (
+        world.gate.request_started() if position == 1 else None
+    )
+    await _tick(world, _NIGHT)  # a voice turn arrives while minute 1 is being heard
+    world.transcribe.on_window = None
+    world.gate.request_finished()
+    world.gate.turn_ended(_NIGHT)
+
+    assert (await _row(job_id))[:3] == (
+        "reading",
+        "heavy",
+        1,
+    )  # minute 0 stays, minute 1 is dropped
+    await _tick(world, _NIGHT + _QUIET, 2)
+
+    assert await _state(job_id) == "read"
+    assert await _unit_texts(job_id) == expected
+
+
+async def test_no_window_is_started_while_the_gate_is_busy(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _minutes_per_batch(monkeypatch, 5)
+    job_id = await _queue_recording(world, 130)
+    world.gate.request_started()
+
+    await _tick(world, _NIGHT)
+
+    assert world.transcribe.wavs == []
+    assert await _state(job_id) == "queued"
+
+
+async def test_a_batch_of_a_recording_has_the_minutes_setting_and_a_text_the_pages_setting(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _minutes_per_batch(monkeypatch, 4)
+    recorded: list[tuple[str, int, int]] = []
+
+    async def fake_recording(
+        _path: Path,
+        rule: FormatRule,
+        first: int,
+        count: int,
+        *,
+        on_unit: UnitSink,
+        **_kwargs: object,
+    ) -> RangeOutcome:
+        recorded.append((rule.stored, first, count))
+        await on_unit(0, "minuto canario", None)
+        return RangeOutcome(units_total=1, units_read=1)  # the whole recording in one minute
+
+    monkeypatch.setattr(document_queue, "read_recording_range", fake_recording)
+    fake = _use(monkeypatch, _Fake(_pages(2)))
+    await _queue_recording(world, 70)
+    await _queue_job(world)
+
+    await _tick(world, _NIGHT, 2)
+
+    assert set(recorded) == {("audio", 0, 4)}
+    assert fake.calls == [(0, _BATCH)]
+
+
+async def test_a_recording_goes_through_the_originals_check_and_is_refused_when_it_is_gone(
+    world: _World,
+) -> None:
+    job_id = await _queue_recording(world, 70)
+    _original(world, job_id, ".wav").unlink()
+
+    await _tick(world, _NIGHT)
+
+    row = await _row(job_id)
+    assert (row[0], row[5]) == ("refused", document_jobs.ORIGINAL_MISSING)
+    assert world.transcribe.wavs == []
+
+
+async def test_a_minute_that_fails_three_times_refuses_the_recording(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def failing(*_args: object, **_kwargs: object) -> RangeOutcome:
+        return RangeOutcome(failed_unit=0, refusal=document_gate.TOO_SLOW)
+
+    monkeypatch.setattr(document_queue, "read_recording_range", failing)
+    job_id = await _queue_recording(world, 70)
+
+    await _tick(world, _NIGHT, 3)
+
+    row = await _row(job_id)
+    assert (row[0], row[5]) == ("refused", document_gate.UNREADABLE)
+    assert "página" not in str(row[5])  # a recording has minutes, not pages
+
+
+async def test_a_failure_of_the_transcriber_leaves_the_recording_reading_for_a_retry(
+    world: _World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _minutes_per_batch(monkeypatch, 5)
+    caplog.set_level(logging.INFO, logger="server.memory.document_queue")
+
+    def explode(position: int) -> None:
+        if position == 1:
+            raise RuntimeError("fallo canario")
+
+    world.transcribe.on_window = explode
+    job_id = await _queue_recording(world, 130)
+
+    await _tick(world, _NIGHT)
+
+    assert (await _row(job_id))[:3] == ("reading", "heavy", 1)  # minute 0 staged, the job lives
+    assert "error" in _outcomes(caplog)
+    world.transcribe.on_window = None
+    await _tick(world, _NIGHT)
+    assert await _state(job_id) == "read"
+
+
+async def test_a_recording_logs_closed_fields_and_never_a_text_or_a_path(
+    world: _World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="server.memory.document_queue")
+    _minutes_per_batch(monkeypatch, 2)
+    job_id = await _queue_recording(world, 130)
+
+    await _tick(world, _NIGHT, 2)
+
+    standard = set(vars(logging.makeLogRecord({}))) | {"message", "asctime", "request_id"}
+    records = _job_logs(caplog)
+    assert {"partial", "read"} <= set(_outcomes(caplog))
+    for record in records:
+        assert set(vars(record)) - standard <= _CLOSED_FIELDS
+        assert getattr(record, "job_id") == job_id  # noqa: B009 - a log field
+    shown = " ".join(record.getMessage() + repr(vars(record)) for record in caplog.records)
+    for secret in (_CANARY_NAME, "minuto canario", str(world.root), "original.wav"):
+        assert secret not in shown
+
+
+def test_the_queue_never_imports_the_speech_module() -> None:
+    """ADR 0031 decision 11: the injected transcriber is the only door to the server's Whisper."""
+    import ast  # noqa: PLC0415 - only this test reads source
+
+    tree = ast.parse(Path(document_queue.__file__).read_text(encoding="utf-8"))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported |= {alias.name for alias in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported |= {node.module, *(f"{node.module}.{alias.name}" for alias in node.names)}
+
+    assert not {"server.stt", "server.tts"} & imported
 
 
 # --- preemption --------------------------------------------------------------------------------
@@ -535,7 +852,7 @@ async def test_a_request_mid_batch_kills_the_child_and_the_units_are_read_again_
     stalled = _use(monkeypatch, _Fake(texts, stall_after=2))
     job_id = await _queue_job(world)
 
-    tick = asyncio.create_task(document_queue.run_tick(_DAY))
+    tick = asyncio.create_task(document_queue.run_tick(_DAY, world.transcribe))
     await asyncio.wait_for(stalled.started.wait(), timeout=5)
     world.gate.request_started()  # a voice turn arrives
     await asyncio.wait_for(tick, timeout=5)
@@ -545,7 +862,7 @@ async def test_a_request_mid_batch_kills_the_child_and_the_units_are_read_again_
     assert stalled.saw_cancel
     assert (await _row(job_id))[:3] == ("reading", "light", 2)  # the two staged units stay
     resumed = _use(monkeypatch, _Fake(texts))
-    await _tick(_DAY + _QUIET, 3)
+    await _tick(world, _DAY + _QUIET, 3)
     assert resumed.calls[0] == (2, _BATCH)  # read again from where it stopped
     assert await _state(job_id) == "read"
     assert [text for _index, text, _confidence in await _unit_texts(job_id)] == texts
@@ -558,13 +875,13 @@ async def test_a_job_killed_at_a_unit_and_resumed_after_a_restart_has_the_same_u
     texts = _pages(25)
     _use(monkeypatch, _Fake(texts))
     uninterrupted = await _queue_job(world)
-    await _tick(_DAY, 3)
+    await _tick(world, _DAY, 3)
     assert await _state(uninterrupted) == "read"
     expected = await _unit_texts(uninterrupted)
 
     stalled = _use(monkeypatch, _Fake(texts, stall_after=4))
     killed = await _queue_job(world)
-    tick = asyncio.create_task(document_queue.run_tick(_DAY))
+    tick = asyncio.create_task(document_queue.run_tick(_DAY, world.transcribe))
     await asyncio.wait_for(stalled.started.wait(), timeout=5)
     world.gate.request_started()
     await asyncio.wait_for(tick, timeout=5)
@@ -572,7 +889,7 @@ async def test_a_job_killed_at_a_unit_and_resumed_after_a_restart_has_the_same_u
     assert (await _row(killed))[2] == 4
     monkeypatch.setattr(document_queue, "_state", document_queue._State())  # a new process
     _use(monkeypatch, _Fake(texts))
-    await _tick(_DAY, 3)
+    await _tick(world, _DAY, 3)
 
     assert await _state(killed) == "read"
     assert await _unit_texts(killed) == expected
@@ -584,7 +901,7 @@ async def test_a_batch_run_twice_leaves_no_duplicate_unit(
     rerun = _use(monkeypatch, _Fake(_pages(6), ignore_first=True))
     job_id = await _queue_job(world)
 
-    await _tick(_DAY, 2)  # the second batch reads units 0 to 2 again
+    await _tick(world, _DAY, 2)  # the second batch reads units 0 to 2 again
 
     assert [index for index, _text, _confidence in await _unit_texts(job_id)] == [0, 1, 2]
     assert (await _row(job_id))[:3] == ("reading", "light", 3)  # not advanced as if six were read
@@ -600,12 +917,12 @@ async def test_a_unit_that_fails_three_times_refuses_the_job_and_deletes_its_fil
     _use(monkeypatch, _Fake(_pages(6), fail_at=4))
     job_id = await _queue_job(world, suffix=".pdf", stored="pdf")
 
-    await _tick(_DAY, 2)  # unit 3 staged, then unit 4 fails: one strike
+    await _tick(world, _DAY, 2)  # unit 3 staged, then unit 4 fails: one strike
     assert (await _row(job_id))[:5] == ("reading", "light", 4, 6, 1)
-    await _tick(_DAY)
+    await _tick(world, _DAY)
     assert (await _row(job_id))[4] == 2
     assert (await _state(job_id)) == "reading"
-    await _tick(_DAY)
+    await _tick(world, _DAY)
 
     row = await _row(job_id)
     assert (row[0], row[5], row[6]) == ("refused", document_jobs.UNREADABLE_PAGES, None)
@@ -645,7 +962,7 @@ async def test_three_pages_that_each_fail_once_do_not_refuse_the_document(
     _use(monkeypatch, _Flaky(_pages(9), once={1, 4, 7}))
     job_id = await _queue_job(world, suffix=".pdf", stored="pdf")
 
-    await _tick(_DAY, 12)
+    await _tick(world, _DAY, 12)
 
     row = await _row(job_id)
     assert (row[0], row[2]) == ("read", 9)
@@ -659,10 +976,10 @@ async def test_a_strike_is_cleared_when_the_job_moves_past_the_unit(
     monkeypatch.setattr(settings, "document_queue_batch_pages", 1)
     _use(monkeypatch, _Flaky(_pages(9), once={1}))
     job_id = await _queue_job(world, suffix=".pdf", stored="pdf")
-    await _tick(_DAY, 2)  # unit 0 read, unit 1 fails once
+    await _tick(world, _DAY, 2)  # unit 0 read, unit 1 fails once
     assert (await _row(job_id))[4] == 1
 
-    await _tick(_DAY)  # unit 1 reads
+    await _tick(world, _DAY)  # unit 1 reads
 
     assert (await _row(job_id))[2:5] == (2, 9, 0)
 
@@ -672,11 +989,11 @@ async def test_a_failure_after_progress_counts_as_the_first_at_the_new_unit(
 ) -> None:
     flaky = _use(monkeypatch, _Fake(_pages(9), fail_at=4))
     job_id = await _queue_job(world, suffix=".pdf", stored="pdf")
-    await _tick(_DAY, 3)  # units 0-2, then 3 staged and 4 fails (1), then 4 fails again (2)
+    await _tick(world, _DAY, 3)  # units 0-2, then 3 staged and 4 fails (1), then 4 fails again (2)
     assert (await _row(job_id))[4] == 2
 
     flaky.fail_at = 5  # the job reads unit 4 and then fails at 5: progress, then a failure
-    await _tick(_DAY)
+    await _tick(world, _DAY)
 
     row = await _row(job_id)
     assert (row[0], row[2], row[4]) == ("reading", 5, 1)
@@ -705,18 +1022,18 @@ async def test_strikes_never_outlive_progress_even_if_the_process_dies_after_sta
 ) -> None:
     fake = _use(monkeypatch, _Fake(_pages(9), fail_at=2))
     job_id = await _queue_job(world, suffix=".pdf", stored="pdf")
-    await _tick(_DAY, 2)  # units 0 and 1 staged and a strike at unit 2, then a second one
+    await _tick(world, _DAY, 2)  # units 0 and 1 staged and a strike at unit 2, then a second one
     assert (await _row(job_id))[2:5] == (2, 0, 2)
 
     crashing = _StageThenCrash(_pages(9))  # units 2-4 are staged, then the process dies
     monkeypatch.setattr(document_queue, "read_range", crashing)
-    await _tick(_DAY)
+    await _tick(world, _DAY)
     monkeypatch.setattr(document_queue, "_state", document_queue._State())  # a new process
     assert (await _row(job_id))[2:5] == (5, 0, 0)
 
     fake.fail_at = 5  # one failure at the next unit, ever
     monkeypatch.setattr(document_queue, "read_range", fake)
-    await _tick(_DAY)
+    await _tick(world, _DAY)
 
     row = await _row(job_id)
     assert (row[0], row[2], row[4]) == ("reading", 5, 1)  # one strike does not refuse the job
@@ -734,7 +1051,7 @@ async def test_a_machine_that_cannot_start_the_child_never_refuses_the_job_or_de
     data = (_FIXTURES / "guia-cuidados-rodilla.pdf").read_bytes()
     job_id = await _queue_job(world, suffix=".pdf", stored="pdf", data=data)
 
-    await _tick(_DAY, 2)
+    await _tick(world, _DAY, 2)
 
     row = await _row(job_id)
     assert (row[0], row[5], row[6]) == ("reading", None, _CANARY_NAME)
@@ -749,7 +1066,7 @@ async def test_a_refusal_ends_the_job_with_that_reason_and_deletes_its_file(
     _use(monkeypatch, _Fake([], refuse=document_gate.NO_TEXT))
     job_id = await _queue_job(world, suffix=".pdf", stored="pdf")
 
-    await _tick(_DAY)
+    await _tick(world, _DAY)
 
     row = await _row(job_id)
     assert (row[0], row[5], row[6]) == ("refused", document_gate.NO_TEXT, None)
@@ -762,7 +1079,7 @@ async def test_a_refusal_outside_the_closed_reasons_is_shown_as_unreadable(
     _use(monkeypatch, _Fake([], refuse="un motivo que nadie definio"))
     job_id = await _queue_job(world)
 
-    await _tick(_DAY)
+    await _tick(world, _DAY)
 
     assert (await _row(job_id))[5] == document_gate.UNREADABLE
 
@@ -775,9 +1092,9 @@ async def test_a_document_that_projects_over_its_section_cap_is_refused_after_a_
     fake = _use(monkeypatch, _Fake(_pages(40)))
     job_id = await _queue_job(world, suffix=".pdf", stored="pdf")
 
-    await _tick(_DAY)  # 15 units: nothing is projected before 30
+    await _tick(world, _DAY)  # 15 units: nothing is projected before 30
     assert await _state(job_id) == "reading"
-    await _tick(_DAY)  # 30 sections in 30 units of 40: 40 sections over a cap of 35
+    await _tick(world, _DAY)  # 30 sections in 30 units of 40: 40 sections over a cap of 35
 
     row = await _row(job_id)
     assert (row[0], row[5]) == ("refused", document_sections.TOO_LONG)
@@ -791,7 +1108,7 @@ async def test_the_count_the_child_made_is_recorded_on_the_job(
     _use(monkeypatch, _Fake(_pages(7)))
     job_id = await _queue_job(world)
 
-    await _tick(_DAY)
+    await _tick(world, _DAY)
 
     assert (await _job(job_id)).units_total == 7
 
@@ -806,7 +1123,7 @@ async def test_a_job_whose_original_is_missing_is_refused_at_once(
     job_id = await _queue_job(world)
     _original(world, job_id).unlink()
 
-    await _tick(_DAY)
+    await _tick(world, _DAY)
 
     assert (await _row(job_id))[5] == document_jobs.ORIGINAL_MISSING
     assert fake.calls == []
@@ -821,7 +1138,7 @@ async def test_a_job_whose_folder_is_missing_is_refused_at_once(
     _original(world, job_id).unlink()
     (world.root / "queue" / str(job_id)).rmdir()
 
-    await _tick(_DAY)
+    await _tick(world, _DAY)
 
     assert (await _row(job_id))[5] == document_jobs.ORIGINAL_MISSING
     assert fake.calls == []
@@ -834,7 +1151,7 @@ async def test_an_original_with_another_hash_is_refused_and_its_folder_deleted(
     job_id = await _queue_job(world)
     _original(world, job_id).write_bytes(b"otro contenido canario")
 
-    await _tick(_DAY)
+    await _tick(world, _DAY)
 
     assert (await _row(job_id))[5] == document_jobs.ORIGINAL_CHANGED
     assert fake.calls == []
@@ -848,7 +1165,7 @@ async def test_an_original_with_a_second_name_is_refused(
     job_id = await _queue_job(world)
     os.link(_original(world, job_id), world.root / "alias-canario.txt")  # a hard link
 
-    await _tick(_DAY)
+    await _tick(world, _DAY)
 
     assert (await _row(job_id))[5] == document_jobs.ORIGINAL_CHANGED
     assert fake.calls == []
@@ -869,7 +1186,7 @@ async def test_an_original_that_is_a_link_is_refused(
     except OSError:
         pytest.skip("this machine may not make symbolic links")
 
-    await _tick(_DAY)
+    await _tick(world, _DAY)
 
     assert (await _row(job_id))[5] == document_jobs.ORIGINAL_CHANGED
     assert fake.calls == []
@@ -883,7 +1200,7 @@ async def test_an_original_the_gate_refuses_now_is_refused_with_the_gates_reason
     data = b"este PDF falso no empieza con la firma de un PDF"
     job_id = await _queue_job(world, suffix=".pdf", stored="pdf", data=data)
 
-    await _tick(_DAY)
+    await _tick(world, _DAY)
 
     assert (await _row(job_id))[5] == document_gate.NOT_WHAT_IT_SAYS
     assert fake.calls == []
@@ -903,12 +1220,12 @@ async def test_the_original_is_hashed_once_per_job_and_looked_at_again_every_bat
 
     monkeypatch.setattr(document_queue.files, "sha256_of", counting)
 
-    await _tick(_DAY, 2)
+    await _tick(world, _DAY, 2)
     assert len(hashed) == 1  # two batches, one hash
     original = _original(world, job_id)
     stat = original.stat()
     os.utime(original, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
-    await _tick(_DAY)  # the entry changed: it is checked in full again
+    await _tick(world, _DAY)  # the entry changed: it is checked in full again
 
     assert len(hashed) == 2
     assert await _state(job_id) == "read"
@@ -925,7 +1242,7 @@ async def test_an_error_in_the_intake_is_logged_by_type_and_the_batch_still_runs
     fake = _use(monkeypatch, _Fake(_pages(3)))
     job_id = await _queue_job(world)
 
-    await _tick(_DAY)
+    await _tick(world, _DAY)
 
     assert len(fake.calls) == 1
     assert await _state(job_id) == "read"
@@ -942,18 +1259,18 @@ async def test_an_error_in_the_tick_never_escapes_and_the_next_tick_goes_on(
     job_id = await _queue_job(world)
     with monkeypatch.context() as broken:
         broken.setattr(document_queue, "has_open_record", AsyncMock(side_effect=OSError("disco")))
-        await _tick(_DAY)  # does not raise
+        await _tick(world, _DAY)  # does not raise
 
     shown = " ".join(record.getMessage() + repr(vars(record)) for record in caplog.records)
     assert "OSError" in shown
     assert "disco" not in shown
     assert await _state(job_id) == "queued"
-    await _tick(_DAY)
+    await _tick(world, _DAY)
     assert len(fake.calls) == 1
     assert await _state(job_id) == "read"
 
 
-async def test_a_job_is_never_refused_for_our_own_error_and_is_given_up_after_a_bound(
+async def test_a_job_is_never_refused_for_our_own_error_and_is_parked_for_a_bound(
     world: _World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.INFO, logger="server.memory.document_queue")
@@ -961,15 +1278,79 @@ async def test_a_job_is_never_refused_for_our_own_error_and_is_given_up_after_a_
     bad = await _queue_job(world)
     good = await _queue_job(world)
 
-    await _tick(_DAY, document_queue.MAX_RETRIES)
+    await _tick(world, _DAY, document_queue.MAX_RETRIES)
     assert await _state(bad) == "reading"  # never refused, never lost
     assert len(broken.calls) == document_queue.MAX_RETRIES
     broken.explode = False
-    await _tick(_DAY, 2)  # this process no longer picks the broken one
+    almost = _DAY + document_queue.PARK_FOR - timedelta(seconds=1)
+    await _tick(world, almost, 2)  # parked: not picked while the bound runs
 
     assert await _state(bad) == "reading"
     assert await _state(good) == "read"
-    assert _outcomes(caplog).count("given_up") == 1
+    assert _outcomes(caplog).count("parked") == 1
+
+
+async def test_a_parked_job_is_tried_again_when_the_bound_has_passed(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flaky = _use(monkeypatch, _Fake(_pages(3), explode=True))
+    job_id = await _queue_job(world)
+    await _tick(world, _DAY, document_queue.MAX_RETRIES)
+    flaky.explode = False
+    calls = len(flaky.calls)
+
+    await _tick(world, _DAY + document_queue.PARK_FOR)  # the bound is over: one more try
+
+    assert len(flaky.calls) == calls + 1
+    assert await _state(job_id) == "read"
+
+
+async def test_a_job_that_fails_again_after_its_park_is_parked_again_and_logged_once_each(
+    world: _World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="server.memory.document_queue")
+    broken = _use(monkeypatch, _Fake(_pages(3), explode=True))
+    job_id = await _queue_job(world)
+    await _tick(world, _DAY, document_queue.MAX_RETRIES)
+    later = _DAY + document_queue.PARK_FOR
+
+    await _tick(world, later)  # the first try after the park fails too
+    calls = len(broken.calls)
+    await _tick(world, later + timedelta(seconds=1), 3)  # parked again: nothing is tried
+
+    assert len(broken.calls) == calls
+    assert _outcomes(caplog).count("parked") == 2
+    assert await _state(job_id) == "reading"
+    for record in _job_logs(caplog):
+        assert set(vars(record)) - set(vars(logging.makeLogRecord({}))) <= _CLOSED_FIELDS | {
+            "message",
+            "asctime",
+            "request_id",
+        }
+
+
+async def test_a_recording_whose_transcriber_keeps_failing_is_parked_and_read_after_the_bound(
+    world: _World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="server.memory.document_queue")
+    _minutes_per_batch(monkeypatch, 5)
+
+    def explode(_position: int) -> None:
+        raise RuntimeError("fallo canario")
+
+    world.transcribe.on_window = explode
+    job_id = await _queue_recording(world, 130)
+    await _tick(world, _NIGHT, document_queue.MAX_RETRIES)
+    world.transcribe.on_window = None
+    heard = len(world.transcribe.wavs)
+
+    await _tick(world, _NIGHT + document_queue.PARK_FOR - timedelta(seconds=1))
+    assert len(world.transcribe.wavs) == heard  # parked: the Whisper is not asked
+    assert await _state(job_id) == "reading"
+    await _tick(world, _NIGHT + document_queue.PARK_FOR)
+
+    assert await _state(job_id) == "read"
+    assert _outcomes(caplog).count("parked") == 1
 
 
 async def test_a_batch_that_works_clears_the_retries_of_its_job(
@@ -977,14 +1358,14 @@ async def test_a_batch_that_works_clears_the_retries_of_its_job(
 ) -> None:
     flaky = _use(monkeypatch, _Fake(_pages(9), explode=True))
     job_id = await _queue_job(world)
-    await _tick(_DAY, document_queue.MAX_RETRIES - 1)
+    await _tick(world, _DAY, document_queue.MAX_RETRIES - 1)
     flaky.explode = False
-    await _tick(_DAY)  # one good batch: the strikes are forgotten
+    await _tick(world, _DAY)  # one good batch: the strikes are forgotten
     flaky.explode = True
-    await _tick(_DAY, document_queue.MAX_RETRIES - 1)
+    await _tick(world, _DAY, document_queue.MAX_RETRIES - 1)
     flaky.explode = False
 
-    await _tick(_DAY, 2)
+    await _tick(world, _DAY, 2)
 
     assert await _state(job_id) == "read"
 
@@ -1001,8 +1382,8 @@ async def test_every_step_logs_closed_fields_and_never_a_name_a_text_or_a_path(
     refused = await _queue_job(world)
     _original(world, refused).unlink()
 
-    await _tick(_DAY, 2)  # the batches of the job; the missing original is refused later
-    await _tick(_NIGHT, 4)
+    await _tick(world, _DAY, 2)  # the batches of the job; the missing original is refused later
+    await _tick(world, _NIGHT, 4)
 
     records = _job_logs(caplog)
     assert set(_outcomes(caplog)) >= {"partial", "heavy", "read", "refused"}
@@ -1025,15 +1406,16 @@ async def test_the_loop_starts_once_goes_on_ticking_and_stops(
     ticks = asyncio.Event()
     seen: list[datetime] = []
 
-    async def tick(now: datetime) -> None:
+    async def tick(now: datetime, transcribe: Transcribe) -> None:
+        assert transcribe is world.transcribe  # the injected one reaches every tick
         seen.append(now)
         ticks.set()
 
     monkeypatch.setattr(document_queue, "run_tick", tick)
     monkeypatch.setattr(settings, "document_queue_poll_s", 0.01)
 
-    document_queue.start_queue()
-    document_queue.start_queue()  # idempotent
+    document_queue.start_queue(transcribe=world.transcribe)
+    document_queue.start_queue(transcribe=world.transcribe)  # idempotent
     await asyncio.wait_for(ticks.wait(), timeout=5)
     await document_queue.stop_queue()
     await document_queue.stop_queue()  # idempotent
@@ -1054,7 +1436,7 @@ async def test_a_canary_pdf_goes_from_queued_to_read_through_the_real_reader(
     data = (_FIXTURES / "guia-cuidados-rodilla.pdf").read_bytes()
     job_id = await _queue_job(world, suffix=".pdf", stored="pdf", data=data)
 
-    await _tick(_DAY, 2)
+    await _tick(world, _DAY, 2)
 
     assert (await _row(job_id))[:4] == ("read", "light", 3, 3)
     texts = [text for _index, text, _confidence in await _unit_texts(job_id)]
@@ -1071,10 +1453,10 @@ async def test_a_read_job_is_not_picked_again(
 ) -> None:
     fake = _use(monkeypatch, _Fake(_pages(2)))
     job_id = await _queue_job(world)
-    await _tick(_DAY)
+    await _tick(world, _DAY)
     assert await _state(job_id) == "read"
 
-    await _tick(_DAY, 3)
+    await _tick(world, _DAY, 3)
 
     assert len(fake.calls) == 1
     assert (await _job(job_id)).state is JobState.READ

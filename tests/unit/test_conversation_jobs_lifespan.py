@@ -110,7 +110,7 @@ async def test_the_lifespan_starts_the_document_queue_after_the_register_replay(
         "replay_register",
         AsyncMock(side_effect=lambda: order.append("replay")),
     )
-    monkeypatch.setattr(main.document_queue, "start_queue", lambda: order.append("queue"))
+    monkeypatch.setattr(main.document_queue, "start_queue", lambda **_kwargs: order.append("queue"))
     monkeypatch.setattr(main.document_queue, "stop_queue", AsyncMock())
     app = create_app(
         Settings(
@@ -124,3 +124,24 @@ async def test_the_lifespan_starts_the_document_queue_after_the_register_replay(
         pass
 
     assert order == ["replay", "queue"]
+
+
+async def test_the_lifespan_hands_the_queue_the_server_s_own_whisper(
+    stubbed: Mock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR 0031 decision 11: the queue never imports the speech module, the lifespan injects it."""
+    start = Mock()
+    monkeypatch.setattr(main.document_queue, "start_queue", start)
+    monkeypatch.setattr(main.document_queue, "stop_queue", AsyncMock())
+    app = create_app(
+        Settings(
+            memory_enabled=True,
+            document_queue_enabled=True,
+            brain_db_path=tmp_path / "lifespan.db",
+        )
+    )
+
+    async with lifespan(app):
+        pass
+
+    start.assert_called_once_with(transcribe=main.stt.transcribe_recording_window)

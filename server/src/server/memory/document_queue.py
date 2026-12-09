@@ -11,13 +11,17 @@ One background task inside the running server (Plan 0093 Task 5, ADR 0043 decisi
 3. At most one batch of one job. The light lane reads whenever the server is idle; the heavy lane
    (a scan to OCR, a recording) only inside ``DOCUMENT_QUEUE_WINDOW`` (household local time) or for
    a job the owner marked «now» (``document_jobs.mark_now``). A batch needs ``DOCUMENT_QUEUE_MIN_FREE_MB``
-   of free memory (unknown free memory starts none, and is logged once). Recordings are Task 6's: the
-   claim leaves them queued.
+   of free memory (unknown free memory starts none, and is logged once).
 
 A batch reads ``DOCUMENT_QUEUE_BATCH_PAGES`` units from where the job stopped through
 ``document_range.read_range``, staging each unit as it arrives; a request that arrives meanwhile
 sets the cancel event, the child dies and the job simply stays ``reading``, to be read again from
-the first unit not staged. After a batch the job is refused (a closed reason, its folder deleted), or
+the first unit not staged. A recording (always the heavy lane) is read the same way by
+``document_range_media.read_recording_range``, ``DOCUMENT_QUEUE_BATCH_MINUTES`` windows at a time: the
+child only decodes them and the transcriber the lifespan injected (the server's own Whisper; this
+module never imports the speech module) hears each one while idle. A minute with no speech is an
+empty unit, and a recording in which nothing was heard is refused as ``NO_SPEECH`` once its last
+minute is staged. After a batch the job is refused (a closed reason, its folder deleted), or
 a unit is counted as failed (the third refuses the job), or it moves to the heavy lane (its pages
 need the OCR), or it is ``read`` when every unit is staged.
 
@@ -34,7 +38,9 @@ job's next unread unit and staging a unit past it clears the count in the same w
 different pages never refuse a document. An unexpected error, and a child that cannot be started
 (the machine's failure, ``RangeOutcome.unavailable``), never refuse a job: it is logged by its type,
 the job stays ``reading`` and the next tick tries again; after ``MAX_RETRIES`` in a row this process
-stops picking that job. Every step logs ``event=document.job`` with closed fields only (the job's
+parks that job for ``PARK_FOR`` and then tries it once more (a failure of the transcriber of a recording
+is one of them: a fault of the GPU while Ollama holds it must not park a night's work until the server
+restarts). Every step logs ``event=document.job`` with closed fields only (the job's
 id, state, lane, unit counts, a closed outcome, a closed reason, the error's type, the time it
 took), never a name, a path or a text. The module is over the size guideline because it is the tick
 and its memory; the repository is ``document_jobs``, the look at the original is
@@ -46,7 +52,7 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime, time as time_of_day
+from datetime import datetime, time as time_of_day, timedelta
 from enum import StrEnum
 import logging
 import time
@@ -55,9 +61,10 @@ from typing import TYPE_CHECKING, Final
 from server.idle_gate import idle_gate
 from server.memory import document_inbox_files as files
 from server.memory.conversation_record import has_open_record
-from server.memory.document_extract import ExtractedText
+from server.memory.document_extract import MINUTES, ExtractedText
 from server.memory.document_gate import (
     CLOSED_REASONS,
+    NO_SPEECH,
     UNREADABLE,
     DocumentFileFormat,
     DocumentRefusedError,
@@ -93,6 +100,7 @@ from server.memory.document_range import (
     projected_too_many_sections,
     read_range,
 )
+from server.memory.document_range_media import Transcribe, read_recording_range
 from server.memory.document_sections import SECTION_MAX_CHARS, TOO_LONG, cut_sections, max_sections
 from server.memory.household_time import household_zone
 from server.settings import settings
@@ -101,11 +109,14 @@ from server.system_memory import available_ram_mb
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
+    from server.memory.document_range import UnitSink
+
 logger = logging.getLogger(__name__)
 
 __all__ = [
     "MAX_RETRIES",
     "MAX_UNIT_FAILURES",
+    "PARK_FOR",
     "ChildUnavailableError",
     "in_window",
     "run_tick",
@@ -118,10 +129,13 @@ __all__ = [
 
 #: Failed units after which a job is refused as unreadable.
 MAX_UNIT_FAILURES: Final = 3
-#: Errors of ours, in a row on one job, after which this process stops picking it.
+#: Errors of ours, in a row on one job, after which this process parks it.
 MAX_RETRIES: Final = 3
-#: The stored formats of the recordings: Task 6 reads them, so the claim leaves them queued.
-_MEDIA_FORMATS: Final[frozenset[DocumentFileFormat]] = frozenset({"audio", "video"})
+#: How long a parked job is left alone before one more try. Long enough that a fault that stays (a
+#: bug, a model that cannot load) costs one batch every quarter of an hour, not three tries every pause
+#: for the whole night; short enough that one that clears (Ollama gave the GPU back, memory freed)
+#: is retried some twenty times inside the five-hour window (``DOCUMENT_QUEUE_WINDOW``).
+PARK_FOR: Final = timedelta(minutes=15)
 #: Every reason a refusal may carry; a child's refusal outside it is shown as ``UNREADABLE``.
 _KNOWN_REASONS: Final = REFUSAL_REASONS | CLOSED_REASONS
 
@@ -142,7 +156,7 @@ class _Outcome(StrEnum):
     REFUSED = "refused"
     HEAVY = "heavy"
     ERROR = "error"
-    GIVEN_UP = "given_up"
+    PARKED = "parked"
     FOLDER_LEFT = "folder_left"
     MEMORY_UNKNOWN = "memory_unknown"
     MEMORY_LOW = "memory_low"
@@ -176,7 +190,7 @@ class _State:
     batches: int = 0
     verified: dict[int, Original] = field(default_factory=dict)
     retries: Counter[int] = field(default_factory=Counter)
-    given_up: set[int] = field(default_factory=set)
+    parked_until: dict[int, datetime] = field(default_factory=dict)
     memory: _Outcome | None = None
 
 
@@ -235,11 +249,17 @@ def sections_so_far(stored: DocumentFileFormat, units: Sequence[StagedUnit]) -> 
     Returns:
         The count; one more than the format's cap when the units already pass it.
     """
-    text = ExtractedText(
-        stored,
-        tuple(unit.text for unit in units),
-        tuple(unit.ocr_confidence for unit in units),
-    )
+    if stored in MINUTES:
+        # ``docs add`` stores a recording as one page (the minutes joined), not a page a minute:
+        # count what the store will cut, and an empty minute adds nothing.
+        joined = "\n".join(unit.text for unit in units if unit.text)
+        text = ExtractedText(stored, (joined,), (None,))
+    else:
+        text = ExtractedText(
+            stored,
+            tuple(unit.text for unit in units),
+            tuple(unit.ocr_confidence for unit in units),
+        )
     try:
         return len(cut_sections(text, max_chars=SECTION_MAX_CHARS))
     except DocumentRefusedError:
@@ -253,7 +273,7 @@ def _log_step(job: DocumentJob | None, step: _Step, started: float | None = None
     """Log one step with closed fields only (never a name, a path, a text or an error's message)."""
     lane = step.lane or (None if job is None else job.lane)
     elapsed = None if started is None else int((time.perf_counter() - started) * 1000)
-    failed = step.outcome in {_Outcome.ERROR, _Outcome.GIVEN_UP, _Outcome.FOLDER_LEFT}
+    failed = step.outcome in {_Outcome.ERROR, _Outcome.PARKED, _Outcome.FOLDER_LEFT}
     logger.log(
         logging.WARNING if failed else logging.INFO,
         "Document queue: %s",
@@ -301,21 +321,50 @@ async def _cancel_on_request(cancel: asyncio.Event) -> None:
     cancel.set()
 
 
-async def _run_batch(job: DocumentJob, original: Original) -> _Batch:
+async def _read_units(
+    job: DocumentJob,
+    original: Original,
+    now: datetime,
+    transcribe: Transcribe,
+    on_unit: UnitSink,
+    cancel: asyncio.Event,
+) -> RangeOutcome:
+    """Read the next units of the job: minutes of a recording, pages of anything else.
+
+    A recording's windows are heard only while the gate is idle, asked with this tick's *now*
+    (an instant that is older than the batch can only make the gate look busier, never idler).
+    """
+    if original.rule.stored in MINUTES:
+        return await read_recording_range(
+            original.path,
+            original.rule,
+            job.units_done,
+            settings.document_queue_batch_minutes,
+            transcribe=transcribe,
+            on_unit=on_unit,
+            cancel=cancel,
+            idle=lambda: idle_gate.is_idle(now),
+        )
+    return await read_range(
+        original.path,
+        original.rule,
+        job.units_done,
+        settings.document_queue_batch_pages,
+        on_unit=on_unit,
+        cancel=cancel,
+    )
+
+
+async def _run_batch(
+    job: DocumentJob, original: Original, now: datetime, transcribe: Transcribe
+) -> _Batch:
     """Read one batch of units, stopped at once by a request that arrives meanwhile."""
     cancel = asyncio.Event()
     stager = _Stager(job.id)
     watcher = asyncio.create_task(_cancel_on_request(cancel))
     _state.batches += 1
     try:
-        outcome = await read_range(
-            original.path,
-            original.rule,
-            job.units_done,
-            settings.document_queue_batch_pages,
-            on_unit=stager,
-            cancel=cancel,
-        )
+        outcome = await _read_units(job, original, now, transcribe, stager, cancel)
     finally:
         watcher.cancel()
         await asyncio.gather(watcher, return_exceptions=True)
@@ -343,10 +392,28 @@ async def _too_many_sections(job: DocumentJob, batch: _Batch) -> bool:
 async def _unit_failed(job: DocumentJob, batch: _Batch, started: float) -> None:
     """Count a failure at the job's next unit; the third in a row at it refuses the job."""
     if await count_unit_failure(job.id) >= MAX_UNIT_FAILURES:
-        await _refuse(job, UNREADABLE_PAGES, started)
+        # A recording has minutes, not pages: the gate's own «No pude leer ese archivo.».
+        await _refuse(job, UNREADABLE if job.format in MINUTES else UNREADABLE_PAGES, started)
         return
     step = _Step(_Outcome.UNIT_FAILED, JobState.READING, units_done=batch.reached)
     _log_step(job, step, started)
+
+
+async def _heard_nothing(job: DocumentJob) -> bool:
+    """Whether a recording's staged minutes are all empty (no speech in it, ``docs add``'s rule)."""
+    if job.format not in MINUTES:
+        return False
+    return not any(unit.text.strip() for unit in await staged_units(job.id))
+
+
+async def _finish_reading(job: DocumentJob, reached: int, total: int, started: float) -> None:
+    """Every unit is staged: the job is ``read``, or refused when a recording holds no speech."""
+    if await _heard_nothing(job):
+        await _refuse(job, NO_SPEECH, started)
+        return
+    await advance(job.id, JobState.READ)
+    _state.verified.pop(job.id, None)
+    _log_step(job, _Step(_Outcome.READ, JobState.READ, None, reached, total), started)
 
 
 async def _after_units(job: DocumentJob, batch: _Batch, started: float) -> None:
@@ -356,10 +423,8 @@ async def _after_units(job: DocumentJob, batch: _Batch, started: float) -> None:
         await set_units_total(job.id, total)
     if await _too_many_sections(job, batch):
         await _refuse(job, TOO_LONG, started)
-    elif total and reached >= total:
-        await advance(job.id, JobState.READ)
-        _state.verified.pop(job.id, None)
-        _log_step(job, _Step(_Outcome.READ, JobState.READ, None, reached, total), started)
+    elif total and reached >= total and not batch.outcome.end_unproven:
+        await _finish_reading(job, reached, total, started)
     elif batch.outcome.ocr_units and job.lane is Lane.LIGHT:
         await set_lane(job.id, Lane.HEAVY)  # it continues in the window, or with «now»
         step = _Step(_Outcome.HEAVY, JobState.READING, Lane.HEAVY, reached, total)
@@ -382,7 +447,9 @@ async def _settle(job: DocumentJob, batch: _Batch, started: float) -> None:
         await _after_units(job, batch, started)
 
 
-async def _read_checked(job: DocumentJob, now: datetime, started: float) -> None:
+async def _read_checked(
+    job: DocumentJob, now: datetime, started: float, transcribe: Transcribe
+) -> None:
     """Check the job's original, look at the gate again and read one batch."""
     try:
         original = await asyncio.to_thread(
@@ -394,29 +461,34 @@ async def _read_checked(job: DocumentJob, now: datetime, started: float) -> None
     _state.verified[job.id] = original
     if not idle_gate.is_idle(now):  # a turn began while a big file was hashed
         return
-    await _settle(job, await _run_batch(job, original), started)
+    await _settle(job, await _run_batch(job, original, now, transcribe), started)
 
 
-def _note_failure(job: DocumentJob, exc: Exception, started: float) -> None:
-    """Log an error of ours by its type; after ``MAX_RETRIES`` in a row stop picking the job."""
+def _note_failure(job: DocumentJob, exc: Exception, now: datetime, started: float) -> None:
+    """Log an error of ours by its type; after ``MAX_RETRIES`` in a row park the job for ``PARK_FOR``.
+
+    The count is kept through a park, so the one try after it that fails again parks the job again
+    (logged once per park); only a batch that works forgets it.
+    """
     _state.retries[job.id] += 1
     error = type(exc).__name__
     _log_step(job, _Step(_Outcome.ERROR, JobState.READING, error=error), started)
-    if _state.retries[job.id] >= MAX_RETRIES and job.id not in _state.given_up:
-        _state.given_up.add(job.id)
+    if _state.retries[job.id] >= MAX_RETRIES:
+        _state.parked_until[job.id] = now + PARK_FOR
         _state.verified.pop(job.id, None)
-        _log_step(job, _Step(_Outcome.GIVEN_UP, JobState.READING, error=error))
+        _log_step(job, _Step(_Outcome.PARKED, JobState.READING, error=error))
 
 
-async def _read_batch(job: DocumentJob, now: datetime) -> None:
+async def _read_batch(job: DocumentJob, now: datetime, transcribe: Transcribe) -> None:
     """Run one batch of a claimed job; an error of ours leaves it ``reading`` for a retry."""
     started = time.perf_counter()
     try:
-        await _read_checked(job, now, started)
+        await _read_checked(job, now, started, transcribe)
     except Exception as exc:  # the one boundary: a bug of ours must not refuse a document
-        _note_failure(job, exc, started)
+        _note_failure(job, exc, now, started)
     else:
         _state.retries.pop(job.id, None)
+        _state.parked_until.pop(job.id, None)
 
 
 # --- one tick ------------------------------------------------------------------------------------
@@ -444,8 +516,7 @@ async def _claim(now: datetime) -> DocumentJob | None:
     return await claim_next(
         frozenset(Lane) if inside else frozenset({Lane.LIGHT}),
         only_marked=frozenset() if inside else frozenset({Lane.HEAVY}),
-        skip_formats=_MEDIA_FORMATS,
-        skip_ids=frozenset(_state.given_up),
+        skip_ids=frozenset(job_id for job_id, until in _state.parked_until.items() if until > now),
     )
 
 
@@ -457,7 +528,7 @@ async def _take_from_inbox(now: datetime) -> None:
         _log_step(None, _Step(_Outcome.ERROR, error=type(exc).__name__))
 
 
-async def run_tick(now: datetime) -> None:
+async def run_tick(now: datetime, transcribe: Transcribe) -> None:
     """Run one tick of the worker: the inbox, then at most one batch of one job.
 
     Nothing runs unless the server is idle (no request in flight, the quiet period over, no open
@@ -465,6 +536,8 @@ async def run_tick(now: datetime) -> None:
 
     Args:
         now: The current time, passed in so a test drives the gate and the window with a clock.
+        transcribe: The server's own Whisper for one window of a recording — WAV bytes (16 kHz,
+            mono, int16) to text — injected so this module never imports the speech module.
     """
     if not idle_gate.is_idle(now):
         return
@@ -476,28 +549,34 @@ async def run_tick(now: datetime) -> None:
             return
         job = await _claim(now)
         if job is not None:
-            await _read_batch(job, now)
+            await _read_batch(job, now, transcribe)
     except Exception as exc:  # a tick that fails must not end the loop
         _log_step(None, _Step(_Outcome.ERROR, error=type(exc).__name__))
 
 
 async def _loop(
     *,
+    transcribe: Transcribe,
     clock: Callable[[], datetime] = now_utc,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> None:
     """Tick forever: wait the pause after a batch, the poll after a tick that ran none."""
     while True:
         before = _state.batches
-        await run_tick(clock())
+        await run_tick(clock(), transcribe)
         await sleep(wait_after(ran_batch=_state.batches != before))
 
 
-def start_queue() -> None:
-    """Schedule the worker as an asyncio task; idempotent."""
+def start_queue(*, transcribe: Transcribe) -> None:
+    """Schedule the worker as an asyncio task; idempotent.
+
+    Args:
+        transcribe: The server's own Whisper for one window of a recording (the lifespan passes
+            ``stt.transcribe_recording_window``): WAV bytes — 16 kHz, mono, int16 — to its text.
+    """
     global _task  # noqa: PLW0603
     if _task is None or _task.done():
-        _task = asyncio.create_task(_loop(), name="document_queue")
+        _task = asyncio.create_task(_loop(transcribe=transcribe), name="document_queue")
         logger.info("Document queue started")
 
 
