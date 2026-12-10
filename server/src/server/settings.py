@@ -265,6 +265,12 @@ class Settings(BaseSettings):
     # (DOCUMENT_CHILD_MEMORY_MB, 1500) plus about 1 GB, so the model of a turn that arrives
     # mid-batch still finds room while the child is being killed. Unknown free memory starts none.
     document_queue_min_free_mb: PositiveInt = 2500
+    # ADR 0043 decision 8 (Plan 0093 Task 7, D-8): days a job may wait read, unreviewed, before the
+    # worker cancels it (counted from when it reached `read`). A starting value.
+    document_queue_review_days: PositiveInt = 14
+    # Days `iroko-admin docs queue` keeps listing the closed reason of a refused or cancelled job.
+    # Its own setting: it only decides what the owner sees, never what the worker does.
+    document_queue_ended_days: PositiveInt = 14
     robot_character: str = "iroko"
     # Re-read character markdown profiles from disk on every request when
     # they change (prompt-engineering aid). OFF by default: production loads

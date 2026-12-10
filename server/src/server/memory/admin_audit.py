@@ -28,6 +28,7 @@ __all__ = [
     "audit_for_export",
     "list_admin_operations",
     "record_admin_operation",
+    "validated_label",
 ]
 
 logger = logging.getLogger(__name__)
@@ -138,8 +139,15 @@ def _transaction(manage_transaction: bool) -> AbstractAsyncContextManager[object
     return db.transaction() if manage_transaction else nullcontext()
 
 
-def _validated_label(actor_label: str) -> str:
-    """Return the label, or raise a ``ValueError`` that holds none of it."""
+def validated_label(actor_label: str) -> str:
+    """Return the label, or raise a ``ValueError`` that holds none of it.
+
+    Public so a tool that asks for the PIN first can refuse a bad label before asking (the same
+    check ``record_admin_operation`` makes).
+
+    Raises:
+        ValueError: If the label is not 1 to 80 printable characters.
+    """
     if not 1 <= len(actor_label) <= _MAX_LABEL or _CONTROL_CHARACTERS.search(actor_label):
         raise ValueError("the actor label must be 1 to 80 printable characters")
     return actor_label
@@ -179,7 +187,7 @@ async def record_admin_operation(
     Raises:
         ValueError: For a label outside 1 to 80 printable characters.
     """
-    label = _validated_label(actor_label)
+    label = validated_label(actor_label)
     role = AdminActorRole(actor_role)
     op = AdminOperationKind(operation)
     kind = TargetKind(target_kind)

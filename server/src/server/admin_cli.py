@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 import getpass
@@ -35,7 +34,8 @@ from server.memory.admin_audit import (
     list_admin_operations,
     record_admin_operation,
 )
-from server.memory.admin_docs import DocsRequest, run_docs
+from server.memory.admin_docs import DocsRequest, ReadText, WriteText, run_docs
+from server.memory.admin_docs_queue import QUEUE_ACTIONS, QueueRequest, run_queue
 from server.memory.admin_forget import (
     ForgetKind,
     archive_groups,
@@ -96,9 +96,6 @@ from server.timestamps import instant_text
 
 __all__ = ["main", "run_admin_command"]
 
-type ReadText = Callable[[str], str]
-type WriteText = Callable[[str], None]
-
 _PROBE_TIMEOUT_S = 2.0
 _CONFIRM = "SI"  # the typed confirmation word, not a secret
 _MAX_PIN_TRIES = 3
@@ -148,6 +145,19 @@ class AdminRequest:
     file: Path | None = None
     title: str | None = None
     level: str | None = None
+    now_job: int | None = None
+    all_jobs: bool = False
+    rereads: bool = False
+
+
+def _runs_with_server(request: AdminRequest) -> bool:
+    """Whether this is a `docs` action of the loading queue, which runs with the server up.
+
+    These four never replay the deletion register, never ask for the database lock up front and
+    are not refused because the server answers: each of their writes is one short transaction
+    (Plan 0093 Task 7).
+    """
+    return request.command == "docs" and request.action in QUEUE_ACTIONS
 
 
 def _actor(request: AdminRequest) -> AdminActor:
@@ -810,7 +820,8 @@ async def _dispatch(
     write_text: WriteText,
     now: str,
 ) -> int:
-    await check_db_available()
+    if not _runs_with_server(request):
+        await check_db_available()
     if request.command == "health":
         return await _health(write_text)  # counts only: no owner, no PIN
     owner = await _owner()
@@ -843,6 +854,24 @@ async def _docs(
     async def verify_pin() -> bool:
         return await _grant_pin_if_needed(
             required=True, read_secret=read_secret, write_text=write_text
+        )
+
+    if _runs_with_server(request):  # the queue: no model client, the server is up
+        return await run_queue(
+            QueueRequest(
+                action=request.action or "queue",
+                actor_label=request.actor_label,
+                job_id=request.row_id,
+                now_job=request.now_job,
+                every_job=request.all_jobs,
+                rereads=request.rereads,
+            ),
+            owner=owner,
+            read_text=read_text,
+            write_text=write_text,
+            now=now,
+            verify_pin=verify_pin,
+            confirm=lambda: _confirm(request, read_text, write_text),
         )
 
     async with ollama_client() as client:
@@ -895,6 +924,20 @@ def _schema_version(database: Path) -> int:
     return 0 if row is None else int(row[0])
 
 
+async def _replay_and_warn(write_text: WriteText) -> None:
+    """Apply again the deletions a restored backup still holds, and say which ones wait.
+
+    Only with the server off: the server's own start-up does this, and two writers must not.
+    """
+    # Before anything is read: a deletion a restored backup still holds is applied again.
+    await replay_register()
+    if waiting := await waiting_deletions():
+        write_text(
+            f"Aviso: {waiting} borrados prometidos esperan: una clave de identidad "
+            "(rol, consentimiento, perfil) los retiene. Revócala y se aplican solos."
+        )
+
+
 async def run_admin_command(
     request: AdminRequest,
     *,
@@ -921,15 +964,11 @@ async def run_admin_command(
         if not database.is_file():
             raise _RefusedError("No existe la base de datos: créala con `just setup-personal`.")
         await _check_schema(database)
-        await db.open_db()
+        # Beside the running server, `PRAGMA optimize` may write statistics: not from a second process.
+        await db.open_db(optimize=not _runs_with_server(request))
         try:
-            # Before anything is read: a deletion a restored backup still holds is applied again.
-            await replay_register()
-            if waiting := await waiting_deletions():
-                write_text(
-                    f"Aviso: {waiting} borrados prometidos esperan: una clave de identidad "
-                    "(rol, consentimiento, perfil) los retiene. Revócala y se aplican solos."
-                )
+            if not _runs_with_server(request):
+                await _replay_and_warn(write_text)
             return await _dispatch(request, read_text, read_secret, write_text, now)
         finally:
             await db.close_db()
@@ -964,11 +1003,31 @@ def _add_docs_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     )
     docs_add.add_argument("--level", choices=("normal", "sensitive"))
     docs_sub.add_parser("list", help="lista los documentos (PIN)")
+    _add_queue_parsers(docs_sub)
     docs_remove = docs_sub.add_parser("remove", help="borra para siempre un documento (PIN)")
     docs_remove.add_argument("row_id", type=int)
     for docs_action in (docs_add, docs_remove):
         docs_action.add_argument("--dry-run", action="store_true")
         docs_action.add_argument("--actor", nargs="+")
+
+
+def _add_queue_parsers(docs_sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """The loading-queue actions of `docs`: they run with the server up (Plan 0093 Task 7)."""
+    queue = docs_sub.add_parser(
+        "queue", help="la cola de carga: estados y tiempos, sin nombres (sin PIN)"
+    )
+    queue.add_argument("--now", dest="now_job", type=int, help="lee ya este trabajo (PIN)")
+    docs_sub.add_parser("pending", help="los trabajos leídos que esperan revisión (sin PIN)")
+    review = docs_sub.add_parser("review", help="revisa y aprueba lo leído (PIN)")
+    which = review.add_mutually_exclusive_group()
+    which.add_argument("row_id", type=int, nargs="?", help="el número de `docs pending`")
+    which.add_argument("--all", dest="all_jobs", action="store_true", help="un lote, un SI")
+    which.add_argument("--rereads", action="store_true", help="las re-lecturas, un SI")
+    cancel = docs_sub.add_parser("cancel", help="cancela un trabajo de la cola (PIN)")
+    cancel.add_argument("row_id", type=int)
+    for action in (queue, review, cancel):
+        action.add_argument("--dry-run", action="store_true")
+        action.add_argument("--actor", nargs="+")
 
 
 def _parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one statement per option
@@ -1064,18 +1123,22 @@ def _request(args: argparse.Namespace) -> AdminRequest:
         file=getattr(args, "file", None),
         title=" ".join(args.title) if getattr(args, "title", None) else None,
         level=getattr(args, "level", None),
+        now_job=getattr(args, "now_job", None),
+        all_jobs=getattr(args, "all_jobs", False),
+        rereads=getattr(args, "rereads", False),
     )
 
 
 def main() -> None:
     """CLI entrypoint for `iroko-admin`."""
     args = _parser().parse_args()
-    if _server_answers():
+    request = _request(args)
+    if not _runs_with_server(request) and _server_answers():
         print("El servidor está encendido: detén `just run-server` antes de administrar.")  # noqa: T201
         sys.exit(1)
     code = asyncio.run(
         run_admin_command(
-            _request(args),
+            request,
             read_text=input,
             read_secret=getpass.getpass,
             write_text=print,

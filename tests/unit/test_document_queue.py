@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import ValidationError
 import pytest
-from server.memory import document_queue, document_sections
+from server.memory import document_jobs, document_queue, document_sections
 from server.memory.document_extract import ExtractedText
 from server.memory.document_jobs import StagedUnit
 from server.settings import Settings, settings
@@ -133,6 +133,37 @@ def test_a_text_over_the_cap_counts_as_one_more_than_the_cap(
     assert document_queue.sections_so_far("pdf", units) == 4
 
 
+def test_the_one_text_of_a_job_is_a_page_per_unit_with_its_confidences() -> None:
+    units = [StagedUnit(0, "primera", 0.9), StagedUnit(1, "segunda", None)]
+
+    text = document_jobs.extracted_from_units("pdf", units)
+
+    assert (text.format, text.pages, text.confidences) == (
+        "pdf",
+        ("primera", "segunda"),
+        (0.9, None),
+    )
+
+
+def test_the_one_text_of_a_recording_is_its_minutes_joined_into_one_page() -> None:
+    units = _units("minuto uno", "", "minuto tres")
+
+    text = document_jobs.extracted_from_units("audio", units)
+
+    assert text.pages == ("minuto uno\nminuto tres",)
+    assert text.confidences == (None,)
+
+
+def test_the_worker_counts_the_sections_of_the_same_text_the_owner_reviews() -> None:
+    """One function builds the text for the count, the review and the store (Task 8)."""
+    units = _units("informe canario, primera pagina.", "segunda pagina canaria.")
+    text = document_jobs.extracted_from_units("pdf", units)
+
+    assert document_queue.sections_so_far("pdf", units) == len(
+        document_sections.cut_sections(text, max_chars=document_sections.SECTION_MAX_CHARS)
+    )
+
+
 # --- the settings ------------------------------------------------------------------------------
 
 
@@ -146,6 +177,8 @@ def test_the_queue_settings_start_where_the_plan_says() -> None:
     assert fields["document_queue_batch_minutes"].default == 5
     assert fields["document_queue_pause_s"].default == 5.0
     assert fields["document_queue_min_free_mb"].default == 2500
+    assert fields["document_queue_review_days"].default == 14
+    assert fields["document_queue_ended_days"].default == 14
 
 
 def test_the_env_example_names_every_queue_setting_with_its_starting_value() -> None:
@@ -159,6 +192,8 @@ def test_the_env_example_names_every_queue_setting_with_its_starting_value() -> 
         "DOCUMENT_QUEUE_BATCH_MINUTES=5",
         "DOCUMENT_QUEUE_PAUSE_S=5.0",
         "DOCUMENT_QUEUE_MIN_FREE_MB=2500",
+        "DOCUMENT_QUEUE_REVIEW_DAYS=14",
+        "DOCUMENT_QUEUE_ENDED_DAYS=14",
     ):
         assert f"\n{line}\n" in text
 
@@ -188,7 +223,12 @@ def test_the_waits_are_above_zero(name: str) -> None:
 
 @pytest.mark.parametrize(
     "name",
-    ["document_queue_batch_pages", "document_queue_batch_minutes", "document_queue_min_free_mb"],
+    [
+        "document_queue_batch_pages",
+        "document_queue_batch_minutes",
+        "document_queue_min_free_mb",
+        "document_queue_review_days",
+    ],
 )
 def test_the_counts_are_above_zero(name: str) -> None:
     with pytest.raises(ValidationError):

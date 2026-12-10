@@ -59,6 +59,7 @@ __all__ = [
     "outline_entries",
     "projection_counts",
     "readable_titles",
+    "section_bodies_of",
     "section_contexts",
     "section_distances_of",
     "section_lexical_hits",
@@ -755,6 +756,26 @@ async def sources_for_export() -> StoredRows:
         _SOURCE_EXPORT_COLUMNS,
         f"SELECT {', '.join(_SOURCE_EXPORT_COLUMNS)} FROM document_sources ORDER BY id",  # noqa: S608
     )
+
+
+async def section_bodies_of(*, owner_entity_id: int) -> dict[int, list[str]]:
+    """Return the section bodies of the owner's sources, by source id, in reading order.
+
+    The query filters by owner: another person's rows are never fetched (the near-duplicate check
+    of ``iroko-admin docs review`` compares the owner's own text only).
+    """
+    cursor = await db.get_conn().execute(
+        "SELECT c.source_id, c.body FROM document_sections c "
+        "JOIN document_sources s ON s.id = c.source_id WHERE s.owner_entity_id = ? "
+        "ORDER BY c.source_id, c.position",
+        (owner_entity_id,),
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    bodies: dict[int, list[str]] = {}
+    for source_id, body in rows:
+        bodies.setdefault(int(source_id), []).append(str(body))
+    return bodies
 
 
 async def sections_for_export() -> StoredRows:

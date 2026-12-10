@@ -17,6 +17,7 @@ from itertools import count as counter
 import logging
 import os
 from pathlib import Path
+import shutil
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 import wave
@@ -37,6 +38,7 @@ from server.memory.document_jobs import DocumentJob, JobState, Lane, NewJob
 from server.memory.document_range import RangeOutcome
 from server.memory.document_range_media import read_recording_range
 from server.settings import settings
+from server.timestamps import instant_text
 
 from server import db
 
@@ -1460,3 +1462,335 @@ async def test_a_read_job_is_not_picked_again(
 
     assert len(fake.calls) == 1
     assert (await _job(job_id)).state is JobState.READ
+
+
+# --- the review that is never done, and the folder of a job the owner ended (Plan 0093 Task 7) --
+
+
+async def _read_job_aged(world: _World, monkeypatch: pytest.MonkeyPatch, days: int) -> int:
+    """A job read by the worker, whose row last changed ``days`` before ``_DAY``."""
+    _use(monkeypatch, _Fake(_pages(2)))
+    job_id = await _queue_job(world)
+    await _tick(world, _DAY)
+    assert await _state(job_id) == "read"
+    async with db.transaction() as conn:
+        await conn.execute(
+            "UPDATE document_jobs SET updated_at = ? WHERE id = ?",
+            (instant_text(_DAY - timedelta(days=days)), job_id),
+        )
+    return job_id
+
+
+async def test_a_job_read_and_never_reviewed_for_the_review_days_is_cancelled_by_the_worker(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_id = await _read_job_aged(world, monkeypatch, settings.document_queue_review_days + 1)
+    assert (world.root / "queue" / str(job_id)).is_dir()
+
+    await _tick(world, _DAY)
+
+    row = await _row(job_id)
+    assert (row[0], row[5], row[6]) == ("cancelled", document_jobs.REVIEW_EXPIRED, None)
+    assert await _unit_texts(job_id) == []
+    assert not (world.root / "queue" / str(job_id)).exists()
+
+
+async def test_a_job_still_inside_the_review_days_is_left_alone(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_id = await _read_job_aged(world, monkeypatch, settings.document_queue_review_days - 1)
+
+    await _tick(world, _DAY)
+
+    assert await _state(job_id) == "read"
+    assert len(await _unit_texts(job_id)) == 2
+    assert (world.root / "queue" / str(job_id)).is_dir()
+
+
+async def test_the_review_days_come_from_the_setting(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "document_queue_review_days", 3)
+    job_id = await _read_job_aged(world, monkeypatch, 4)
+
+    await _tick(world, _DAY)
+
+    assert await _state(job_id) == "cancelled"
+
+
+async def test_the_expiry_counts_from_when_the_job_was_read_not_from_when_it_was_queued(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_id = await _read_job_aged(world, monkeypatch, 1)
+    async with db.transaction() as conn:  # queued a month ago, read yesterday
+        await conn.execute(
+            "UPDATE document_jobs SET created_at = ? WHERE id = ?",
+            (instant_text(_DAY - timedelta(days=30)), job_id),
+        )
+
+    await _tick(world, _DAY)
+
+    assert await _state(job_id) == "read"
+
+
+async def test_an_expired_job_logs_closed_fields_and_never_a_name_or_a_path(
+    world: _World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    job_id = await _read_job_aged(world, monkeypatch, settings.document_queue_review_days + 1)
+    caplog.clear()
+
+    await _tick(world, _DAY)
+
+    standard = set(vars(logging.makeLogRecord({}))) | {"message", "asctime", "request_id"}
+    expired = [r for r in _job_logs(caplog) if getattr(r, "outcome", None) == "expired"]
+    assert len(expired) == 1
+    assert getattr(expired[0], "job_id") == job_id  # noqa: B009 - a log field
+    for record in _job_logs(caplog):
+        assert set(vars(record)) - standard <= _CLOSED_FIELDS
+    shown = " ".join(record.getMessage() + repr(vars(record)) for record in caplog.records)
+    for secret in (_CANARY_NAME, "pagina canaria", str(world.root)):
+        assert secret not in shown
+
+
+async def test_the_folder_of_a_job_the_owner_cancelled_is_deleted_by_the_next_tick(
+    world: _World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    job_id = await _read_job_aged(world, monkeypatch, 1)
+    await document_jobs.finish(job_id, JobState.CANCELLED)  # what `iroko-admin docs cancel` writes
+    folder = world.root / "queue" / str(job_id)
+    assert folder.is_dir()  # the owner's tool never touches queue/
+    caplog.clear()
+
+    await _tick(world, _DAY)
+
+    assert not folder.exists()
+    cleaned = [r for r in _job_logs(caplog) if getattr(r, "outcome", None) == "cleaned"]
+    assert [getattr(r, "job_id") for r in cleaned] == [job_id]  # noqa: B009 - a log field
+
+
+async def test_the_folder_of_a_refused_job_that_stayed_is_deleted_too(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_id = await _read_job_aged(world, monkeypatch, 1)
+    await document_jobs.finish(job_id, JobState.REFUSED, reason=document_gate.UNREADABLE)
+
+    await _tick(world, _DAY)
+
+    assert not (world.root / "queue" / str(job_id)).exists()
+
+
+async def test_the_folders_of_live_and_stored_jobs_and_unknown_entries_are_never_deleted(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    read = await _read_job_aged(world, monkeypatch, 1)
+    approved = await _queue_job(world)
+    await _tick(world, _DAY, 2)
+    await _approve_job(approved)
+    stored = await _queue_job(world)
+    await _tick(world, _DAY, 2)
+    await _approve_job(stored)
+    await document_jobs.finish(stored, JobState.STORED)
+    stranger = world.root / "queue" / "not-a-job"
+    stranger.mkdir()
+    staging = world.root / "queue" / ".staging-abc123"
+    staging.write_bytes(b"x")
+    unknown = world.root / "queue" / "9999"
+    unknown.mkdir()
+
+    await _tick(world, _DAY)
+
+    for kept in (read, approved, stored):
+        assert (world.root / "queue" / str(kept)).is_dir()
+    assert stranger.is_dir()
+    assert staging.is_file()
+    assert unknown.is_dir()
+
+
+async def _approve_job(job_id: int) -> None:
+    async with db.transaction() as conn:
+        await document_jobs.approve(
+            conn, job_id, document_jobs.JobApproval(title="Informe canario", level="normal")
+        )
+
+
+async def test_a_folder_that_cannot_be_deleted_is_logged_once_not_every_tick(
+    world: _World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    job_id = await _read_job_aged(world, monkeypatch, 1)
+    await document_jobs.finish(job_id, JobState.CANCELLED)
+    monkeypatch.setattr(document_queue.files, "discard_job_folder", lambda *_a: False)
+    caplog.clear()
+
+    await _tick(world, _DAY, 3)
+
+    left = [r for r in _job_logs(caplog) if getattr(r, "outcome", None) == "folder_left"]
+    assert len(left) == 1
+    assert (world.root / "queue" / str(job_id)).is_dir()
+
+
+async def test_nothing_is_cancelled_or_cleaned_while_a_request_is_in_flight(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_id = await _read_job_aged(world, monkeypatch, settings.document_queue_review_days + 1)
+    world.gate.request_started()
+
+    await _tick(world, _DAY)
+
+    assert await _state(job_id) == "read"
+
+
+# --- a job the owner cancels while it is being read (fix round, SEC-M6) --------------------------
+
+
+@dataclass
+class _CancelledMidBatch(_Fake):
+    """A reader that stages the first unit, then finds the owner cancelled the job under it."""
+
+    job_id: int = 0
+
+    async def __call__(
+        self,
+        path: Path,
+        rule: FormatRule,
+        first: int,
+        batch: int,
+        *,
+        on_unit: UnitSink,
+        cancel: asyncio.Event,
+    ) -> RangeOutcome:
+        await on_unit(0, self.texts[0], None)
+        # What `iroko-admin docs cancel` writes: the row ends, the units go, the folder stays.
+        await document_jobs.finish(self.job_id, JobState.CANCELLED, checkpoint=False)
+        await on_unit(1, self.texts[1], None)  # the next unit finds the job gone
+        return await super().__call__(path, rule, first, batch, on_unit=on_unit, cancel=cancel)
+
+
+async def test_a_job_cancelled_while_it_is_being_read_stops_cleanly_and_leaves_no_bookkeeping(
+    world: _World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    job_id = await _queue_job(world)
+    fake = _CancelledMidBatch(_pages(3), job_id=job_id)
+    _use(monkeypatch, fake)
+    document_queue._state.retries[job_id] = 1  # an earlier error of ours, kept in memory
+
+    await _tick(world, _DAY)
+
+    outcomes = _outcomes(caplog)
+    assert "error" not in outcomes
+    assert "parked" not in outcomes
+    assert "gone" in outcomes
+    assert job_id not in document_queue._state.retries
+    assert job_id not in document_queue._state.parked_until
+    assert job_id not in document_queue._state.verified
+    assert await _state(job_id) == "cancelled"
+    assert await _unit_texts(job_id) == []
+    folder = world.root / "queue" / str(job_id)
+    assert folder.is_dir()  # the owner's tool never touches queue/
+
+    await _tick(world, _DAY)
+
+    assert not folder.exists()  # the next tick deletes it with the safe delete
+
+
+async def test_the_worker_checkpoints_the_log_when_it_deletes_the_folder_of_an_ended_job(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The owner's cancel leaves the checkpoint to the server: this is where it happens."""
+    calls: list[str] = []
+
+    async def until_done() -> bool:
+        calls.append("checkpoint")
+        return True
+
+    monkeypatch.setattr(db, "checkpoint_wal_until_done", until_done)
+    job_id = await _read_job_aged(world, monkeypatch, 1)
+    await document_jobs.finish(job_id, JobState.CANCELLED, checkpoint=False)
+    assert calls == []
+
+    await _tick(world, _DAY)
+    await _tick(world, _DAY)  # nothing left to clean: no second checkpoint
+
+    assert calls == ["checkpoint"]
+
+
+# --- the log is checkpointed whenever a job ended, and a moved job is «gone» only if it ended ----
+
+
+def _file_bytes(path: Path) -> bytes:
+    """The database file and its write-ahead log, as someone who copied the folder would read them."""
+    pieces = [path.read_bytes()]
+    wal = path.with_name(path.name + "-wal")
+    if wal.exists():
+        pieces.append(wal.read_bytes())
+    return b"".join(pieces)
+
+
+async def test_a_job_the_owner_cancelled_leaves_no_text_in_the_file_or_the_log_after_the_next_tick(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR 0038: the folder may be gone already; the cancel still owes a checkpoint to the server."""
+    job_id = await _read_job_aged(world, monkeypatch, 1)
+    canary = _pages(2)[0].encode()
+    shutil.rmtree(world.root / "queue" / str(job_id))  # nothing for the folder cleaner to do
+    await document_jobs.finish(job_id, JobState.CANCELLED, checkpoint=False)
+    assert canary in _file_bytes(settings.brain_db_path)  # the test means something
+
+    await _tick(world, _DAY)
+
+    assert canary not in _file_bytes(settings.brain_db_path)
+
+
+async def test_the_worker_checkpoints_once_per_batch_of_ended_jobs_not_every_tick(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    async def until_done() -> bool:
+        calls.append("checkpoint")
+        return True
+
+    job_id = await _read_job_aged(world, monkeypatch, 1)
+    monkeypatch.setattr(db, "checkpoint_wal_until_done", until_done)
+    await document_jobs.finish(job_id, JobState.CANCELLED, checkpoint=False)
+
+    for _ in range(3):
+        await _tick(world, _DAY)
+
+    assert calls == ["checkpoint"]
+
+
+@dataclass
+class _MovedWithoutEnding(_Fake):
+    """A reader that finds the job moved under it, though the job is still live."""
+
+    async def __call__(
+        self,
+        _path: Path,
+        _rule: FormatRule,
+        _first: int,
+        _batch: int,
+        *,
+        on_unit: UnitSink,  # noqa: ARG002 - the signature of the reader it stands in for
+        cancel: asyncio.Event,  # noqa: ARG002
+    ) -> RangeOutcome:
+        raise document_jobs.JobMovedError("moved")
+
+
+async def test_a_moved_job_that_did_not_end_is_logged_as_an_error_and_left_for_the_next_tick(
+    world: _World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    job_id = await _queue_job(world)
+    _use(monkeypatch, _MovedWithoutEnding(_pages(3)))
+
+    await _tick(world, _DAY)
+
+    outcomes = _outcomes(caplog)
+    assert "error" in outcomes
+    assert "gone" not in outcomes
+    assert await _state(job_id) == "reading"
+    assert document_queue._state.retries[job_id] == 1

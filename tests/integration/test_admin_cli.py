@@ -321,3 +321,87 @@ async def test_audit_lists_operations_without_a_value(cli_db: int) -> None:
     assert code == 0
     assert any("add" in line and "likes" in line for line in lines)
     assert not any("el té verde" in line for line in lines)
+
+
+# --- `docs queue | pending | review | cancel` (Plan 0093 Task 7) ---------------------------------
+
+
+def _queue_request(argv: list[str]) -> AdminRequest:
+    return admin_cli._request(admin_cli._parser().parse_args(argv))
+
+
+@pytest.mark.parametrize(
+    "argv, expected",
+    [
+        (["docs", "queue"], {"action": "queue", "now_job": None}),
+        (["docs", "queue", "--now", "3"], {"action": "queue", "now_job": 3}),
+        (["docs", "pending"], {"action": "pending"}),
+        (["docs", "review", "4"], {"action": "review", "row_id": 4, "all_jobs": False}),
+        (["docs", "review", "--all"], {"action": "review", "row_id": None, "all_jobs": True}),
+        (["docs", "review", "--rereads"], {"action": "review", "rereads": True}),
+        (["docs", "cancel", "5", "--dry-run"], {"action": "cancel", "row_id": 5, "dry_run": True}),
+        (
+            ["docs", "review", "6", "--actor", "Persona", "Canaria"],
+            {"row_id": 6, "actor_label": "Persona Canaria"},
+        ),
+    ],
+)
+def test_the_parser_takes_the_queue_actions(argv: list[str], expected: dict[str, object]) -> None:
+    request = _queue_request(argv)
+
+    assert request.command == "docs"
+    for field_name, value in expected.items():
+        assert getattr(request, field_name) == value
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["docs", "review", "4", "--all"],
+        ["docs", "review", "4", "--rereads"],
+        ["docs", "review", "--all", "--rereads"],
+    ],
+)
+def test_a_review_takes_one_job_or_one_batch_flag_never_two(argv: list[str]) -> None:
+    """A job number with a batch flag, or both flags, is refused by the parser, not guessed."""
+    with pytest.raises(SystemExit):
+        admin_cli._parser().parse_args(argv)
+
+
+def test_cancel_needs_a_job_number() -> None:
+    with pytest.raises(SystemExit):
+        admin_cli._parser().parse_args(["docs", "cancel"])
+
+
+@pytest.mark.parametrize(
+    "argv, refused",
+    [
+        (["docs", "queue"], False),
+        (["docs", "queue", "--now", "3"], False),
+        (["docs", "pending"], False),
+        (["docs", "review", "4"], False),
+        (["docs", "review", "--all"], False),
+        (["docs", "cancel", "5"], False),
+        (["docs", "list"], True),
+        (["docs", "remove", "5"], True),
+        (["list"], True),
+    ],
+)
+def test_only_the_queue_actions_run_while_the_server_answers(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str], refused: bool
+) -> None:
+    """T3: the four queue actions are not refused because the server is on; everything else is."""
+    ran: list[AdminRequest] = []
+
+    async def fake_run(request: AdminRequest, **_kwargs: object) -> int:
+        ran.append(request)
+        return 0
+
+    monkeypatch.setattr(admin_cli, "_server_answers", lambda: True)
+    monkeypatch.setattr(admin_cli, "run_admin_command", fake_run)
+    monkeypatch.setattr(sys, "argv", ["iroko-admin", *argv])
+
+    with pytest.raises(SystemExit) as exit_info:
+        admin_cli.main()
+
+    assert (exit_info.value.code, ran == []) == ((1, True) if refused else (0, False))

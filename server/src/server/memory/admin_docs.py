@@ -65,19 +65,30 @@ if TYPE_CHECKING:
 
     from server.memory.document_report import IngestionReport
 
-__all__ = ["DocsRequest", "run_docs"]
+__all__ = [
+    "LEVELS",
+    "NO_PIN",
+    "PREVIEW_CHARS",
+    "Confirm",
+    "DocsRequest",
+    "ReadText",
+    "VerifyPin",
+    "WriteText",
+    "preview_lines",
+    "run_docs",
+]
 
 type ReadText = Callable[[str], str]
 type WriteText = Callable[[str], None]
 type VerifyPin = Callable[[], Awaitable[bool]]
 type Confirm = Callable[[], bool]
 
-_LEVELS: Final[dict[str, DocumentLevel]] = {"normal": "normal", "sensitive": "sensitive"}
+LEVELS: Final[dict[str, DocumentLevel]] = {"normal": "normal", "sensitive": "sensitive"}
 _OPERATIONS: Final = {"add": AdminOperationKind.ADD, "list": AdminOperationKind.LIST}
 _MAX_TITLE: Final = 120
 _PREVIEW_LINES: Final = 3
-_PREVIEW_CHARS: Final = 100
-_NO_PIN: Final = "Sin verificación de la persona titular: no se hizo nada."
+PREVIEW_CHARS: Final = 100
+NO_PIN: Final = "Sin verificación de la persona titular: no se hizo nada."
 _UNKNOWN: Final = "No hay un documento con ese id."
 _BAD_LEVEL: Final = "El nivel es normal o sensitive."
 _EXISTS: Final = "Ese archivo ya está guardado como documento."
@@ -143,11 +154,18 @@ def _title(request: DocsRequest, path: Path) -> str:
 
 def _level(request: DocsRequest, read_text: ReadText) -> DocumentLevel | None:
     answer = request.level or read_text("Nivel (normal o sensitive): ").strip().lower()
-    return _LEVELS.get(answer)
+    return LEVELS.get(answer)
 
 
-def _preview(sections: list[NewSection]) -> list[str]:
-    """The first lines of the kept sections (heading, then body): never a dropped section's."""
+def preview_lines(sections: list[NewSection]) -> list[str]:
+    """The first lines of the kept sections (heading, then body): never a dropped section's.
+
+    Args:
+        sections: The kept sections, in order.
+
+    Returns:
+        At most ``_PREVIEW_LINES`` lines of at most ``PREVIEW_CHARS`` characters each.
+    """
     lines: list[str] = []
     last_heading = ""
     for section in sections:
@@ -157,7 +175,7 @@ def _preview(sections: list[NewSection]) -> list[str]:
         lines += [line.strip() for line in section.body.splitlines() if line.strip()]
         if len(lines) >= _PREVIEW_LINES:
             break
-    return [line[:_PREVIEW_CHARS] for line in lines[:_PREVIEW_LINES]]
+    return [line[:PREVIEW_CHARS] for line in lines[:_PREVIEW_LINES]]
 
 
 async def _store(
@@ -232,7 +250,7 @@ def _show(
         f"Formato: {text.format}; nivel: {level}; {len(sections)} secciones; "
         f"{sum(len(s.body) for s in sections)} caracteres. Primeras líneas:"
     )
-    for line in _preview(sections):
+    for line in preview_lines(sections):
         write_text(f"  {line}")
 
 
@@ -361,7 +379,7 @@ async def run_docs(
         await _audit(
             request, _OPERATIONS.get(request.action, AdminOperationKind.DELETE), now, refused="pin"
         )
-        write_text(_NO_PIN)
+        write_text(NO_PIN)
         return 1
     match request.action:
         case "add":

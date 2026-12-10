@@ -19,6 +19,7 @@ from server import db
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
+    import sqlite3
 
 pytestmark = pytest.mark.integration
 
@@ -293,3 +294,28 @@ async def test_the_model_guard_and_the_refused_sections(
     assert health.sections_of_another_model == 1
     assert health.vectors_without_section == 0
     assert health.sections_without_fts_row == 0
+
+
+async def test_the_bodies_of_an_owner_are_read_at_the_query_and_no_other_row_is_fetched(
+    owners: tuple[int, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The near-duplicate check compares the owner's own text only: the query filters, not Python."""
+    import aiosqlite  # noqa: PLC0415 - only this test spies on the cursor
+
+    owner, other = owners
+    mine = await _load(owner, "Mine", ["uno", "dos"], sha="a")
+    await _load(other, "Theirs", ["tres", "cuatro", "cinco", "seis", "siete"], sha="b")
+    fetched: list[int] = []
+    real_fetchall = aiosqlite.Cursor.fetchall
+
+    async def spy(self: aiosqlite.Cursor) -> list[sqlite3.Row]:
+        rows = list(await real_fetchall(self))
+        fetched.append(len(rows))
+        return rows
+
+    monkeypatch.setattr(aiosqlite.Cursor, "fetchall", spy)
+
+    bodies = await document_store.section_bodies_of(owner_entity_id=owner)
+
+    assert bodies == {mine: ["uno", "dos"]}
+    assert fetched == [2]  # the other owner's five rows never left the database

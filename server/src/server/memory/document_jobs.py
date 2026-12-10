@@ -23,14 +23,15 @@ from typing import TYPE_CHECKING, Final, cast, get_args
 from server import db
 from server.exceptions import BrainMemoryError
 from server.memory import document_gate
-from server.memory.document_extract import TOO_HEAVY
+from server.memory.document_extract import MINUTES, TOO_HEAVY, ExtractedText
 from server.memory.document_gate import DocumentFileFormat
+from server.memory.document_report import HOLDS_A_CODE
 from server.memory.document_sections import TOO_LONG
 from server.memory.document_store import DocumentLevel
-from server.timestamps import day_text, instant_text
+from server.timestamps import day_text, instant_text, parse_instant
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     import aiosqlite
 
@@ -45,10 +46,14 @@ __all__ = [
     "ORIGINAL_CHANGED",
     "ORIGINAL_MISSING",
     "REFUSAL_REASONS",
+    "REVIEW_EXPIRED",
     "UNREADABLE_PAGES",
+    "AuditHook",
     "DocumentJob",
     "DocumentJobExistsError",
+    "ExpectedJob",
     "JobApproval",
+    "JobMovedError",
     "JobState",
     "Lane",
     "NewJob",
@@ -57,11 +62,16 @@ __all__ = [
     "approve",
     "claim_next",
     "count_unit_failure",
+    "extracted_from_units",
     "finish",
+    "finished_ids",
     "insert_job",
+    "latest_ended_at",
     "live_jobs",
     "mark_now",
     "now_utc",
+    "read_older_than",
+    "recent_ended",
     "set_lane",
     "set_units_total",
     "stage_unit",
@@ -81,12 +91,24 @@ ORIGINAL_MISSING: Final = "Ese archivo ya no está en la cola; vuelve a copiarlo
 ORIGINAL_CHANGED: Final = "Ese archivo cambió después de entrar en la cola; vuelve a copiarlo."
 #: Pages that failed to read again and again: three failures end the job.
 UNREADABLE_PAGES: Final = "Hay páginas que no pude leer tras varios intentos; no lo guardo."
-#: The reasons of the queue's own refusals, and the two the reading adds to the gate's: a page too
-#: heavy for the child (``document_extract.TOO_HEAVY``) and a document that would cut into more
-#: sections than its format allows (``document_sections.TOO_LONG``). A refusal may also carry any
-#: gate reason.
+#: A job read and never reviewed for ``DOCUMENT_QUEUE_REVIEW_DAYS``: the worker cancels it.
+REVIEW_EXPIRED: Final = "Pasó el plazo de revisión; vuelve a copiar el archivo."
+#: The reasons of the queue's own refusals, and those the reading and the review add to the gate's:
+#: a page too heavy for the child (``document_extract.TOO_HEAVY``), a document that would cut into
+#: more sections than its format allows (``document_sections.TOO_LONG``), the review's «no lo
+#: guardo» for a text that holds a code (``document_report.HOLDS_A_CODE``) and the expiry of the
+#: review. A refusal may also carry any gate reason.
 REFUSAL_REASONS: Final = frozenset(
-    {DUPLICATE, ORIGINAL_MISSING, ORIGINAL_CHANGED, UNREADABLE_PAGES, TOO_HEAVY, TOO_LONG}
+    {
+        DUPLICATE,
+        ORIGINAL_MISSING,
+        ORIGINAL_CHANGED,
+        UNREADABLE_PAGES,
+        TOO_HEAVY,
+        TOO_LONG,
+        HOLDS_A_CODE,
+        REVIEW_EXPIRED,
+    }
 )
 _ALLOWED_REASONS: Final = REFUSAL_REASONS | document_gate.CLOSED_REASONS
 
@@ -128,8 +150,20 @@ _LIVE_MARKS: Final = ", ".join("?" for _ in LIVE_STATES)
 _LIVE_VALUES: Final = tuple(sorted(state.value for state in LIVE_STATES))
 _JOB_COLUMNS: Final = (
     "id, file_sha256, file_name, format, lane, suggested_level, state, units_total, units_done, "
-    "unit_failures, refusal_reason, replaces_source_id, title, level, document_date, read_now"
+    "unit_failures, refusal_reason, replaces_source_id, title, level, document_date, read_now, "
+    "created_at, updated_at"
 )
+#: What a statement of the owner's side runs inside the transaction that writes its job row: the
+#: admin audit row, so the two are written together or not at all.
+type AuditHook = Callable[[aiosqlite.Connection], Awaitable[None]]
+
+
+class JobMovedError(ValueError):
+    """The job is not where the caller saw it: gone, ended, moved on, or changed since it was shown.
+
+    A lost race, not a bug of the caller: the owner's tool says «cambió» for this and nothing else,
+    and the worker stops a batch on a job the owner cancelled under it.
+    """
 
 
 class DocumentJobExistsError(BrainMemoryError):
@@ -167,11 +201,27 @@ class JobApproval:
         title: The document's title, 1 to 120 characters.
         level: The level the document is stored at.
         document_date: The day the document is about, or ``None`` when the owner gave none.
+        replaces_source_id: The stored source the owner said this is a new version of, or ``None``
+            to leave what the job already names (a re-read keeps its own).
     """
 
     title: str = field(repr=False)
     level: DocumentLevel
     document_date: date | None = None
+    replaces_source_id: int | None = None
+
+
+@dataclass(frozen=True)
+class ExpectedJob:
+    """The file and the units an approval was shown for: it holds only if the job still has them.
+
+    Attributes:
+        file_sha256: The job's file hash at the display.
+        units_done: The job's staged units at the display.
+    """
+
+    file_sha256: str
+    units_done: int
 
 
 @dataclass(frozen=True)
@@ -196,6 +246,8 @@ class DocumentJob:
     ``file_name``, ``title`` and ``document_date`` are ``None`` once the job has ended (``finish``
     erases them); ``live_jobs`` returns live jobs, whose file name is always set. ``read_now`` is the
     owner's mark «read this one now»: it opens the heavy lane for the job outside its window.
+    ``created_at`` and ``updated_at`` are when the job was queued and when its row last changed: for
+    a ``read`` job nothing touches the row, so ``updated_at`` is when it was read.
     """
 
     id: int
@@ -214,6 +266,8 @@ class DocumentJob:
     level: DocumentLevel | None
     document_date: date | None
     read_now: bool = False
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
 
 
 def now_utc() -> datetime:
@@ -267,6 +321,8 @@ def _job_from(row: sqlite3.Row | tuple[object, ...]) -> DocumentJob:
         level=None if row[13] is None else _level_of(str(row[13])),
         document_date=None if row[14] is None else date.fromisoformat(str(row[14])),
         read_now=bool(row[15]),
+        created_at=parse_instant(str(row[16])),
+        updated_at=parse_instant(str(row[17])),
     )
 
 
@@ -306,7 +362,7 @@ async def _current_state(conn: aiosqlite.Connection, job_id: int) -> JobState:
     row = await cursor.fetchone()
     await cursor.close()
     if row is None:
-        raise ValueError("no such job")
+        raise JobMovedError("no such job")
     return JobState(str(row[0]))
 
 
@@ -314,7 +370,7 @@ async def _require_move(conn: aiosqlite.Connection, job_id: int, target: JobStat
     """Return the job's state, refusing a move the transition table does not allow."""
     current = await _current_state(conn, job_id)
     if target not in _TRANSITIONS[current]:
-        raise ValueError(f"a job cannot move from {current.value} to {target.value}")
+        raise JobMovedError(f"a job cannot move from {current.value} to {target.value}")
     return current
 
 
@@ -490,7 +546,7 @@ async def stage_unit(job_id: int, unit_index: int, text: str, ocr_confidence: fl
         raise ValueError("an OCR confidence is between 0 and 1")
     async with db.transaction() as conn:
         if await _current_state(conn, job_id) is not JobState.READING:
-            raise ValueError("a unit is staged only on a job that is reading")
+            raise JobMovedError("a unit is staged only on a job that is reading")
         await conn.execute(
             "INSERT INTO document_job_units (job_id, unit_index, text, ocr_confidence) "
             "VALUES (?, ?, ?, ?) ON CONFLICT (job_id, unit_index) "
@@ -528,6 +584,32 @@ async def staged_units(job_id: int) -> list[StagedUnit]:
     ]
 
 
+def extracted_from_units(stored: DocumentFileFormat, units: Sequence[StagedUnit]) -> ExtractedText:
+    """The text of a job, rebuilt from its staged units as ``docs add`` would have extracted it.
+
+    The one place that decides how units become a document: the worker counts the sections of it,
+    the owner's review shows and prepares it, and the store (Task 8) cuts and stores it. A page
+    or a sheet is one unit; a recording's minutes are joined into one page (an empty minute adds
+    nothing), because ``docs add`` stores a recording as one page, not a page a minute.
+
+    Args:
+        stored: The job's stored format.
+        units: The staged units, in order.
+
+    Returns:
+        The extracted text, with each unit's OCR confidence where the format has pages.
+    """
+    if stored in MINUTES:
+        return ExtractedText(
+            stored, ("\n".join(unit.text for unit in units if unit.text),), (None,)
+        )
+    return ExtractedText(
+        stored,
+        tuple(unit.text for unit in units),
+        tuple(unit.ocr_confidence for unit in units),
+    )
+
+
 _WAITING_OR_READING: Final = frozenset({JobState.QUEUED, JobState.READING})
 _READING: Final = frozenset({JobState.READING})
 
@@ -555,7 +637,7 @@ async def _update_job(
     """
     state = await _current_state(conn, job_id)
     if state not in allowed:
-        raise ValueError(f"{what}: the job is {state.value}")
+        raise JobMovedError(f"{what}: the job is {state.value}")
     await conn.execute(
         f"UPDATE document_jobs SET {assignment}, updated_at = ? WHERE id = ?",  # noqa: S608
         (value, _instant(), job_id),
@@ -674,6 +756,69 @@ async def live_jobs() -> list[DocumentJob]:
     return [_job_from(row) for row in rows]
 
 
+async def _jobs_where(clause: str, values: Sequence[object]) -> list[DocumentJob]:
+    """The jobs a ``WHERE`` clause (written in this module, never by a caller) selects, by id."""
+    cursor = await db.get_conn().execute(
+        f"SELECT {_JOB_COLUMNS} FROM document_jobs WHERE {clause} ORDER BY id",  # noqa: S608
+        tuple(values),
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return [_job_from(row) for row in rows]
+
+
+async def read_older_than(cutoff: str) -> list[DocumentJob]:
+    """Return the ``read`` jobs whose row last changed before *cutoff* (the review expired).
+
+    Args:
+        cutoff: A 32-character UTC instant (``timestamps.instant_text``).
+    """
+    return await _jobs_where("state = ? AND updated_at < ?", (JobState.READ.value, cutoff))
+
+
+async def recent_ended(since: str) -> list[DocumentJob]:
+    """Return the refused and cancelled jobs with a closed reason that ended at or after *since*.
+
+    Such a job keeps its hash, counts, state, reason and times and no name (``finish`` erased it).
+
+    Args:
+        since: A 32-character UTC instant.
+    """
+    return await _jobs_where(
+        "state IN (?, ?) AND refusal_reason IS NOT NULL AND updated_at >= ?",
+        (JobState.REFUSED.value, JobState.CANCELLED.value, since),
+    )
+
+
+async def finished_ids(job_ids: Sequence[int]) -> set[int]:
+    """Return which of *job_ids* are refused or cancelled jobs (their folder may be deleted)."""
+    if not job_ids:
+        return set()
+    cursor = await db.get_conn().execute(
+        f"SELECT id FROM document_jobs WHERE state IN (?, ?) AND id IN ({_marks(job_ids)})",  # noqa: S608
+        (JobState.REFUSED.value, JobState.CANCELLED.value, *job_ids),
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return {int(row[0]) for row in rows}
+
+
+async def latest_ended_at() -> str | None:
+    """The newest ``updated_at`` of a job that ended (stored, refused or cancelled), or ``None``.
+
+    The worker compares it with the one it last checkpointed at: a job that ended since (the
+    owner's cancel writes its erase and leaves the checkpoint to the server) is owed one.
+    """
+    ended = sorted(state.value for state in FINAL_STATES)
+    cursor = await db.get_conn().execute(
+        f"SELECT MAX(updated_at) FROM document_jobs WHERE state IN ({_marks(ended)})",  # noqa: S608
+        tuple(ended),
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    return None if row is None or row[0] is None else str(row[0])
+
+
 async def advance(job_id: int, state: JobState, *, reason: str | None = None) -> None:
     """Move a job on: ``queued`` -> ``reading`` -> ``read``, or any live job to a final state.
 
@@ -702,42 +847,66 @@ async def advance(job_id: int, state: JobState, *, reason: str | None = None) ->
     _log_change(job_id, before, state)
 
 
-async def approve(conn: aiosqlite.Connection, job_id: int, approval: JobApproval) -> None:
+async def approve(
+    conn: aiosqlite.Connection,
+    job_id: int,
+    approval: JobApproval,
+    *,
+    expect: ExpectedJob | None = None,
+) -> None:
     """Record the owner's answers on a read job inside the caller's transaction.
 
     State change: ``read`` -> ``approved``. The state change is logged here, before the caller's
-    commit.
+    commit. With *expect* the write is a compare-and-set: the row must still hold the file hash and
+    the unit count the owner was shown (a job read again or swapped meanwhile is not approved).
 
     Args:
         conn: The connection of an open write transaction.
         job_id: The job.
-        approval: The title, level and document date the owner approved.
+        approval: The title, level, document date and replaced source the owner approved.
+        expect: What the owner was shown, or ``None`` for no check beyond ``read``.
 
     Raises:
-        ValueError: If the job does not exist or is not ``read``.
+        ValueError: If the job does not exist, is not ``read``, or no longer matches *expect*.
     """
     before = await _require_move(conn, job_id, JobState.APPROVED)
+    guard = (
+        (None, None, None, None)
+        if expect is None
+        else (expect.file_sha256, expect.file_sha256, expect.units_done, expect.units_done)
+    )
     cursor = await conn.execute(
         "UPDATE document_jobs SET state = ?, title = ?, level = ?, document_date = ?, "
-        "updated_at = ? WHERE id = ? AND state = ?",
+        "replaces_source_id = COALESCE(?, replaces_source_id), updated_at = ? "
+        "WHERE id = ? AND state = ? AND (? IS NULL OR file_sha256 = ?) "
+        "AND (? IS NULL OR units_done = ?)",
         (
             JobState.APPROVED.value,
             approval.title,
             approval.level,
             None if approval.document_date is None else day_text(approval.document_date),
+            approval.replaces_source_id,
             _instant(),
             job_id,
             JobState.READ.value,
+            *guard,
         ),
     )
     changed = cursor.rowcount
     await cursor.close()
     if changed != 1:
-        raise ValueError("a job cannot move to approved: it is no longer read")
+        raise JobMovedError("a job cannot move to approved: it changed since it was shown")
     _log_change(job_id, before, JobState.APPROVED)
 
 
-async def finish(job_id: int, state: JobState, *, reason: str | None = None) -> None:
+async def finish(
+    job_id: int,
+    state: JobState,
+    *,
+    reason: str | None = None,
+    audit: AuditHook | None = None,
+    checkpoint: bool = True,
+) -> None:
     """End a job: erase what is personal in one durable transaction, then checkpoint the log.
 
     State change: ``approved`` -> ``stored``, or any live state -> ``refused`` or ``cancelled``.
@@ -751,10 +920,15 @@ async def finish(job_id: int, state: JobState, *, reason: str | None = None) -> 
         state: ``stored``, ``refused`` or ``cancelled``.
         reason: A closed reason: required when *state* is ``refused``, optional when it is
             ``cancelled``, not allowed when it is ``stored``.
+        audit: Run inside the same transaction, after the job's rows changed: the owner's cancel
+            writes its audit row there, so both land or neither does.
+        checkpoint: Whether to checkpoint the log afterwards. The owner's tool passes ``False``
+            while the server runs: the erase is in its transaction (``secure_delete``) and the
+            server's worker checkpoints when it deletes the ended job's folder.
 
     Raises:
-        ValueError: If *state* is not final, the job does not exist, the move is not in the table,
-            or the reason does not fit the state.
+        JobMovedError: If the job does not exist or the move is not in the table.
+        ValueError: If *state* is not final or the reason does not fit the state.
     """
     if state not in FINAL_STATES:
         raise ValueError("finish takes a final state: stored, refused or cancelled")
@@ -767,8 +941,11 @@ async def finish(job_id: int, state: JobState, *, reason: str | None = None) -> 
             (state.value, reason, _instant(), job_id),
         )
         await conn.execute("DELETE FROM document_job_units WHERE job_id = ?", (job_id,))
+        if audit is not None:
+            await audit(conn)
     _log_change(job_id, before, state, reason)
-    await db.checkpoint_wal_until_done()
+    if checkpoint:
+        await db.checkpoint_wal_until_done()
 
 
 async def _set_state(conn: aiosqlite.Connection, job_id: int, state: JobState) -> None:

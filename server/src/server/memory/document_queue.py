@@ -8,7 +8,12 @@ One background task inside the running server (Plan 0093 Task 5, ADR 0043 decisi
    asked again after the original has been checked, because hashing a big file takes a while.
 2. The inbox: ``document_inbox.intake_once`` takes at most one stable file. An error there is logged
    by its type and the tick goes on.
-3. At most one batch of one job. The light lane reads whenever the server is idle; the heavy lane
+3. The tidy-up of the owner's side of the queue (Plan 0093 Task 7): a job read and not reviewed
+   for ``DOCUMENT_QUEUE_REVIEW_DAYS`` is cancelled (counted from when it reached ``read``: nothing
+   touches the row of a read job, so its ``updated_at`` is that time), and the folder of every
+   cancelled or refused job that still has one is deleted with the safe delete: ``iroko-admin``
+   only writes the job's row and never touches ``queue/``.
+4. At most one batch of one job. The light lane reads whenever the server is idle; the heavy lane
    (a scan to OCR, a recording) only inside ``DOCUMENT_QUEUE_WINDOW`` (household local time) or for
    a job the owner marked «now» (``document_jobs.mark_now``). A batch needs ``DOCUMENT_QUEUE_MIN_FREE_MB``
    of free memory (unknown free memory starts none, and is logged once).
@@ -58,10 +63,11 @@ import logging
 import time
 from typing import TYPE_CHECKING, Final
 
+from server import db
 from server.idle_gate import idle_gate
 from server.memory import document_inbox_files as files
 from server.memory.conversation_record import has_open_record
-from server.memory.document_extract import MINUTES, ExtractedText
+from server.memory.document_extract import MINUTES
 from server.memory.document_gate import (
     CLOSED_REASONS,
     NO_SPEECH,
@@ -73,16 +79,22 @@ from server.memory.document_inbox import intake_once
 from server.memory.document_jobs import (
     EVENT,
     REFUSAL_REASONS,
+    REVIEW_EXPIRED,
     UNREADABLE_PAGES,
     DocumentJob,
+    JobMovedError,
     JobState,
     Lane,
     StagedUnit,
     advance,
     claim_next,
     count_unit_failure,
+    extracted_from_units,
     finish,
+    finished_ids,
+    latest_ended_at,
     now_utc,
+    read_older_than,
     set_lane,
     set_units_total,
     stage_unit,
@@ -105,9 +117,11 @@ from server.memory.document_sections import SECTION_MAX_CHARS, TOO_LONG, cut_sec
 from server.memory.household_time import household_zone
 from server.settings import settings
 from server.system_memory import available_ram_mb
+from server.timestamps import instant_text
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
+    from pathlib import Path
 
     from server.memory.document_range import UnitSink
 
@@ -158,6 +172,9 @@ class _Outcome(StrEnum):
     ERROR = "error"
     PARKED = "parked"
     FOLDER_LEFT = "folder_left"
+    EXPIRED = "expired"
+    GONE = "gone"
+    CLEANED = "cleaned"
     MEMORY_UNKNOWN = "memory_unknown"
     MEMORY_LOW = "memory_low"
 
@@ -181,6 +198,7 @@ class _Step:
     units_total: int | None = None
     reason: str | None = None
     error: str | None = None
+    job_id: int | None = None
 
 
 @dataclass
@@ -192,6 +210,8 @@ class _State:
     retries: Counter[int] = field(default_factory=Counter)
     parked_until: dict[int, datetime] = field(default_factory=dict)
     memory: _Outcome | None = None
+    stuck_folders: set[int] = field(default_factory=set)
+    ended_seen: str = ""  # the newest end the log was last checkpointed after
 
 
 _state = _State()
@@ -249,17 +269,7 @@ def sections_so_far(stored: DocumentFileFormat, units: Sequence[StagedUnit]) -> 
     Returns:
         The count; one more than the format's cap when the units already pass it.
     """
-    if stored in MINUTES:
-        # ``docs add`` stores a recording as one page (the minutes joined), not a page a minute:
-        # count what the store will cut, and an empty minute adds nothing.
-        joined = "\n".join(unit.text for unit in units if unit.text)
-        text = ExtractedText(stored, (joined,), (None,))
-    else:
-        text = ExtractedText(
-            stored,
-            tuple(unit.text for unit in units),
-            tuple(unit.ocr_confidence for unit in units),
-        )
+    text = extracted_from_units(stored, units)
     try:
         return len(cut_sections(text, max_chars=SECTION_MAX_CHARS))
     except DocumentRefusedError:
@@ -280,7 +290,7 @@ def _log_step(job: DocumentJob | None, step: _Step, started: float | None = None
         step.outcome.value,
         extra={
             "event": EVENT,
-            "job_id": None if job is None else job.id,
+            "job_id": step.job_id if job is None else job.id,
             "state": None if step.state is None else step.state.value,
             "lane": None if lane is None else lane.value,
             "units_done": step.units_done,
@@ -296,11 +306,24 @@ def _log_step(job: DocumentJob | None, step: _Step, started: float | None = None
 # --- ending a job --------------------------------------------------------------------------------
 
 
-async def _delete_folder(job: DocumentJob) -> None:
-    """Delete the job's folder with the safe delete of the intake; log it if it stays."""
+async def _delete_folder(job_id: int, state: JobState) -> bool:
+    """Delete a job's folder with the safe delete of the intake; log once if it stays.
+
+    Args:
+        job_id: The job, whose folder is ``queue/<job_id>/``.
+        state: The state the job ended in, for the log line.
+
+    Returns:
+        Whether the folder is gone.
+    """
     queue = settings.documents_dir / QUEUE_DIR
-    if not await asyncio.to_thread(files.discard_job_folder, queue, queue / str(job.id)):
-        _log_step(job, _Step(_Outcome.FOLDER_LEFT, state=JobState.REFUSED))
+    if await asyncio.to_thread(files.discard_job_folder, queue, queue / str(job_id)):
+        _state.stuck_folders.discard(job_id)
+        return True
+    if job_id not in _state.stuck_folders:  # once, not every tick
+        _state.stuck_folders.add(job_id)
+        _log_step(None, _Step(_Outcome.FOLDER_LEFT, state=state, job_id=job_id))
+    return False
 
 
 async def _refuse(job: DocumentJob, reason: str, started: float) -> None:
@@ -308,7 +331,7 @@ async def _refuse(job: DocumentJob, reason: str, started: float) -> None:
     closed = reason if reason in _KNOWN_REASONS else UNREADABLE
     await finish(job.id, JobState.REFUSED, reason=closed)
     _state.verified.pop(job.id, None)
-    await _delete_folder(job)
+    await _delete_folder(job.id, JobState.REFUSED)
     _log_step(job, _Step(_Outcome.REFUSED, state=JobState.REFUSED, reason=closed), started)
 
 
@@ -479,11 +502,24 @@ def _note_failure(job: DocumentJob, exc: Exception, now: datetime, started: floa
         _log_step(job, _Step(_Outcome.PARKED, JobState.READING, error=error))
 
 
+def _forget(job_id: int) -> None:
+    """Drop what the worker keeps in memory for a job that is not its to read any more."""
+    _state.retries.pop(job_id, None)
+    _state.parked_until.pop(job_id, None)
+    _state.verified.pop(job_id, None)
+
+
 async def _read_batch(job: DocumentJob, now: datetime, transcribe: Transcribe) -> None:
     """Run one batch of a claimed job; an error of ours leaves it ``reading`` for a retry."""
     started = time.perf_counter()
     try:
         await _read_checked(job, now, started, transcribe)
+    except JobMovedError as moved:
+        if job.id in await finished_ids([job.id]):  # the owner cancelled it under the batch
+            _forget(job.id)
+            _log_step(job, _Step(_Outcome.GONE, JobState.CANCELLED))
+        else:  # moved some other way: an error of ours to see, and the job waits for the next tick
+            _note_failure(job, moved, now, started)
     except Exception as exc:  # the one boundary: a bug of ours must not refuse a document
         _note_failure(job, exc, now, started)
     else:
@@ -520,6 +556,68 @@ async def _claim(now: datetime) -> DocumentJob | None:
     )
 
 
+async def _expire_reviews(now: datetime) -> None:
+    """Cancel every read job the owner left unreviewed for ``DOCUMENT_QUEUE_REVIEW_DAYS``."""
+    cutoff = instant_text(now - timedelta(days=settings.document_queue_review_days))
+    for job in await read_older_than(cutoff):
+        try:
+            await finish(job.id, JobState.CANCELLED, reason=REVIEW_EXPIRED)
+        except ValueError:  # the owner approved or cancelled it in the meantime
+            continue
+        _state.verified.pop(job.id, None)
+        await _delete_folder(job.id, JobState.CANCELLED)
+        _log_step(job, _Step(_Outcome.EXPIRED, state=JobState.CANCELLED, reason=REVIEW_EXPIRED))
+
+
+def _job_folders(queue: Path) -> list[int]:
+    """The ids named by the numeric entries of the queue folder (``queue/<job_id>/``)."""
+    try:
+        return [
+            int(entry.name)
+            for entry in queue.iterdir()
+            if entry.name.isascii() and entry.name.isdecimal()
+        ]
+    except OSError:
+        return []
+
+
+async def _clean_ended_folders() -> None:
+    """Delete the folder of each cancelled or refused job that still has one (the owner's cancel)."""
+    queue = settings.documents_dir / QUEUE_DIR
+    ended = await finished_ids(await asyncio.to_thread(_job_folders, queue))
+    for job_id in sorted(ended):
+        if await _delete_folder(job_id, JobState.CANCELLED):
+            _forget(job_id)
+            _log_step(None, _Step(_Outcome.CLEANED, job_id=job_id))
+
+
+async def _checkpoint_after_ends() -> None:
+    """Checkpoint the log when a job ended since the last time (ADR 0038 decision 4).
+
+    The owner's tool erases a cancelled job's text in its transaction and leaves the checkpoint to
+    this process, whether or not a folder is left to delete; an expiry or a refusal checkpoints in
+    ``finish`` already, and this one is then a second, cheap pass. The newest end is read before the
+    checkpoint, so an end that lands during it is seen again next tick.
+    """
+    newest = await latest_ended_at()
+    if newest is not None and newest > _state.ended_seen:
+        await db.checkpoint_wal_until_done()
+        _state.ended_seen = newest
+
+
+async def _tidy(now: datetime) -> None:
+    """The owner's side of the queue: expire the reviews nobody did, clean the ended jobs' folders.
+
+    An error of its own is logged by its type and goes no further, like the intake's.
+    """
+    try:
+        await _expire_reviews(now)
+        await _clean_ended_folders()
+        await _checkpoint_after_ends()
+    except Exception as exc:  # the tidy-up must not stop the reading
+        _log_step(None, _Step(_Outcome.ERROR, error=type(exc).__name__))
+
+
 async def _take_from_inbox(now: datetime) -> None:
     """Let the intake take one file; an error of its own is logged by type and goes no further."""
     try:
@@ -544,6 +642,7 @@ async def run_tick(now: datetime, transcribe: Transcribe) -> None:
     try:
         if await has_open_record():
             return
+        await _tidy(now)
         await _take_from_inbox(now)
         if not _enough_memory():
             return

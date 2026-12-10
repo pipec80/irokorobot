@@ -30,6 +30,7 @@ from server.memory.document_jobs import (
     NewJob,
     StagedUnit,
 )
+from server.memory.document_report import HOLDS_A_CODE
 from server.settings import settings
 from server.timestamps import parse_instant
 
@@ -38,6 +39,8 @@ from server import db
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
+
+    import aiosqlite
 
 pytestmark = pytest.mark.integration
 
@@ -987,3 +990,273 @@ def test_the_worker_refusal_reasons_are_closed_and_distinct() -> None:
     for reason in reasons:
         assert reason.endswith(".")
         assert "vos" not in reason.split()  # tuteo neutro, never voseo
+
+
+# --- the owner's side of the queue (Plan 0093 Task 7) ------------------------------------------
+
+_OLD = "2026-01-01T00:00:00.000000+00:00"
+
+
+async def _source(sha: str) -> int:
+    """A stored source of an invented owner, for a job to replace."""
+    owner = await upsert_entity(name=f"Canary Owner {sha}", type="person")
+    async with db.transaction() as conn:
+        return await document_store.insert_source(
+            conn,
+            source=document_store.NewSource(
+                owner_entity_id=owner,
+                title=_CANARY_TITLE,
+                file_sha256=sha * 64,
+                format="md",
+                level="normal",
+                channel="admin_local",
+                loaded_at="2026-12-08T10:00:00.000000+00:00",
+                loaded_by_entity_id=owner,
+            ),
+            sections=[document_store.NewSection(position=0, heading="", body=_CANARY_TEXT)],
+        )
+
+
+async def _set_updated(job_id: int, instant: str) -> None:
+    async with db.transaction() as conn:
+        await conn.execute(
+            "UPDATE document_jobs SET updated_at = ? WHERE id = ?", (instant, job_id)
+        )
+
+
+async def test_a_job_carries_the_times_it_was_made_and_last_changed(queue: None) -> None:
+    job_id = await _insert(_new())
+
+    job = await _only_job(job_id)
+
+    assert job.created_at is not None
+    assert job.updated_at is not None
+    assert job.created_at == job.updated_at
+    assert job.created_at.utcoffset() is not None
+
+
+async def test_approve_with_the_displayed_hash_and_units_goes_through(queue: None) -> None:
+    job_id = await _read_job()
+    expected = document_jobs.ExpectedJob(file_sha256="a" * 64, units_done=1)
+
+    async with db.transaction() as conn:
+        await document_jobs.approve(
+            conn, job_id, JobApproval(title=_CANARY_TITLE, level="normal"), expect=expected
+        )
+
+    assert await _state_of(job_id) == "approved"
+
+
+@pytest.mark.parametrize(
+    "expected",
+    [
+        document_jobs.ExpectedJob(file_sha256="b" * 64, units_done=1),
+        document_jobs.ExpectedJob(file_sha256="a" * 64, units_done=2),
+    ],
+)
+async def test_approve_refuses_a_job_whose_hash_or_units_changed_since_the_display(
+    queue: None, expected: document_jobs.ExpectedJob
+) -> None:
+    job_id = await _read_job()
+
+    with pytest.raises(ValueError, match="changed"):
+        async with db.transaction() as conn:
+            await document_jobs.approve(
+                conn, job_id, JobApproval(title=_CANARY_TITLE, level="normal"), expect=expected
+            )
+
+    assert await _row(job_id, "state, title") == ("read", None)
+
+
+async def test_approve_records_the_source_a_new_version_replaces(queue: None) -> None:
+    source_id = await _source("1")
+    job_id = await _read_job()
+
+    async with db.transaction() as conn:
+        await document_jobs.approve(
+            conn,
+            job_id,
+            JobApproval(title=_CANARY_TITLE, level="normal", replaces_source_id=source_id),
+        )
+
+    assert (await _only_job(job_id)).replaces_source_id == source_id
+
+
+async def test_approve_keeps_the_source_a_re_read_already_replaces(queue: None) -> None:
+    source_id = await _source("1")
+    job_id = await _insert(_new(replaces=source_id))
+    await document_jobs.claim_next(_LIGHT)
+    await document_jobs.stage_unit(job_id, 0, _CANARY_TEXT, None)
+    await document_jobs.advance(job_id, JobState.READ)
+
+    await _approve(job_id)
+
+    assert (await _only_job(job_id)).replaces_source_id == source_id
+
+
+async def test_finish_audits_in_the_same_transaction(queue: None) -> None:
+    job_id = await _read_job()
+    seen: list[str] = []
+
+    async def audit(conn: aiosqlite.Connection) -> None:
+        cursor = await conn.execute("SELECT state FROM document_jobs WHERE id = ?", (job_id,))
+        row = await cursor.fetchone()
+        await cursor.close()
+        seen.append(str(row[0]) if row else "")
+
+    await document_jobs.finish(job_id, JobState.CANCELLED, audit=audit)
+
+    assert seen == ["cancelled"]  # the hook saw the job already ended, inside the transaction
+
+
+async def test_a_failing_audit_rolls_the_ending_back(queue: None) -> None:
+    job_id = await _read_job()
+
+    async def audit(_conn: aiosqlite.Connection) -> None:
+        raise RuntimeError("audit failed")
+
+    with pytest.raises(RuntimeError, match="audit failed"):
+        await document_jobs.finish(job_id, JobState.CANCELLED, audit=audit)
+
+    assert await _state_of(job_id) == "read"
+    assert await _unit_rows(job_id) == 1
+
+
+async def test_the_review_expiry_and_the_secret_code_are_closed_refusal_reasons(
+    queue: None,
+) -> None:
+    for sha, reason in (("1", document_jobs.REVIEW_EXPIRED), ("2", HOLDS_A_CODE)):
+        job_id = await _read_job(sha)
+        await document_jobs.finish(job_id, JobState.REFUSED, reason=reason)
+        assert (await _row(job_id, "state, refusal_reason")) == ("refused", reason)
+    assert document_jobs.REVIEW_EXPIRED in REFUSAL_REASONS
+
+
+async def test_read_older_than_lists_only_read_jobs_not_changed_since_the_cutoff(
+    queue: None,
+) -> None:
+    old = await _read_job("1")
+    fresh = await _read_job("2")
+    old_queued = await _insert(_new("3"))
+    await _set_updated(old, _OLD)
+    await _set_updated(old_queued, _OLD)
+
+    stale = await document_jobs.read_older_than("2026-06-01T00:00:00.000000+00:00")
+
+    assert [job.id for job in stale] == [old]
+    assert fresh not in [job.id for job in stale]
+
+
+async def test_recent_ended_lists_refused_and_cancelled_jobs_with_a_reason_since_a_time(
+    queue: None,
+) -> None:
+    refused = await _read_job("1")
+    await document_jobs.finish(refused, JobState.REFUSED, reason=document_gate.UNREADABLE)
+    expired = await _read_job("2")
+    await document_jobs.finish(expired, JobState.CANCELLED, reason=document_jobs.REVIEW_EXPIRED)
+    by_owner = await _read_job("3")
+    await document_jobs.finish(by_owner, JobState.CANCELLED)  # no reason: nothing to show
+    long_ago = await _read_job("4")
+    await document_jobs.finish(long_ago, JobState.REFUSED, reason=document_gate.UNREADABLE)
+    await _set_updated(long_ago, _OLD)
+    still_live = await _read_job("5")
+
+    recent = await document_jobs.recent_ended("2026-06-01T00:00:00.000000+00:00")
+
+    assert [(job.id, job.state, job.refusal_reason) for job in recent] == [
+        (refused, JobState.REFUSED, document_gate.UNREADABLE),
+        (expired, JobState.CANCELLED, document_jobs.REVIEW_EXPIRED),
+    ]
+    assert all(job.file_name is None and job.title is None for job in recent)
+    assert still_live not in [job.id for job in recent]
+
+
+async def test_finished_ids_names_the_refused_and_cancelled_among_the_ids_asked(
+    queue: None,
+) -> None:
+    cancelled = await _read_job("1")
+    await document_jobs.finish(cancelled, JobState.CANCELLED)
+    refused = await _read_job("2")
+    await document_jobs.finish(refused, JobState.REFUSED, reason=document_gate.UNREADABLE)
+    live = await _read_job("3")
+    approved = await _read_job("4")
+    await _approve(approved)
+
+    found = await document_jobs.finished_ids([cancelled, refused, live, approved, 9999])
+
+    assert found == {cancelled, refused}
+    assert await document_jobs.finished_ids([]) == set()
+
+
+# --- a job that moved under its caller, and a finish that leaves the checkpoint (fix round) -------
+
+
+async def test_a_job_that_is_no_longer_where_the_caller_saw_it_raises_the_moved_error(
+    queue: None,
+) -> None:
+    """The moved error is a ValueError, narrow enough for a caller to tell a lost race from a bug."""
+    job_id = await _read_job()
+    await document_jobs.finish(job_id, JobState.CANCELLED)
+
+    with pytest.raises(document_jobs.JobMovedError):
+        await document_jobs.stage_unit(job_id, 1, _CANARY_TEXT, None)
+    with pytest.raises(document_jobs.JobMovedError):
+        await document_jobs.advance(job_id, JobState.READ)
+    with pytest.raises(document_jobs.JobMovedError):
+        await document_jobs.finish(job_id, JobState.CANCELLED)
+    with pytest.raises(document_jobs.JobMovedError):
+        async with db.transaction() as conn:
+            await document_jobs.approve(conn, job_id, JobApproval(title="x", level="normal"))
+    with pytest.raises(document_jobs.JobMovedError):
+        await document_jobs.advance(job_id + 100, JobState.READ)
+    assert issubclass(document_jobs.JobMovedError, ValueError)
+
+
+async def test_a_bad_argument_is_a_plain_value_error_not_a_moved_job(queue: None) -> None:
+    job_id = await _read_job()
+
+    calls = (
+        lambda: document_jobs.finish(job_id, JobState.READ),
+        lambda: document_jobs.finish(job_id, JobState.REFUSED),
+        lambda: document_jobs.stage_unit(job_id, -1, _CANARY_TEXT, None),
+    )
+    for call in calls:
+        with pytest.raises(ValueError) as raised:  # noqa: PT011 - the type is the point
+            await call()
+        assert not isinstance(raised.value, document_jobs.JobMovedError)
+
+
+async def test_finish_can_leave_the_checkpoint_to_the_server(
+    queue: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SEC-M3: the owner's tool erases inside its transaction and does not checkpoint in its process."""
+    calls: list[str] = []
+
+    async def until_done() -> bool:
+        calls.append("until_done")
+        return True
+
+    monkeypatch.setattr(db, "checkpoint_wal_until_done", until_done)
+    job_id = await _read_job()
+
+    await document_jobs.finish(job_id, JobState.CANCELLED, checkpoint=False)
+
+    assert calls == []
+    assert await _row(job_id, "state, file_name") == ("cancelled", None)
+    assert await _unit_rows(job_id) == 0
+
+
+async def test_latest_ended_at_is_the_newest_stamp_of_a_job_that_ended(queue: None) -> None:
+    assert await document_jobs.latest_ended_at() is None
+    live = await _read_job("1")
+    assert await document_jobs.latest_ended_at() is None  # a live job is not an end
+    await document_jobs.finish(live, JobState.CANCELLED, checkpoint=False)
+    first = await document_jobs.latest_ended_at()
+    assert first is not None
+    other = await _insert(_new("2"))
+    await document_jobs.finish(other, JobState.REFUSED, reason=document_gate.UNREADABLE)
+
+    second = await document_jobs.latest_ended_at()
+
+    assert second is not None
+    assert second >= first

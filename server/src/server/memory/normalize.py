@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import re
+from typing import Final
 
 from server.schemas import ExtractedEntity, ExtractedFact, TurnExtraction
 
@@ -80,9 +81,23 @@ _NO_VALUES = frozenset({"ninguno", "ninguna", "nadie", "no", "no tiene", "no ten
 # Dates and ages are FACTS about people, never entities of their own —
 # observed live 2026-07-14: "Ocho Años" (preference), "13 De Noviembre Del
 # 2017" (event) and three more junk rows landed in one interview.
-_MONTHS = "enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre"
+#: The Spanish month names, January first: the one list of them in ``memory/`` (a home of the guard).
+MONTHS: Final = (
+    "enero",
+    "febrero",
+    "marzo",
+    "abril",
+    "mayo",
+    "junio",
+    "julio",
+    "agosto",
+    "septiembre",
+    "octubre",
+    "noviembre",
+    "diciembre",
+)
 _TEMPORAL_JUNK_PATTERNS = (
-    re.compile(rf"^(el\s+)?\d{{1,2}}\s+de\s+({_MONTHS})(\s+(de|del)\s*\d{{1,4}})?$"),
+    re.compile(rf"^(el\s+)?\d{{1,2}}\s+de\s+({'|'.join(MONTHS)})(\s+(de|del)\s*\d{{1,4}})?$"),
     re.compile(r"^(\d+|[a-záéíóúüñ]+)\s+años?$"),
     re.compile(r"^[\d\s./-]+$"),
 )
