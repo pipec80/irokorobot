@@ -6,8 +6,15 @@ cue whose title step finds no document falls through to conversation (decided by
 
 from __future__ import annotations
 
+from datetime import date
+
 import pytest
-from server.cognition.document_cues import DocumentCue, classify_document_cue, is_reading_request
+from server.cognition.document_cues import (
+    DocumentCue,
+    NamedDate,
+    classify_document_cue,
+    is_reading_request,
+)
 from server.cognition.intent_resolution import resolve_information_need
 from server.cognition.recall_cues import CueStrength
 from server.cognition.response_plan import InformationNeed
@@ -295,3 +302,146 @@ def test_the_clearer_camera_reading_phrases_are_reading_requests(message: str) -
 def test_the_clearer_camera_reading_traps_are_no_reading_request(message: str) -> None:
     """The reading stays anchored on the whole utterance: a longer sentence is no reading."""
     assert not is_reading_request(message)
+
+
+def _picked(message: str) -> DocumentCue:
+    cue = classify_document_cue(message)
+    assert cue is not None
+    return cue
+
+
+@pytest.mark.parametrize(
+    "message, number",
+    [
+        ("¿Qué dice el informe canario 2 sobre el filtro?", 2),
+        ("¿Qué dice el informe canario número 2 sobre el filtro?", 2),
+        ("¿Qué dice el informe canario dos sobre el filtro?", 2),
+        ("¿Qué dice mi informe de canario 3 sobre el filtro?", 3),
+        ("¿Qué dice la epicrisis 2 sobre el filtro?", 2),
+        ("¿Qué dice el manual de la lavadora 2019 sobre el filtro?", 2019),
+    ],
+)
+def test_a_trailing_number_of_the_name_picks_a_title(message: str, number: int) -> None:
+    """Plan 0093 Task 11 (D-25): the number is a picker, never a question word."""
+    cue = _picked(message)
+
+    assert cue.named_number == number
+    assert cue.named_date is None
+    assert cue.query == "el filtro"
+    assert cue.specific == frozenset()
+    assert "2" not in cue.named
+    assert "numero" not in cue.named
+
+
+def test_the_number_leaves_the_named_words_clean() -> None:
+    assert _picked("¿Qué dice el informe canario 2 sobre el filtro?").named == (
+        "informe",
+        "canario",
+    )
+    assert _picked("¿Qué dice la epicrisis 2 sobre el filtro?").named == ("epicrisis",)
+
+
+@pytest.mark.parametrize(
+    "message, named, day",
+    [
+        (
+            "¿Qué dice el informe canario del 3 de marzo sobre el filtro?",
+            ("informe", "canario"),
+            NamedDate(3, 3, None),
+        ),
+        (
+            "¿Qué dice la epicrisis del 3 de marzo sobre el filtro?",
+            ("epicrisis",),
+            NamedDate(3, 3, None),
+        ),
+        (
+            "¿Qué dice el informe canario del 3 de marzo de 2026 sobre el filtro?",
+            ("informe", "canario"),
+            NamedDate(3, 3, 2026),
+        ),
+        (
+            "¿Qué dice mi informe de canario del 15 de enero sobre el filtro?",
+            ("informe", "canario"),
+            NamedDate(15, 1, None),
+        ),
+    ],
+)
+def test_a_date_of_the_name_picks_a_title(
+    message: str, named: tuple[str, ...], day: NamedDate
+) -> None:
+    cue = _picked(message)
+
+    assert cue.named_date == day
+    assert cue.named_number is None
+    assert cue.named == named
+    assert cue.query == "el filtro"
+    assert cue.specific == frozenset()
+
+
+def test_an_impossible_date_is_no_date() -> None:
+    cue = _picked("¿Qué dice el informe canario del 31 de febrero sobre el filtro?")
+
+    assert cue.named_date is None
+
+
+def test_a_name_with_no_de_is_a_cue_only_when_sobre_closes_it() -> None:
+    cue = _picked("¿Qué dice el informe canario sobre la pierna?")
+
+    assert (cue.named, cue.query) == (("informe", "canario"), "la pierna")
+    assert cue.named_number is None
+    assert cue.named_date is None
+    assert classify_document_cue("¿Qué dice el informe canario?") is None
+
+
+def test_the_framing_phrase_picks_by_number_too() -> None:
+    cue = _picked("Según mis documentos, ¿qué dice el informe canario 2 sobre la pierna?")
+
+    assert cue.strength is CueStrength.STRONG
+    assert (cue.named, cue.named_number, cue.query) == (("informe", "canario"), 2, "la pierna")
+
+
+def test_an_outline_question_picks_by_number_or_date_too() -> None:
+    by_number = _picked("¿Qué temas trae el informe canario 2?")
+    by_date = _picked("¿Qué temas trae el informe canario del 3 de marzo?")
+
+    assert by_number.outline
+    assert (by_number.named, by_number.named_number) == (("informe", "canario"), 2)
+    assert (by_date.named, by_date.named_date) == (("informe", "canario"), NamedDate(3, 3, None))
+
+
+def test_a_date_matches_the_stored_day_or_the_title_that_holds_it() -> None:
+    said = NamedDate(3, 3, None)
+    with_year = NamedDate(3, 3, 2026)
+
+    assert said.picks(date(2026, 3, 3), "Informe canario")
+    assert said.picks(date(2025, 3, 3), "Informe canario")
+    assert not said.picks(date(2026, 3, 4), "Informe canario")
+    assert with_year.picks(date(2026, 3, 3), "Informe canario")
+    assert not with_year.picks(date(2025, 3, 3), "Informe canario")
+    assert said.picks(None, "Informe canario, 3 de marzo de 2026")
+    assert not with_year.picks(None, "Informe canario, 3 de marzo de 2025")
+    assert not said.picks(None, "Informe canario")
+
+
+@pytest.mark.parametrize(
+    "said, expected",
+    [
+        ("del primero de marzo", NamedDate(1, 3)),
+        ("del 1.º de marzo de 2026", NamedDate(1, 3, 2026)),
+        ("del 1º de marzo", NamedDate(1, 3)),
+        ("del 3/3/2026", NamedDate(3, 3, 2026)),
+        ("del 03-03-2026", NamedDate(3, 3, 2026)),
+    ],
+)
+def test_the_other_ways_of_saying_a_date_pick_too(said: str, expected: NamedDate) -> None:
+    cue = classify_document_cue(f"¿Qué dice la epicrisis canaria {said} sobre la dosis?")
+    assert cue is not None
+    assert (cue.named, cue.named_date, cue.named_number) == (
+        ("epicrisis", "canaria"),
+        expected,
+        None,
+    )
+
+
+def test_a_sentence_about_a_letter_is_no_name_without_de() -> None:
+    assert classify_document_cue("¿Qué dice mi carta que llegó ayer sobre el seguro?") is None

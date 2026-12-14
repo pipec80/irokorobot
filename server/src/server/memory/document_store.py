@@ -50,6 +50,7 @@ __all__ = [
     "NewSource",
     "OutlineEntry",
     "PipelineSource",
+    "ReadableTitle",
     "SectionContext",
     "count_sections_of_another_model",
     "current_pipeline_version",
@@ -216,6 +217,17 @@ class DocumentSection:
     page_to: int | None = None
     ocr_confidence: float | None = None
     language: str | None = None
+    #: The day the section's document is about, or ``None`` (the owner gave none).
+    document_date: date | None = None
+
+
+@dataclass(frozen=True)
+class ReadableTitle:
+    """A readable source's id, title and document date (the title step reads them together)."""
+
+    source_id: int
+    title: str = field(repr=False)
+    document_date: date | None = None
 
 
 @dataclass(frozen=True)
@@ -234,11 +246,16 @@ class DocumentSearch:
         scope_found: ``False`` when the cue named a document none of the readable titles holds.
         hits: At most three sections, best first.
         rejected: How many candidates the relevance gate refused.
+        alike: How many readable titles hold the named words when the question picked none by a
+            number or a date and more than one does (Plan 0093 D-25); else 0.
+        picked: The folded words of the number or date that picked the title: not question words.
     """
 
     scope_found: bool
     hits: tuple[DocumentHit, ...]
     rejected: int = 0
+    alike: int = 0
+    picked: frozenset[str] = frozenset()
 
 
 #: Characters of a section's body that an outline entry keeps (its first line is cut from them).
@@ -418,19 +435,24 @@ async def sources_of(*, owner_entity_id: int) -> list[DocumentSource]:
 
 async def readable_titles(
     *, owner_entity_id: int, levels: frozenset[DocumentLevel]
-) -> list[tuple[int, str]]:
-    """Return ``(source id, title)`` of the owner's sources at *levels* (the title step, D-12)."""
+) -> list[ReadableTitle]:
+    """Return the owner's sources at *levels* with their titles and dates (the title step, D-12)."""
     if not levels:
         return []
     level_marks, level_params = _marks("level", sorted(levels))
     cursor = await db.get_conn().execute(
-        "SELECT id, title FROM document_sources "  # noqa: S608
+        "SELECT id, title, document_date FROM document_sources "  # noqa: S608
         f"WHERE owner_entity_id = :owner AND level IN ({level_marks}) ORDER BY id",
         {"owner": owner_entity_id, **level_params},
     )
     rows = await cursor.fetchall()
     await cursor.close()
-    return [(int(row[0]), str(row[1])) for row in rows]
+    return [
+        ReadableTitle(
+            int(row[0]), str(row[1]), None if row[2] is None else date.fromisoformat(str(row[2]))
+        )
+        for row in rows
+    ]
 
 
 def _scope(
@@ -550,7 +572,7 @@ async def sections_by_id(
     level_marks, level_params = _marks("level", sorted(levels))
     cursor = await db.get_conn().execute(
         "SELECT c.id, c.source_id, c.position, s.title, c.heading, c.body, "  # noqa: S608
-        "c.page_from, c.page_to, c.ocr_confidence, c.language "
+        "c.page_from, c.page_to, c.ocr_confidence, c.language, s.document_date "
         "FROM document_sections c JOIN document_sources s ON s.id = c.source_id "
         f"WHERE c.id IN ({id_marks}) AND s.owner_entity_id = :owner "
         f"AND s.level IN ({level_marks})",
@@ -570,6 +592,7 @@ async def sections_by_id(
             page_to=None if r[7] is None else int(r[7]),
             ocr_confidence=None if r[8] is None else float(r[8]),
             language=None if r[9] is None else str(r[9]),
+            document_date=None if r[10] is None else date.fromisoformat(str(r[10])),
         )
         for r in rows
     }

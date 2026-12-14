@@ -6,7 +6,7 @@ distance to the question, so the gate is tested with fixed distances. Canary row
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 import hashlib
 import math
 from typing import TYPE_CHECKING
@@ -78,6 +78,7 @@ async def _document(
     level: DocumentLevel = "normal",
     pages: list[int | None] | None = None,
     headings: list[str] | None = None,
+    day: date | None = None,
 ) -> list[int]:
     source = NewSource(
         owner_entity_id=owner,
@@ -88,6 +89,7 @@ async def _document(
         channel="admin_local",
         loaded_at=_NOW_ISO,
         loaded_by_entity_id=owner,
+        document_date=day,
     )
     page_of = pages or [None] * len(bodies)
     sections = [
@@ -698,3 +700,124 @@ def test_the_production_gate_reads_the_two_document_settings(
     assert not gate(signals(0.23, words=False))
     assert gate(signals(0.60, words=True))
     assert not gate(signals(0.62, words=True))
+
+
+# --- alike titles: a number or a date picks one (Plan 0093 Task 11, D-25) -----------------------
+
+
+async def _three_reports(owner: int, *, level: DocumentLevel = "normal") -> list[int]:
+    ids: list[int] = []
+    for number, day in ((1, date(2026, 2, 1)), (2, date(2026, 3, 3)), (3, None)):
+        (section,) = await _document(
+            owner,
+            f"Informe canario {number}",
+            [(f"zzpierna del caso {number}: reposo", 0.10)],
+            day=day,
+            level=level if number == 3 else "normal",
+        )
+        ids.append(section)
+    return ids
+
+
+@pytest.mark.parametrize("said", ["2", "dos", "número 2"])
+async def test_a_number_in_the_name_reads_only_that_title(owner: int, said: str) -> None:
+    _, second, _ = await _three_reports(owner)
+
+    found = await _search(owner, f"¿Qué dice el informe canario {said} sobre el zzpierna?")
+
+    assert found.scope_found
+    assert [hit.section.id for hit in found.hits] == [second]
+    assert found.alike == 0
+    assert "2" in found.picked or "dos" in found.picked
+
+
+async def test_a_date_in_the_name_reads_the_title_of_that_stored_date(owner: int) -> None:
+    _, second, _ = await _three_reports(owner)
+
+    found = await _search(owner, "¿Qué dice el informe canario del 3 de marzo sobre el zzpierna?")
+
+    assert [hit.section.id for hit in found.hits] == [second]
+
+
+async def test_a_title_that_holds_the_date_is_picked_when_it_stores_none(owner: int) -> None:
+    await _document(owner, "Epicrisis canaria, 3 de marzo de 2026", [("zzpierna uno", 0.10)])
+    (other,) = await _document(owner, "Epicrisis canaria, 5 de abril de 2026", [("zzpierna", 0.1)])
+
+    found = await _search(owner, "¿Qué dice la epicrisis del 5 de abril sobre el zzpierna?")
+
+    assert [hit.section.id for hit in found.hits] == [other]
+
+
+async def test_a_number_no_title_holds_finds_nothing_not_another_document(owner: int) -> None:
+    await _three_reports(owner)
+
+    found = await _search(owner, "¿Qué dice el informe canario 7 sobre el zzpierna?")
+
+    assert found.scope_found
+    assert found.hits == ()
+
+
+async def test_a_date_no_title_holds_finds_nothing_not_another_document(owner: int) -> None:
+    await _three_reports(owner)
+
+    found = await _search(owner, "¿Qué dice el informe canario del 9 de mayo sobre el zzpierna?")
+
+    assert found.scope_found
+    assert found.hits == ()
+
+
+async def test_a_number_that_is_an_ordinary_word_of_a_title_still_picks_it(owner: int) -> None:
+    (washer,) = await _document(owner, "Manual de la lavadora 2019", [("zzfiltro: gírelo", 0.10)])
+    await _document(owner, "Manual de la lavadora 2021", [("zzfiltro: gírelo", 0.10)])
+
+    found = await _search(owner, "¿Qué dice el manual de la lavadora 2019 sobre el zzfiltro?")
+
+    assert [hit.section.id for hit in found.hits] == [washer]
+
+
+async def test_with_neither_number_nor_date_every_alike_title_is_searched_and_counted(
+    owner: int,
+) -> None:
+    await _three_reports(owner)
+
+    found = await _search(owner, "¿Qué dice el informe canario sobre el zzpierna?")
+
+    assert len(found.hits) == 3
+    assert found.alike == 3
+
+
+async def test_a_sensitive_title_is_not_counted_for_a_second_face(owner: int) -> None:
+    await _three_reports(owner, level="sensitive")
+
+    found = await _search(owner, "¿Qué dice el informe canario sobre el zzpierna?", levels=_NORMAL)
+
+    assert len(found.hits) == 2
+    assert found.alike == 2
+
+
+async def test_one_title_holding_the_name_is_not_alike(owner: int) -> None:
+    await _document(owner, "Informe canario", [("zzpierna", 0.10)])
+
+    found = await _search(owner, "¿Qué dice el informe canario sobre el zzpierna?")
+
+    assert found.alike == 0
+
+
+async def test_a_cue_that_names_nothing_is_never_alike(owner: int) -> None:
+    await _three_reports(owner)
+
+    found = await _search(owner, "Según mis documentos, ¿qué dice el zzpierna?")
+
+    assert found.alike == 0
+
+
+async def test_the_outline_picks_by_number_or_by_date(owner: int) -> None:
+    await _three_reports(owner)
+
+    by_number = await _outline(owner, "¿Qué temas trae el informe canario 2?")
+    by_date = await _outline(owner, "¿Qué temas trae el informe canario del 3 de marzo?")
+    none = await _outline(owner, "¿Qué temas trae el informe canario 7?")
+
+    assert by_number.title == by_date.title == "Informe canario 2"
+    assert none.scope_found
+    assert none.entries == ()

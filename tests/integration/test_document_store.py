@@ -103,11 +103,12 @@ async def test_readable_titles_follow_the_owner_and_the_levels(owners: tuple[int
     sensitive = await _load(owner, "Guia canaria", ["zzdos"], level="sensitive", sha="b")
     await _load(other, "Ajeno canario", ["zztres"], sha="c")
 
-    assert await document_store.readable_titles(owner_entity_id=owner, levels=_NORMAL) == [
-        (normal, "Manual canario")
-    ]
+    only = await document_store.readable_titles(owner_entity_id=owner, levels=_NORMAL)
+    assert [(t.source_id, t.title) for t in only] == [(normal, "Manual canario")]
     both = await document_store.readable_titles(owner_entity_id=owner, levels=_BOTH)
-    assert sorted(both) == sorted([(normal, "Manual canario"), (sensitive, "Guia canaria")])
+    assert sorted((t.source_id, t.title) for t in both) == sorted(
+        [(normal, "Manual canario"), (sensitive, "Guia canaria")]
+    )
 
 
 async def test_word_hits_filter_by_owner_level_and_source(owners: tuple[int, int]) -> None:

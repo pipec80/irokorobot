@@ -205,6 +205,13 @@ NOT_IN_DOCUMENTS: Final = "No lo encuentro en tus documentos."
 #: The closed phrases of a faithful document answer (Plan 0092, ADR 0043 decision 5), in neutral
 #: tuteo. ``{title}`` is the document's title, ``{page}`` its page phrase.
 DOCUMENT_ACCORDING_TO: Final = "Según {title}{page}:"
+#: The document's date after its title: «Según {title}, del 3 de marzo de 2026, página 4:» (D-14).
+DOCUMENT_DATE: Final = ", del {date}"
+#: When several titles hold the name the question said and no number or date picked one (D-25).
+DOCUMENT_ALIKE_ACCORDING_TO: Final = "Tengo {count} con ese nombre; según {title}{page}:"
+DOCUMENT_ALIKE_TOO_LONG: Final = (
+    "Tengo {count} con ese nombre; es largo; según {title}{page}, {start}"
+)
 DOCUMENT_PAGE: Final = ", página {number}"
 DOCUMENT_PAGE_RANGE: Final = ", páginas {first} a {last}"
 DOCUMENT_NO_SENTENCE: Final = "Encontré {title}, pero no una frase que responda eso."

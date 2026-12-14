@@ -18,7 +18,7 @@ from dataclasses import dataclass
 import logging
 from typing import TYPE_CHECKING, Final
 
-from server.cognition.document_cues import DOCUMENT_TYPES
+from server.cognition.document_cues import DOCUMENT_TYPES, number_tokens
 from server.cognition.recall_cues import content_words
 from server.llm_transport import ollama_embed
 from server.memory.document_language import Language, detect_language
@@ -55,7 +55,7 @@ if TYPE_CHECKING:
     import httpx
 
     from server.cognition.document_cues import DocumentCue
-    from server.memory.document_store import DocumentLevel
+    from server.memory.document_store import DocumentLevel, ReadableTitle
 
 logger = logging.getLogger(__name__)
 
@@ -143,19 +143,38 @@ def _title_words(cue: DocumentCue) -> frozenset[str]:
     A name made only of type words («el informe de la receta») keeps them all.
     """
     named = frozenset(cue.named)
+    if cue.named_number is not None:
+        named = (named - number_tokens(cue.named_number)) or named
     return (named - frozenset(DOCUMENT_TYPES)) or named
 
 
-async def _sources_named(
-    owner: int, cue: DocumentCue, levels: frozenset[DocumentLevel]
-) -> list[int]:
-    """The readable sources whose title holds every named word but the type's."""
+@dataclass(frozen=True)
+class _Titles:
+    """The readable titles that hold the named words, and those the number or date picks."""
+
+    holding: list[ReadableTitle]
+    picked: list[ReadableTitle]
+
+
+def _picks(title: ReadableTitle, cue: DocumentCue) -> bool:
+    """Whether the cue's number (as a token of the title) and date pick this title."""
+    if cue.named_number is not None:
+        tokens = set(normalize_spanish(title.title).split())
+        if not number_tokens(cue.named_number) & tokens:
+            return False
+    return cue.named_date is None or cue.named_date.picks(title.document_date, title.title)
+
+
+async def _title_step(owner: int, cue: DocumentCue, levels: frozenset[DocumentLevel]) -> _Titles:
+    """The readable sources whose title holds the named words (the type's aside), then the ones
+    the number or the date the question said picks (Plan 0093 D-25; the one step of both reads)."""
     named = _title_words(cue)
-    return [
-        source_id
-        for source_id, title in await readable_titles(owner_entity_id=owner, levels=levels)
-        if covers(title, named)
+    holding = [
+        title
+        for title in await readable_titles(owner_entity_id=owner, levels=levels)
+        if covers(title.title, named)
     ]
+    return _Titles(holding, [title for title in holding if _picks(title, cue)])
 
 
 async def outline_document(
@@ -180,16 +199,14 @@ async def outline_document(
     Raises:
         aiosqlite.Error: If the database fails; the caller answers that it does not find it.
     """
-    named = _title_words(cue)
-    titles = await readable_titles(owner_entity_id=owner_entity_id, levels=levels)
-    holding = [
-        (len(normalize_spanish(title).split()), source_id, title)
-        for source_id, title in titles
-        if covers(title, named)
-    ]
-    if not holding:
+    step = await _title_step(owner_entity_id, cue, levels)
+    if not step.holding:
         return DocumentOutline(scope_found=False)
-    _, source_id, title = min(holding)
+    if not step.picked:
+        return DocumentOutline(scope_found=True)
+    _, source_id, title = min(
+        (len(normalize_spanish(t.title).split()), t.source_id, t.title) for t in step.picked
+    )
     entries = await outline_entries(source_id, owner_entity_id=owner_entity_id, levels=levels)
     return DocumentOutline(scope_found=True, title=title, entries=tuple(entries))
 
@@ -329,10 +346,18 @@ async def search_documents(
     """
     del now  # documents do not expire; kept so both searches share their signature
     sources: list[int] | None = None
+    alike = 0
     if title_step and cue.named:
-        sources = await _sources_named(owner_entity_id, cue, levels)
-        if not sources:
+        step = await _title_step(owner_entity_id, cue, levels)
+        if not step.holding:
             return DocumentSearch(scope_found=False, hits=())
+        if (
+            not step.picked
+        ):  # the name is held but the number or date is not: nothing, never another
+            return DocumentSearch(scope_found=True, hits=(), picked=cue.picked)
+        sources = [title.source_id for title in step.picked]
+        if cue.named_number is None and cue.named_date is None and len(sources) > 1:
+            alike = len(sources)
     scope = _Scope(
         owner=owner_entity_id,
         levels=levels,
@@ -358,4 +383,6 @@ async def search_documents(
         scope_found=True,
         hits=tuple(DocumentHit(section=section, distance=distance) for section, distance in kept),
         rejected=rejected,
+        alike=alike,
+        picked=cue.picked,
     )

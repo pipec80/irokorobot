@@ -28,10 +28,14 @@ import re
 from typing import TYPE_CHECKING, Final
 import unicodedata
 
+from server.cognition.document_cues import NUMBER_WORDS
 from server.cognition.recall_cues import content_words
 from server.cognition.response_plan import (
     DOCUMENT_ACCORDING_TO,
+    DOCUMENT_ALIKE_ACCORDING_TO,
+    DOCUMENT_ALIKE_TOO_LONG,
     DOCUMENT_CHECK_ORIGINAL,
+    DOCUMENT_DATE,
     DOCUMENT_DOUBTFUL,
     DOCUMENT_NO_SENTENCE,
     DOCUMENT_OTHER_PART,
@@ -49,6 +53,7 @@ from server.memory.document_extract import DOUBTFUL_OCR_BELOW
 from server.memory.document_language import detect_language
 from server.memory.document_secrets import PIECE_JOINS, flags_secret, flags_secret_joined
 from server.memory.document_sections import PATH_JOIN
+from server.memory.document_titles import spanish_date
 from server.text_keys import normalize_spanish
 
 if TYPE_CHECKING:
@@ -497,6 +502,22 @@ def _page(section: DocumentSection) -> str:
     return DOCUMENT_PAGE_RANGE.format(first=section.page_from, last=section.page_to)
 
 
+def _named(title: str, section: DocumentSection) -> str:
+    """The title with the document's date after it («{title}, del 3 de marzo de 2026»), unless the
+    title already holds that same date or the document has none (D-14, D-25)."""
+    if section.document_date is None:
+        return title
+    spoken = spanish_date(section.document_date)
+    if f" {normalize_spanish(spoken)} " in f" {normalize_spanish(section.title)} ":
+        return title
+    return f"{title}{DOCUMENT_DATE.format(date=spoken)}"
+
+
+def _count(alike: int) -> str:
+    """How many alike titles there are: in words up to ten, then in digits."""
+    return NUMBER_WORDS[alike - 1] if alike <= len(NUMBER_WORDS) else str(alike)
+
+
 def _doubt(sections: Sequence[DocumentSection]) -> str:
     """The caveat sentence of the first quoted section the OCR read with doubt, or ``""``."""
     for section in sections:
@@ -513,7 +534,12 @@ def _with_caveat(text: str, caveat: str) -> str:
 
 
 def _too_long(
-    title: str, sections: Sequence[DocumentSection], source: str, *, guarded: bool = False
+    title: str,
+    sections: Sequence[DocumentSection],
+    source: str,
+    *,
+    guarded: bool = False,
+    alike: int = 0,
 ) -> str:
     """The answer that points to the page: the start of *source*, the page (or «revisa el
     original» when there is none, unless the caveat already says it) and the caveat.
@@ -525,16 +551,27 @@ def _too_long(
     """
     page = _page(sections[0])
     caveat = _doubt(sections)
+    title = _named(title, sections[0])
     if guarded or _CAUTION.search(source):
         return _with_caveat(DOCUMENT_TOO_LONG_EXCEPTION.format(title=title, page=page), caveat)
-    text = DOCUMENT_TOO_LONG.format(title=title, page=page, start=cap_answer(source))
+    start = cap_answer(source)
+    if alike > 1:
+        text = DOCUMENT_ALIKE_TOO_LONG.format(
+            count=_count(alike), title=title, page=page, start=start
+        )
+    else:
+        text = DOCUMENT_TOO_LONG.format(title=title, page=page, start=start)
     if not page and not caveat:
         text = f"{text} {DOCUMENT_CHECK_ORIGINAL}"
     return _with_caveat(text, caveat)
 
 
 def _compose(
-    title: str, found: Sequence[_Found], words: frozenset[str], wanted: Language | None
+    title: str,
+    found: Sequence[_Found],
+    words: frozenset[str],
+    wanted: Language | None,
+    alike: int = 0,
 ) -> str:
     """The answer from the found sections: the opening, the quotation, the caveat."""
     picks = _best_picks(found, words, wanted)
@@ -545,7 +582,7 @@ def _compose(
         return NOT_IN_DOCUMENTS  # fail closed: no smaller quote (a value without its label)
     sections = [found[si].section for si, _ in groups]
     if (long_lead := _too_long_lead_in(found, picks)) is not None:
-        return _too_long(title, sections, long_lead.text)
+        return _too_long(title, sections, long_lead.text, alike=alike)
     quoted = _render(found, groups)
     if len(quoted) > MAX_ANSWER_CHARS:
         # An exception or a negation is never cut: whole up to the limit, else the answer
@@ -553,12 +590,16 @@ def _compose(
         # sentence through the pick is always read whole, for the cap would cut the pick away.
         if _holds_a_run(found, picks):
             if len(quoted) > EXCEPTION_MAX_CHARS:
-                return _too_long(title, sections, quoted, guarded=True)
+                return _too_long(title, sections, quoted, guarded=True, alike=alike)
         elif not _cut_hides_caution(quoted):
             quoted = cap_answer(quoted)
         elif len(quoted) > EXCEPTION_MAX_CHARS:
-            return _too_long(title, sections, quoted)
-    opening = DOCUMENT_ACCORDING_TO.format(title=title, page=_page(sections[0]))
+            return _too_long(title, sections, quoted, alike=alike)
+    named, page = _named(title, sections[0]), _page(sections[0])
+    if alike > 1:
+        opening = DOCUMENT_ALIKE_ACCORDING_TO.format(count=_count(alike), title=named, page=page)
+    else:
+        opening = DOCUMENT_ACCORDING_TO.format(title=named, page=page)
     return _with_caveat(f"{opening} {quoted}", _doubt(sections))
 
 
@@ -590,8 +631,9 @@ async def word_document(client: httpx.AsyncClient, question: str, search: Docume
     if not any(unit.kept for section in found for unit in section.units):
         return NOT_IN_DOCUMENTS
     title_words = set(content_words(normalize_spanish(first.title)))
-    words = frozenset(content_words(normalize_spanish(question))) - title_words - _FRAMING
-    return _compose(title, found, words, detect_language(question))
+    asked = frozenset(content_words(normalize_spanish(question)))
+    words = asked - title_words - _FRAMING - search.picked
+    return _compose(title, found, words, detect_language(question), search.alike)
 
 
 # --- the outline of a document (Plan 0092 Task 14, ADR 0043 decision 5) ---------------------------
