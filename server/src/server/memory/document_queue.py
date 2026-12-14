@@ -13,10 +13,18 @@ One background task inside the running server (Plan 0093 Task 5, ADR 0043 decisi
    touches the row of a read job, so its ``updated_at`` is that time), and the folder of every
    cancelled or refused job that still has one is deleted with the safe delete: ``iroko-admin``
    only writes the job's row and never touches ``queue/``.
-4. At most one batch of one job. The light lane reads whenever the server is idle; the heavy lane
+4. The store of the owner's approvals (Plan 0093 Task 8): at most one approved job a tick.
+5. At most one batch of one job. The light lane reads whenever the server is idle; the heavy lane
    (a scan to OCR, a recording) only inside ``DOCUMENT_QUEUE_WINDOW`` (household local time) or for
    a job the owner marked «now» (``document_jobs.mark_now``). A batch needs ``DOCUMENT_QUEUE_MIN_FREE_MB``
    of free memory (unknown free memory starts none, and is logged once).
+
+**The store** (D-1, D-6, D-12) is ``document_queue_store``'s: this loop only picks the oldest
+approved job that is not parked and lends the store its gate, log, refusal and folder delete
+(``_Host``). A failure of ours there is logged by type, retried and parked as a reading's is. The
+repair of a crash (``document_queue_store.repair_stored``) is the loop's first act. Approved jobs
+wait while the queue is switched off (``DOCUMENT_QUEUE_ENABLED``) and are repaired when it runs
+again.
 
 A batch reads ``DOCUMENT_QUEUE_BATCH_PAGES`` units from where the job stopped through
 ``document_range.read_range``, staging each unit as it arrives; a request that arrives meanwhile
@@ -65,7 +73,7 @@ from typing import TYPE_CHECKING, Final
 
 from server import db
 from server.idle_gate import idle_gate
-from server.memory import document_inbox_files as files
+from server.memory import document_inbox_files as files, document_queue_store as store
 from server.memory.conversation_record import has_open_record
 from server.memory.document_extract import MINUTES
 from server.memory.document_gate import (
@@ -87,8 +95,10 @@ from server.memory.document_jobs import (
     Lane,
     StagedUnit,
     advance,
+    approved_jobs,
     claim_next,
     count_unit_failure,
+    ended_ids,
     extracted_from_units,
     finish,
     finished_ids,
@@ -115,6 +125,7 @@ from server.memory.document_range import (
 from server.memory.document_range_media import Transcribe, read_recording_range
 from server.memory.document_sections import SECTION_MAX_CHARS, TOO_LONG, cut_sections, max_sections
 from server.memory.household_time import household_zone
+from server.memory.owner_credentials import get_ready_owner
 from server.settings import settings
 from server.system_memory import available_ram_mb
 from server.timestamps import instant_text
@@ -122,6 +133,8 @@ from server.timestamps import instant_text
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
     from pathlib import Path
+
+    import httpx
 
     from server.memory.document_range import UnitSink
 
@@ -177,6 +190,22 @@ class _Outcome(StrEnum):
     CLEANED = "cleaned"
     MEMORY_UNKNOWN = "memory_unknown"
     MEMORY_LOW = "memory_low"
+    STORED = "stored"
+    REPAIRED = "repaired"
+    NO_OWNER = "no_owner"
+    ORIGINAL_LOST = "original_lost"
+
+
+#: The outcomes logged as a warning: something of ours that needs a look.
+_WARNINGS: Final = frozenset(
+    {
+        _Outcome.ERROR,
+        _Outcome.PARKED,
+        _Outcome.FOLDER_LEFT,
+        _Outcome.NO_OWNER,
+        _Outcome.ORIGINAL_LOST,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -212,6 +241,7 @@ class _State:
     memory: _Outcome | None = None
     stuck_folders: set[int] = field(default_factory=set)
     ended_seen: str = ""  # the newest end the log was last checkpointed after
+    owner_missing: bool = False  # «no owner is ready» was said already
 
 
 _state = _State()
@@ -283,7 +313,7 @@ def _log_step(job: DocumentJob | None, step: _Step, started: float | None = None
     """Log one step with closed fields only (never a name, a path, a text or an error's message)."""
     lane = step.lane or (None if job is None else job.lane)
     elapsed = None if started is None else int((time.perf_counter() - started) * 1000)
-    failed = step.outcome in {_Outcome.ERROR, _Outcome.PARKED, _Outcome.FOLDER_LEFT}
+    failed = step.outcome in _WARNINGS
     logger.log(
         logging.WARNING if failed else logging.INFO,
         "Document queue: %s",
@@ -487,19 +517,25 @@ async def _read_checked(
     await _settle(job, await _run_batch(job, original, now, transcribe), started)
 
 
-def _note_failure(job: DocumentJob, exc: Exception, now: datetime, started: float) -> None:
+def _note_failure(
+    job: DocumentJob,
+    exc: Exception,
+    now: datetime,
+    started: float,
+    state: JobState = JobState.READING,
+) -> None:
     """Log an error of ours by its type; after ``MAX_RETRIES`` in a row park the job for ``PARK_FOR``.
 
     The count is kept through a park, so the one try after it that fails again parks the job again
-    (logged once per park); only a batch that works forgets it.
+    (logged once per park); only a batch (or a store) that works forgets it.
     """
     _state.retries[job.id] += 1
     error = type(exc).__name__
-    _log_step(job, _Step(_Outcome.ERROR, JobState.READING, error=error), started)
+    _log_step(job, _Step(_Outcome.ERROR, state, error=error), started)
     if _state.retries[job.id] >= MAX_RETRIES:
         _state.parked_until[job.id] = now + PARK_FOR
         _state.verified.pop(job.id, None)
-        _log_step(job, _Step(_Outcome.PARKED, JobState.READING, error=error))
+        _log_step(job, _Step(_Outcome.PARKED, state, error=error))
 
 
 def _forget(job_id: int) -> None:
@@ -509,22 +545,106 @@ def _forget(job_id: int) -> None:
     _state.verified.pop(job_id, None)
 
 
-async def _read_batch(job: DocumentJob, now: datetime, transcribe: Transcribe) -> None:
-    """Run one batch of a claimed job; an error of ours leaves it ``reading`` for a retry."""
+async def _guarded(
+    job: DocumentJob,
+    now: datetime,
+    state: JobState,
+    work: Callable[[float], Awaitable[None]],
+) -> None:
+    """Run one step of a job (a batch, a store): an error of ours leaves it where it is, for a retry.
+
+    Args:
+        job: The claimed job.
+        now: The tick's instant (a park is counted from it).
+        state: The state the job is in, for the log lines.
+        work: The step; it is given the time it started, for its log line.
+    """
     started = time.perf_counter()
     try:
-        await _read_checked(job, now, started, transcribe)
+        await work(started)
     except JobMovedError as moved:
-        if job.id in await finished_ids([job.id]):  # the owner cancelled it under the batch
+        if job.id in await finished_ids([job.id]):  # the owner cancelled it under the step
             _forget(job.id)
             _log_step(job, _Step(_Outcome.GONE, JobState.CANCELLED))
         else:  # moved some other way: an error of ours to see, and the job waits for the next tick
-            _note_failure(job, moved, now, started)
+            _note_failure(job, moved, now, started, state)
     except Exception as exc:  # the one boundary: a bug of ours must not refuse a document
-        _note_failure(job, exc, now, started)
+        _note_failure(job, exc, now, started, state)
     else:
         _state.retries.pop(job.id, None)
         _state.parked_until.pop(job.id, None)
+
+
+async def _read_batch(job: DocumentJob, now: datetime, transcribe: Transcribe) -> None:
+    """Run one batch of a claimed job; an error of ours leaves it ``reading`` for a retry."""
+    await _guarded(
+        job,
+        now,
+        JobState.READING,
+        lambda started: _read_checked(job, now, started, transcribe),
+    )
+
+
+# --- storing an approved job (the work is ``document_queue_store``'s) ----------------------------
+
+
+class _Host:
+    """What the loop lends the store: this module's gate, log lines, refusal and folder delete."""
+
+    def is_idle(self, now: datetime) -> bool:
+        """Whether nobody is talking to the robot at *now* (the shared idle gate)."""
+        return idle_gate.is_idle(now)
+
+    def stored(self, job: DocumentJob, started: float, *, repaired: bool = False) -> None:
+        """Log that the job ended ``stored`` (or was repaired after a crash)."""
+        outcome = _Outcome.REPAIRED if repaired else _Outcome.STORED
+        _log_step(job, _Step(outcome, JobState.STORED), started)
+
+    def original_lost(self, job: DocumentJob) -> None:
+        """Log a stored job whose original could not be kept (closed fields, a warning)."""
+        _log_step(job, _Step(_Outcome.ORIGINAL_LOST, JobState.APPROVED))
+
+    def failed(self, job: DocumentJob | None, error: str) -> None:
+        """Log a failure of ours by its type name; the next tick repeats the step."""
+        state = None if job is None else JobState.APPROVED
+        _log_step(job, _Step(_Outcome.ERROR, state, error=error))
+
+    async def refuse(self, job: DocumentJob, reason: str, started: float) -> None:
+        """End the job as refused with a closed reason and delete its folder."""
+        await _refuse(job, reason, started)
+
+    async def delete_folder(self, job_id: int, state: JobState) -> bool:
+        """Delete the job's folder with the safe delete of the intake."""
+        return await _delete_folder(job_id, state)
+
+    def forget_job(self, job_id: int) -> None:
+        """Drop what the worker keeps in memory for a job that ended."""
+        _forget(job_id)
+
+
+_HOST: Final = _Host()
+
+
+async def _store_one(now: datetime, http_client: httpx.AsyncClient) -> None:
+    """Store the oldest approved job this process has not parked (at most one a tick)."""
+    parked = {job_id for job_id, until in _state.parked_until.items() if until > now}
+    waiting = [job for job in await approved_jobs() if job.id not in parked]
+    if not waiting:
+        return
+    owner = await get_ready_owner()
+    if owner is None:
+        if not _state.owner_missing:  # said once, not every tick
+            _state.owner_missing = True
+            _log_step(waiting[0], _Step(_Outcome.NO_OWNER, JobState.APPROVED))
+        return
+    _state.owner_missing = False
+    job = waiting[0]
+    await _guarded(
+        job,
+        now,
+        JobState.APPROVED,
+        lambda started: store.store_checked(_HOST, job, owner, now, started, http_client),
+    )
 
 
 # --- one tick ------------------------------------------------------------------------------------
@@ -582,9 +702,9 @@ def _job_folders(queue: Path) -> list[int]:
 
 
 async def _clean_ended_folders() -> None:
-    """Delete the folder of each cancelled or refused job that still has one (the owner's cancel)."""
+    """Delete the folder of each ended job that still has one: a cancel, or one that stayed stuck."""
     queue = settings.documents_dir / QUEUE_DIR
-    ended = await finished_ids(await asyncio.to_thread(_job_folders, queue))
+    ended = await ended_ids(await asyncio.to_thread(_job_folders, queue))
     for job_id in sorted(ended):
         if await _delete_folder(job_id, JobState.CANCELLED):
             _forget(job_id)
@@ -626,8 +746,8 @@ async def _take_from_inbox(now: datetime) -> None:
         _log_step(None, _Step(_Outcome.ERROR, error=type(exc).__name__))
 
 
-async def run_tick(now: datetime, transcribe: Transcribe) -> None:
-    """Run one tick of the worker: the inbox, then at most one batch of one job.
+async def run_tick(now: datetime, transcribe: Transcribe, http_client: httpx.AsyncClient) -> None:
+    """Run one tick of the worker: the inbox, one approved job to store, then one batch of one job.
 
     Nothing runs unless the server is idle (no request in flight, the quiet period over, no open
     conversation). It never raises: an error is logged by its type and the next tick goes on.
@@ -636,6 +756,8 @@ async def run_tick(now: datetime, transcribe: Transcribe) -> None:
         now: The current time, passed in so a test drives the gate and the window with a clock.
         transcribe: The server's own Whisper for one window of a recording — WAV bytes (16 kHz,
             mono, int16) to text — injected so this module never imports the speech module.
+        http_client: The lifespan's shared HTTP client, which the store asks Ollama through to
+            fit sections to the model's window (this module builds none of its own).
     """
     if not idle_gate.is_idle(now):
         return
@@ -644,6 +766,7 @@ async def run_tick(now: datetime, transcribe: Transcribe) -> None:
             return
         await _tidy(now)
         await _take_from_inbox(now)
+        await _store_one(now, http_client)
         if not _enough_memory():
             return
         job = await _claim(now)
@@ -653,29 +776,42 @@ async def run_tick(now: datetime, transcribe: Transcribe) -> None:
         _log_step(None, _Step(_Outcome.ERROR, error=type(exc).__name__))
 
 
+async def _repair_quietly() -> None:
+    """Run the store's repair; an error is logged by its type and the worker starts anyway."""
+    try:
+        await store.repair_stored(_HOST)
+    except Exception as exc:  # the tick repeats what the repair could not do
+        _log_step(None, _Step(_Outcome.ERROR, error=type(exc).__name__))
+
+
 async def _loop(
     *,
     transcribe: Transcribe,
+    http_client: httpx.AsyncClient,
     clock: Callable[[], datetime] = now_utc,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> None:
-    """Tick forever: wait the pause after a batch, the poll after a tick that ran none."""
+    """Repair what a crash left, then tick forever: the pause after a batch, else the poll."""
+    await _repair_quietly()
     while True:
         before = _state.batches
-        await run_tick(clock(), transcribe)
+        await run_tick(clock(), transcribe, http_client)
         await sleep(wait_after(ran_batch=_state.batches != before))
 
 
-def start_queue(*, transcribe: Transcribe) -> None:
+def start_queue(*, transcribe: Transcribe, http_client: httpx.AsyncClient) -> None:
     """Schedule the worker as an asyncio task; idempotent.
 
     Args:
         transcribe: The server's own Whisper for one window of a recording (the lifespan passes
             ``stt.transcribe_recording_window``): WAV bytes — 16 kHz, mono, int16 — to its text.
+        http_client: The lifespan's shared HTTP client (the store fits sections through it).
     """
     global _task  # noqa: PLW0603
     if _task is None or _task.done():
-        _task = asyncio.create_task(_loop(transcribe=transcribe), name="document_queue")
+        _task = asyncio.create_task(
+            _loop(transcribe=transcribe, http_client=http_client), name="document_queue"
+        )
         logger.info("Document queue started")
 
 

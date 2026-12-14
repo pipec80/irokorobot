@@ -8,6 +8,8 @@ Through ``run_admin_command``: the PIN first, then the extraction, the level, wh
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import errno
+import hashlib
 import json
 from typing import TYPE_CHECKING
 
@@ -22,6 +24,7 @@ from server.memory import (
     document_extract,
     document_sections,
     document_store,
+    document_titles,
 )
 from server.memory.admin_audit import list_admin_operations
 from server.memory.declarative import upsert_entity
@@ -76,6 +79,7 @@ async def owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterato
     """An owner with a PIN; the database closed, Ollama down."""
     monkeypatch.setattr(settings, "brain_db_path", tmp_path / "data" / "docs.db")
     monkeypatch.setattr(settings, "embedding_model", "canary-embed")
+    monkeypatch.setattr(settings, "documents_dir", tmp_path / "documentos")
     (tmp_path / "data").mkdir()
     _ollama(monkeypatch, _down)
     db._conn = None
@@ -649,3 +653,114 @@ async def test_each_new_refusal_prints_its_reason_and_one_audit_row_without_cont
     assert reason in lines
     assert await _audit() == [("add", "document", None, "refused", code)]
     assert await _sources(owner) == []
+
+
+# --- Plan 0093 Task 8: ``docs add`` keeps the original (O1, O4, O9) -------------------------------
+
+
+def _kept_files() -> list[Path]:
+    folder = settings.documents_dir / "originals"
+    return sorted(folder.iterdir()) if folder.is_dir() else []
+
+
+async def test_add_keeps_a_copy_of_the_original_and_leaves_the_owners_file_alone(
+    owner: int, manual: Path
+) -> None:
+    code, _ = await _run(_add(manual), "SI")
+
+    assert code == 0
+    digest = hashlib.sha256(_BODY.encode()).hexdigest()
+    (kept,) = _kept_files()
+    assert kept.name == f"{digest}.md"  # the hash and the suffix, never the file's name
+    assert kept.read_bytes() == _BODY.encode()
+    assert manual.read_bytes() == _BODY.encode()  # the owner's file stays where it was
+    assert not [p for p in kept.parent.iterdir() if p.name.endswith(".tmp")]
+
+
+async def test_a_copy_that_fails_refuses_the_add_before_anything_is_stored(
+    owner: int, manual: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def full(*_args: object) -> None:
+        raise OSError(errno.ENOSPC, "disco lleno")
+
+    monkeypatch.setattr(admin_docs, "copy_original", full)
+
+    code, lines = await _run(_add(manual), "SI")
+
+    assert code == 1
+    assert any("copia" in line for line in lines)
+    assert await _sources(owner) == []
+    assert await _audit() == [("add", "document", None, "refused", "original")]
+    assert _kept_files() == []
+    assert str(settings.documents_dir) not in " ".join(lines)
+
+
+async def test_an_originals_folder_that_is_a_file_refuses_the_add(owner: int, manual: Path) -> None:
+    settings.documents_dir.mkdir(parents=True)
+    (settings.documents_dir / "originals").write_bytes(b"not a folder")
+
+    code, _ = await _run(_add(manual), "SI")
+
+    assert code == 1
+    assert await _sources(owner) == []
+    assert await _audit() == [("add", "document", None, "refused", "original")]
+
+
+async def test_a_store_that_fails_takes_back_the_copy_this_run_made(
+    owner: int, manual: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kept_when_stored: list[int] = []
+
+    async def broken(*_args: object, **_kwargs: object) -> int:
+        kept_when_stored.append(len(_kept_files()))  # the copy exists before the store runs
+        raise document_store.DocumentExistsError
+
+    monkeypatch.setattr(admin_docs, "_store", broken)
+
+    code, _ = await _run(_add(manual), "SI")
+
+    assert code == 1
+    assert kept_when_stored == [1]
+    assert _kept_files() == []  # and the failed store took back what this run made
+
+
+async def test_a_copy_already_kept_by_another_document_is_never_taken_back(
+    owner: int, manual: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = settings.documents_dir / "originals"
+    folder.mkdir(parents=True)
+    digest = hashlib.sha256(_BODY.encode()).hexdigest()
+    (folder / f"{digest}.md").write_bytes(_BODY.encode())  # kept earlier
+    created: list[bool] = []
+    real = admin_docs.copy_original
+
+    def spy(root: Path, source: Path, sha256: str) -> admin_docs.CopiedOriginal:
+        copied = real(root, source, sha256)
+        created.append(copied.created)
+        return copied
+
+    async def broken(*_args: object, **_kwargs: object) -> int:
+        raise document_store.DocumentExistsError
+
+    monkeypatch.setattr(admin_docs, "copy_original", spy)
+    monkeypatch.setattr(admin_docs, "_store", broken)
+
+    await _run(_add(manual), "SI")
+
+    assert created == [False]  # this run made no copy, so it has none to take back
+    assert [p.name for p in _kept_files()] == [f"{digest}.md"]
+
+
+async def test_the_title_comes_from_the_queues_rules_when_none_is_typed(
+    owner: int, tmp_path: Path
+) -> None:
+    path = tmp_path / "Copia de informe_anual (2).md"
+    path.write_bytes(_BODY.encode())
+    request = AdminRequest(command="docs", action="add", file=path, title=None, level="normal")
+
+    code, _ = await _run(request, "SI")
+
+    assert code == 0
+    (source,) = await _sources(owner)
+    assert source.title == document_titles.suggest_title(path.name)
+    assert "Copia" not in source.title

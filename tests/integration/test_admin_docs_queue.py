@@ -1085,6 +1085,26 @@ async def test_cancel_needs_the_pin_and_si(owner: int) -> None:
     assert await _audit() == [("delete", "document", f"job:{job_id}", "refused", "pin")]
 
 
+async def test_cancel_of_a_job_the_server_is_storing_is_refused_and_the_job_stays(
+    owner: int,
+) -> None:
+    """Plan 0093 Task 8: the store's claim wins the race against the owner's cancel."""
+    job_id = await _seed_job()
+    _sql(
+        "UPDATE document_jobs SET state = 'approved', title = 'Informe canario', "
+        "level = 'normal', storing = 1 WHERE id = ?",
+        job_id,
+    )
+
+    code, lines = await _run(_request("cancel", job_id), "SI")
+
+    assert code == 1
+    assert "Ese trabajo ya se está guardando." in _shown(lines)
+    assert _state(job_id) == "approved"
+    assert _units(job_id) == 1  # nothing was erased
+    assert await _audit() == [("delete", "document", f"job:{job_id}", "refused", "storing")]
+
+
 async def test_cancel_of_a_job_that_is_not_live_is_refused(owner: int) -> None:
     job_id = await _seed_job()
     await _run(_request("cancel", job_id), "SI")

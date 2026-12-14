@@ -47,6 +47,7 @@ __all__ = [
     "ORIGINAL_MISSING",
     "REFUSAL_REASONS",
     "REVIEW_EXPIRED",
+    "SOURCE_GONE",
     "UNREADABLE_PAGES",
     "AuditHook",
     "DocumentJob",
@@ -55,13 +56,17 @@ __all__ = [
     "JobApproval",
     "JobMovedError",
     "JobState",
+    "JobStoringError",
     "Lane",
     "NewJob",
     "StagedUnit",
     "advance",
     "approve",
+    "approved_jobs",
+    "claim_for_store",
     "claim_next",
     "count_unit_failure",
+    "ended_ids",
     "extracted_from_units",
     "finish",
     "finished_ids",
@@ -72,10 +77,14 @@ __all__ = [
     "now_utc",
     "read_older_than",
     "recent_ended",
+    "record_stored_source",
+    "release_store_claims",
+    "require_approved",
     "set_lane",
     "set_units_total",
     "stage_unit",
     "staged_units",
+    "stored_source_id",
 ]
 
 #: The SQLite error name of a violated unique index (the live-file index of migration 026).
@@ -93,6 +102,8 @@ ORIGINAL_CHANGED: Final = "Ese archivo cambió después de entrar en la cola; vu
 UNREADABLE_PAGES: Final = "Hay páginas que no pude leer tras varios intentos; no lo guardo."
 #: A job read and never reviewed for ``DOCUMENT_QUEUE_REVIEW_DAYS``: the worker cancels it.
 REVIEW_EXPIRED: Final = "Pasó el plazo de revisión; vuelve a copiar el archivo."
+#: The source an approved re-read or new version would replace is not the owner's any more.
+SOURCE_GONE: Final = "El documento que se reemplazaría ya no existe; vuelve a revisarlo."
 #: The reasons of the queue's own refusals, and those the reading and the review add to the gate's:
 #: a page too heavy for the child (``document_extract.TOO_HEAVY``), a document that would cut into
 #: more sections than its format allows (``document_sections.TOO_LONG``), the review's «no lo
@@ -108,6 +119,7 @@ REFUSAL_REASONS: Final = frozenset(
         TOO_LONG,
         HOLDS_A_CODE,
         REVIEW_EXPIRED,
+        SOURCE_GONE,
     }
 )
 _ALLOWED_REASONS: Final = REFUSAL_REASONS | document_gate.CLOSED_REASONS
@@ -163,6 +175,14 @@ class JobMovedError(ValueError):
 
     A lost race, not a bug of the caller: the owner's tool says «cambió» for this and nothing else,
     and the worker stops a batch on a job the owner cancelled under it.
+    """
+
+
+class JobStoringError(JobMovedError):
+    """The owner's cancel found the job claimed by the server's store: it is being stored.
+
+    The owner's tool says «ya se está guardando» for this and not «cambió»: the job will end
+    ``stored`` (or ``refused``) in a moment, and a cancel then would only lose the race.
     """
 
 
@@ -364,6 +384,20 @@ async def _current_state(conn: aiosqlite.Connection, job_id: int) -> JobState:
     if row is None:
         raise JobMovedError("no such job")
     return JobState(str(row[0]))
+
+
+async def _is_claimed(conn: aiosqlite.Connection, job_id: int) -> bool:
+    """Whether the store holds the job: it claimed it, or it already wrote the job's source.
+
+    The second half outlives the claim (a restart clears ``storing``): a job that names its stored
+    source cannot be cancelled either, whatever the table's CHECK would say.
+    """
+    cursor = await conn.execute(
+        "SELECT storing, stored_source_id FROM document_jobs WHERE id = ?", (job_id,)
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    return row is not None and (bool(row[0]) or row[1] is not None)
 
 
 async def _require_move(conn: aiosqlite.Connection, job_id: int, target: JobState) -> JobState:
@@ -803,6 +837,107 @@ async def finished_ids(job_ids: Sequence[int]) -> set[int]:
     return {int(row[0]) for row in rows}
 
 
+async def ended_ids(job_ids: Sequence[int]) -> set[int]:
+    """Return which of *job_ids* ended in any way (stored, refused or cancelled).
+
+    The worker deletes the folder of each: a stored job whose folder could not be deleted when it
+    ended is cleaned later, like a refused one.
+    """
+    if not job_ids:
+        return set()
+    ended = sorted(state.value for state in FINAL_STATES)
+    cursor = await db.get_conn().execute(
+        f"SELECT id FROM document_jobs WHERE state IN ({_marks(ended)}) "  # noqa: S608
+        f"AND id IN ({_marks(job_ids)})",
+        (*ended, *job_ids),
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return {int(row[0]) for row in rows}
+
+
+async def approved_jobs() -> list[DocumentJob]:
+    """Return the approved jobs, oldest first: the ones the server stores at its next idle tick."""
+    return await _jobs_where("state = ?", (JobState.APPROVED.value,))
+
+
+async def claim_for_store(job_id: int) -> None:
+    """Mark an approved job as being stored, in a short transaction of its own.
+
+    The server's store calls it before it writes anything it cannot take back (the deletion of the
+    source a re-read replaces is written to the register first). From then on the owner's cancel is
+    refused with ``JobStoringError``; the claim ends with the job (``finish`` clears it) or with
+    ``release_store_claims``. Claiming twice is no error: one worker stores one job at a time.
+
+    Raises:
+        JobMovedError: If the job does not exist or is not ``approved`` (the owner cancelled it).
+    """
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            "UPDATE document_jobs SET storing = 1 WHERE id = ? AND state = ?",
+            (job_id, JobState.APPROVED.value),
+        )
+        claimed = cursor.rowcount
+        await cursor.close()
+        if claimed != 1:
+            state = await _current_state(conn, job_id)
+            raise JobMovedError(f"a job is stored only while it is approved, not {state.value}")
+
+
+async def record_stored_source(conn: aiosqlite.Connection, job_id: int, source_id: int) -> None:
+    """Record, inside the transaction that writes a source, that it is this job's own.
+
+    Raises:
+        JobMovedError: If the job does not exist or is not ``approved``.
+    """
+    cursor = await conn.execute(
+        "UPDATE document_jobs SET stored_source_id = ? WHERE id = ? AND state = ?",
+        (source_id, job_id, JobState.APPROVED.value),
+    )
+    changed = cursor.rowcount
+    await cursor.close()
+    if changed != 1:
+        raise JobMovedError("a job is stored only while it is approved")
+
+
+async def stored_source_id(job_id: int) -> int | None:
+    """The source the server wrote for this job, or ``None`` (none yet, or it was deleted since)."""
+    cursor = await db.get_conn().execute(
+        "SELECT stored_source_id FROM document_jobs WHERE id = ?", (job_id,)
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    return None if row is None or row[0] is None else int(row[0])
+
+
+async def release_store_claims(job_id: int | None = None) -> None:
+    """Take back the store's claim: on one job whose store failed, or on all after a restart.
+
+    Args:
+        job_id: The job whose store failed before it wrote anything; ``None`` for every job (the
+            start-up repair: a claim a crash left means nothing to the new process).
+    """
+    async with db.transaction() as conn:
+        if job_id is None:
+            await conn.execute("UPDATE document_jobs SET storing = 0 WHERE storing = 1")
+        else:
+            await conn.execute("UPDATE document_jobs SET storing = 0 WHERE id = ?", (job_id,))
+
+
+async def require_approved(conn: aiosqlite.Connection, job_id: int) -> None:
+    """Check inside the caller's transaction that the job is still ``approved`` (compare and set).
+
+    The store calls it before it writes the source, so a job the owner cancelled meanwhile stores
+    nothing.
+
+    Raises:
+        JobMovedError: If the job does not exist or is in another state.
+    """
+    state = await _current_state(conn, job_id)
+    if state is not JobState.APPROVED:
+        raise JobMovedError(f"a job is stored only while it is approved, not {state.value}")
+
+
 async def latest_ended_at() -> str | None:
     """The newest ``updated_at`` of a job that ended (stored, refused or cancelled), or ``None``.
 
@@ -927,6 +1062,7 @@ async def finish(
             server's worker checkpoints when it deletes the ended job's folder.
 
     Raises:
+        JobStoringError: If *state* is ``cancelled`` and the server's store has claimed the job.
         JobMovedError: If the job does not exist or the move is not in the table.
         ValueError: If *state* is not final or the reason does not fit the state.
     """
@@ -935,9 +1071,11 @@ async def finish(
     _check_reason(state, reason)
     async with db.transaction(durable=True) as conn:
         before = await _require_move(conn, job_id, state)
+        if state is JobState.CANCELLED and await _is_claimed(conn, job_id):
+            raise JobStoringError("the job is being stored")
         await conn.execute(
             "UPDATE document_jobs SET state = ?, refusal_reason = ?, file_name = NULL, "
-            "title = NULL, document_date = NULL, updated_at = ? WHERE id = ?",
+            "title = NULL, document_date = NULL, storing = 0, updated_at = ? WHERE id = ?",
             (state.value, reason, _instant(), job_id),
         )
         await conn.execute("DELETE FROM document_job_units WHERE job_id = ?", (job_id,))

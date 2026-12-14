@@ -6,19 +6,21 @@ extracts the file, drops each section that holds a code (a document with none le
 asks the level when no flag gives it, shows the reading's report (pages, repeated lines, sections
 dropped, time), the format, the sections, the characters and the first three lines, then asks
 ``SI``; it
-stores the source and its sections in one transaction and embeds them if Ollama answers (else the
-conversation job does). ``remove`` deletes for good through the deletion register.
+copies the original to ``originals/`` before it stores (the owner's file stays where it is; a copy
+that fails refuses the add, so no document is stored without its original), stores the source and
+its sections in one transaction and embeds them if Ollama answers (else the conversation job
+does). ``remove`` deletes for good through the deletion register.
 """
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import time
 from typing import TYPE_CHECKING, Final
-import unicodedata
 
 from server import db
 from server.memory.admin_audit import (
@@ -45,6 +47,12 @@ from server.memory.document_gate import (
     UNKNOWN_FORMAT,
 )
 from server.memory.document_index import backfill_sections, fit_sections
+from server.memory.document_originals import (
+    CopiedOriginal,
+    OriginalChangedError,
+    copy_original,
+    discard_copy,
+)
 from server.memory.document_report import HOLDS_A_CODE, prepare_document, report_lines
 from server.memory.document_sections import TOO_LONG
 from server.memory.document_store import (
@@ -56,6 +64,14 @@ from server.memory.document_store import (
     source_id_of,
     sources_of,
 )
+from server.memory.document_titles import (
+    DEFAULT_TITLE,
+    MAX_TITLE,
+    clean_title,
+    printable,
+    suggest_title,
+)
+from server.settings import settings
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -85,13 +101,15 @@ type Confirm = Callable[[], bool]
 
 LEVELS: Final[dict[str, DocumentLevel]] = {"normal": "normal", "sensitive": "sensitive"}
 _OPERATIONS: Final = {"add": AdminOperationKind.ADD, "list": AdminOperationKind.LIST}
-_MAX_TITLE: Final = 120
 _PREVIEW_LINES: Final = 3
 PREVIEW_CHARS: Final = 100
 NO_PIN: Final = "Sin verificación de la persona titular: no se hizo nada."
 _UNKNOWN: Final = "No hay un documento con ese id."
 _BAD_LEVEL: Final = "El nivel es normal o sensitive."
 _EXISTS: Final = "Ese archivo ya está guardado como documento."
+_NO_COPY: Final = "No pude guardar una copia del archivo: no se guardó el documento."
+# The audit row's closed reason when the original could not be kept.
+_ORIGINAL: Final = "original"
 # The audit row's note when sections were dropped: the count, never a text.
 _DROPPED_NOTE: Final = "dropped_sections:{count}"
 # The closed refusal reason of each extraction message, for the audit row (never the message);
@@ -147,9 +165,9 @@ async def _audit(
 
 
 def _title(request: DocsRequest, path: Path) -> str:
-    raw = request.title or path.stem.replace("_", " ").replace("-", " ")
-    printable = "".join(c for c in raw if not unicodedata.category(c).startswith("C"))
-    return " ".join(printable.split())[:_MAX_TITLE] or "Documento"
+    """The typed title, else the one the file name suggests: the queue's own rules (D-25)."""
+    raw = clean_title(request.title or "") or suggest_title(path.name)
+    return printable(raw, MAX_TITLE) or DEFAULT_TITLE
 
 
 def _level(request: DocsRequest, read_text: ReadText) -> DocumentLevel | None:
@@ -202,6 +220,21 @@ async def _refuse(
     await _audit(request, AdminOperationKind.ADD, now, refused=reason)
     write_text(message)
     return 1
+
+
+async def _keep_copy(
+    path: Path, file_sha256: str, request: DocsRequest, now: str, write_text: WriteText
+) -> CopiedOriginal | None:
+    """Copy the file to ``originals/``; ``None`` once a refusal was printed (nothing is stored).
+
+    The failure is of ours or of the file changing under us; the audit row and the message hold no
+    path, name or error text.
+    """
+    try:
+        return await asyncio.to_thread(copy_original, settings.documents_dir, path, file_sha256)
+    except (OSError, OriginalChangedError, ValueError):
+        await _refuse(request, now, write_text, _ORIGINAL, _NO_COPY)
+        return None
 
 
 def _file_sha256(path: Path) -> str | None:
@@ -291,20 +324,29 @@ async def _add(  # noqa: PLR0911 - one audited refusal per closed reason
     _show(text, level, sections, report, write_text)
     if not confirm():
         return 1
+    file_sha256 = file_sha256 or hashlib.sha256(path.read_bytes()).hexdigest()
+    copied = await _keep_copy(path, file_sha256, request, now, write_text)
+    if copied is None:
+        return 1
     source = NewSource(
         owner_entity_id=owner,
         title=title,
-        file_sha256=file_sha256 or hashlib.sha256(path.read_bytes()).hexdigest(),
+        file_sha256=file_sha256,
         format=text.format,
         level=level,
         channel="admin_local",
         loaded_at=now,
         loaded_by_entity_id=owner,
     )
+    stored = False
     try:
         source_id = await _store(source, sections, request, now, dropped=report.sections_dropped)
+        stored = True
     except DocumentExistsError:
         return await _refuse(request, now, write_text, "exists", _EXISTS)
+    finally:
+        if not stored:  # no source holds the copy this run made: it goes (never a kept one)
+            await asyncio.to_thread(discard_copy, settings.documents_dir, copied)
     # What Ollama does not embed now, the conversation job does.
     embedded = await backfill_sections(client, limit=len(sections))
     write_text(

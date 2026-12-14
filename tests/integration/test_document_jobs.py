@@ -1188,6 +1188,42 @@ async def test_finished_ids_names_the_refused_and_cancelled_among_the_ids_asked(
     assert await document_jobs.finished_ids([]) == set()
 
 
+async def test_ended_ids_adds_the_stored_jobs_to_the_refused_and_cancelled(queue: None) -> None:
+    cancelled = await _read_job("1")
+    await document_jobs.finish(cancelled, JobState.CANCELLED)
+    stored = await _read_job("2")
+    await _approve(stored)
+    await document_jobs.finish(stored, JobState.STORED)
+    approved = await _read_job("3")
+    await _approve(approved)
+
+    found = await document_jobs.ended_ids([cancelled, stored, approved, 9999])
+
+    assert found == {cancelled, stored}
+    assert await document_jobs.ended_ids([]) == set()
+
+
+async def test_the_store_claim_blocks_only_a_cancel_and_ends_with_the_job(queue: None) -> None:
+    job = await _read_job("1")
+    with pytest.raises(document_jobs.JobMovedError):  # a job that is not approved is not claimed
+        await document_jobs.claim_for_store(job)
+    await _approve(job)
+
+    await document_jobs.claim_for_store(job)
+    await document_jobs.claim_for_store(job)  # claiming twice is no error
+    with pytest.raises(document_jobs.JobStoringError):
+        await document_jobs.finish(job, JobState.CANCELLED)
+    await document_jobs.release_store_claims(job)
+    await document_jobs.claim_for_store(job)
+    await document_jobs.release_store_claims()  # every claim, as at a start
+    await document_jobs.claim_for_store(job)
+    await document_jobs.finish(job, JobState.STORED)  # the server's own end is never refused
+
+    cursor = await db.get_conn().execute("SELECT storing FROM document_jobs WHERE id = ?", (job,))
+    assert tuple(await cursor.fetchone() or ()) == (0,)
+    await cursor.close()
+
+
 # --- a job that moved under its caller, and a finish that leaves the checkpoint (fix round) -------
 
 

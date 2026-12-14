@@ -60,11 +60,13 @@ from server.memory.admin_docs_review import (
 from server.memory.document_extract import DocumentRefusedError
 from server.memory.document_inbox import ignored_in_inbox
 from server.memory.document_jobs import (
+    SOURCE_GONE,
     DocumentJob,
     ExpectedJob,
     JobApproval,
     JobMovedError,
     JobState,
+    JobStoringError,
     Lane,
     approve,
     finish,
@@ -121,10 +123,10 @@ _NOT_READ: Final = "Ese trabajo no está esperando revisión; mira `docs pending
 _NOT_LIVE: Final = "Ese trabajo no está en la cola; mira `docs queue`."
 _NOT_WAITING: Final = "Ese trabajo no está esperando lectura; mira `docs queue`."
 _CHANGED: Final = "Ese trabajo cambió; vuelve a revisarlo."
+_STORING: Final = "Ese trabajo ya se está guardando."
 _LOCKED: Final = (
     "La base de datos está ocupada ahora; no se escribió nada. Prueba de nuevo en un rato."
 )
-_SOURCE_GONE: Final = "El documento que se reemplazaría ya no existe; vuelve a revisarlo."
 _TITLE_TAKEN_NOW: Final = "Ese título ya lo tiene otro documento; vuelve a revisarlo."
 _GIVE_UP: Final = "Demasiados intentos: no se aprobó nada."
 _NEEDS_JOB: Final = "review necesita el número del trabajo, --all o --rereads."
@@ -254,6 +256,8 @@ async def _attempt(
         await action(audit)
     except _LostError as lost:
         await _refuse(request, job_id, now, write_text, lost.message, lost.reason)
+    except JobStoringError:  # the server claimed the job to store it: a cancel would lose
+        await _refuse(request, job_id, now, write_text, _STORING, "storing")
     except JobMovedError:  # a lost race: cancelled, expired, read again, approved elsewhere
         await _refuse(request, job_id, now, write_text, _CHANGED, "changed")
     except sqlite3.OperationalError as exc:
@@ -384,7 +388,7 @@ async def _approve_row(
     """
     stored = await sources_of(owner_entity_id=owner)  # the one connection: inside the transaction
     if a.replaces is not None and all(s.id != a.replaces for s in stored):
-        raise _LostError(_SOURCE_GONE, "source")
+        raise _LostError(SOURCE_GONE, "source")
     live = await live_jobs()
     if a.replaces is not None and any(
         other.state is JobState.APPROVED
@@ -441,7 +445,7 @@ async def _review_one(
     reread = job.replaces_source_id is not None
     if reread and all(source.id != job.replaces_source_id for source in stored):
         # T6: a re-read replaces the owner's own stored source, or nothing.
-        return await _refuse(request, job.id, now, write_text, _SOURCE_GONE, "source")
+        return await _refuse(request, job.id, now, write_text, SOURCE_GONE, "source")
     near = (
         None
         if reread or not stored

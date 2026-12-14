@@ -313,6 +313,8 @@ The table is STRICT. `length` of a BLOB counts bytes on every supported SQLite (
 | `units_done` | INTEGER | NOT NULL, default 0: how many units are staged (set by `stage_unit`) |
 | `unit_failures` | INTEGER | NOT NULL, default 0: how many times in a row the job has failed at the same unit, its next unread one (a batch that reads past it resets it to 0; the worker refuses the job at the third) |
 | `read_now` | INTEGER | NOT NULL, default 0, `0` or `1`: the owner's mark «read this one now» (`docs queue --now`, written while the server runs); the worker reads a heavy job outside the night window only when it is `1` |
+| `storing` | INTEGER | NOT NULL, default 0, `0` or `1`, only while the job is `approved`: the server's claim on a job it is about to store (set before anything irreversible is written, cleared when the job ends or at the next start); the owner's cancel refuses a claimed job |
+| `stored_source_id` | INTEGER | FK `document_sources`, SET NULL, only while `approved` or `stored`: the source the server wrote for this job, recorded in the transaction that writes it; after a crash it tells the job's own source from another source with the same bytes |
 | `refusal_reason` | TEXT | 1 to 200 characters, one of the closed Spanish reasons (the code checks the set); required when the state is `refused`; a `cancelled` job may carry one |
 | `replaces_source_id` | INTEGER | FK `document_sources`, SET NULL: the source a re-read or an approved new version replaces |
 | `title` | TEXT | 1 to 120 characters; set by `approve`, required when the state is `approved`, NULL once the job has ended |
@@ -326,6 +328,7 @@ The table is STRICT. `length` of a BLOB counts bytes on every supported SQLite (
 | `document_jobs_live_file_idx` | `file_sha256` where `state` is live (`queued`, `reading`, `read`, `approved`) | unique: the same file once among the live jobs |
 | `document_jobs_claim_idx` | `state, lane, id` | the next job of a lane: the oldest reading, else the oldest queued; the live list |
 | `document_jobs_replaces_idx` | `replaces_source_id` | the SET NULL when the source a job replaces is deleted |
+| `document_jobs_stored_source_idx` | `stored_source_id` | the SET NULL when the source a job stored is deleted |
 
 ### document_sections
 

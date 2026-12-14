@@ -39,6 +39,7 @@ from server.memory.document_store import (
     DocumentSource,
     NewSection,
     section_bodies_of,
+    stricter,
 )
 from server.memory.document_titles import (
     MAX_TITLE,
@@ -140,11 +141,6 @@ async def read_back(job: DocumentJob) -> Reviewed:
 def closed_reason(reason: str) -> str:
     """A refusal's reason, or the gate's «No pude leer ese archivo.» for any other text."""
     return reason if reason in _KNOWN_REASONS else UNREADABLE
-
-
-def stricter(first: DocumentLevel, second: DocumentLevel) -> DocumentLevel:
-    """The stricter of two levels: ``sensitive`` wins over ``normal`` (SEC-I1)."""
-    return LEVELS["sensitive"] if "sensitive" in {first, second} else LEVELS["normal"]
 
 
 async def stored_shingles(owner: int) -> dict[int, frozenset[int]]:

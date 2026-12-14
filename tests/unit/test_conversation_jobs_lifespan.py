@@ -126,10 +126,14 @@ async def test_the_lifespan_starts_the_document_queue_after_the_register_replay(
     assert order == ["replay", "queue"]
 
 
-async def test_the_lifespan_hands_the_queue_the_server_s_own_whisper(
+async def test_the_lifespan_hands_the_queue_the_server_s_own_whisper_and_its_http_client(
     stubbed: Mock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """ADR 0031 decision 11: the queue never imports the speech module, the lifespan injects it."""
+    """ADR 0031 decision 11: the queue never imports the speech module, the lifespan injects it.
+
+    The same goes for the lifespan's shared HTTP client (the store fits sections with it): the
+    queue builds none of its own.
+    """
     start = Mock()
     monkeypatch.setattr(main.document_queue, "start_queue", start)
     monkeypatch.setattr(main.document_queue, "stop_queue", AsyncMock())
@@ -142,6 +146,8 @@ async def test_the_lifespan_hands_the_queue_the_server_s_own_whisper(
     )
 
     async with lifespan(app):
-        pass
+        shared = app.state.resources.http_client
 
-    start.assert_called_once_with(transcribe=main.stt.transcribe_recording_window)
+    start.assert_called_once_with(
+        transcribe=main.stt.transcribe_recording_window, http_client=shared
+    )

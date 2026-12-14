@@ -73,6 +73,7 @@ __all__ = [
     "sources_of",
     "sources_with_other_pipeline",
     "store_section_vector",
+    "stricter",
 ]
 
 type DocumentLevel = Literal["normal", "sensitive"]
@@ -100,6 +101,17 @@ _SECTIONS_TO_EMBED_SQL: Final = (
     "UNION ALL SELECT id FROM document_sections WHERE embedding_model > ?1) "
     "AND (vector_refused_by IS NULL OR vector_refused_by <> ?1) ORDER BY id LIMIT ?2"
 )
+
+
+def stricter(first: DocumentLevel, second: str) -> DocumentLevel:
+    """The stricter of two levels: ``sensitive`` wins over ``normal`` (SEC-I1).
+
+    *second* may be a stored level read from a row (a plain ``str`` the table's CHECK keeps in the set).
+
+    The one home of the rule: a review that approves a re-read or a version takes it, and the store
+    takes it again so that a replacement never weakens what it replaces.
+    """
+    return "sensitive" if "sensitive" in {first, second} else "normal"
 
 
 def current_pipeline_version() -> str:

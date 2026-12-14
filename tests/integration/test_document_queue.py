@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock
 import wave
 import zlib
 
+import httpx
 import numpy as np
 from PIL import Image
 import pytest
@@ -109,6 +110,11 @@ class _World:
     gate: IdleGate
     intake: AsyncMock
     transcribe: _Hearer
+    http_client: httpx.AsyncClient
+
+
+def _ollama_down(_request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("down")
 
 
 @pytest.fixture
@@ -134,10 +140,13 @@ async def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterato
     monkeypatch.setattr(document_queue, "intake_once", intake)
     monkeypatch.setattr(document_queue, "available_ram_mb", lambda: 8000)
     monkeypatch.setattr(document_queue, "_state", document_queue._State())
+    # The lifespan's shared client, here one whose Ollama never answers (the cap alone applies).
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_ollama_down))
     try:
-        yield _World(root=root, gate=gate, intake=intake, transcribe=_Hearer())
+        yield _World(root=root, gate=gate, intake=intake, transcribe=_Hearer(), http_client=client)
     finally:
         await document_queue.stop_queue()
+        await client.aclose()
         await db.close_db()
         db._conn = None
 
@@ -263,9 +272,8 @@ async def _unit_texts(job_id: int) -> list[tuple[int, str, float | None]]:
 
 
 async def _tick(world: _World, now: datetime, times: int = 1) -> None:
-    transcribe = world.transcribe
     for _ in range(times):
-        await document_queue.run_tick(now, transcribe)
+        await document_queue.run_tick(now, world.transcribe, world.http_client)
 
 
 def _job_logs(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
@@ -429,7 +437,12 @@ async def test_one_batch_waits_the_pause_and_an_empty_tick_the_poll(
             raise asyncio.CancelledError
 
     with pytest.raises(asyncio.CancelledError):
-        await document_queue._loop(transcribe=world.transcribe, clock=lambda: _DAY, sleep=sleep)
+        await document_queue._loop(
+            transcribe=world.transcribe,
+            http_client=world.http_client,
+            clock=lambda: _DAY,
+            sleep=sleep,
+        )
 
     assert waits == [5.0, 5.0, 10.0]  # two batches, then nothing to do
     assert await _state(job_id) == "read"
@@ -854,7 +867,7 @@ async def test_a_request_mid_batch_kills_the_child_and_the_units_are_read_again_
     stalled = _use(monkeypatch, _Fake(texts, stall_after=2))
     job_id = await _queue_job(world)
 
-    tick = asyncio.create_task(document_queue.run_tick(_DAY, world.transcribe))
+    tick = asyncio.create_task(document_queue.run_tick(_DAY, world.transcribe, world.http_client))
     await asyncio.wait_for(stalled.started.wait(), timeout=5)
     world.gate.request_started()  # a voice turn arrives
     await asyncio.wait_for(tick, timeout=5)
@@ -883,7 +896,7 @@ async def test_a_job_killed_at_a_unit_and_resumed_after_a_restart_has_the_same_u
 
     stalled = _use(monkeypatch, _Fake(texts, stall_after=4))
     killed = await _queue_job(world)
-    tick = asyncio.create_task(document_queue.run_tick(_DAY, world.transcribe))
+    tick = asyncio.create_task(document_queue.run_tick(_DAY, world.transcribe, world.http_client))
     await asyncio.wait_for(stalled.started.wait(), timeout=5)
     world.gate.request_started()
     await asyncio.wait_for(tick, timeout=5)
@@ -1408,16 +1421,19 @@ async def test_the_loop_starts_once_goes_on_ticking_and_stops(
     ticks = asyncio.Event()
     seen: list[datetime] = []
 
-    async def tick(now: datetime, transcribe: Transcribe) -> None:
-        assert transcribe is world.transcribe  # the injected one reaches every tick
+    async def tick(now: datetime, transcribe: Transcribe, http_client: httpx.AsyncClient) -> None:
+        assert transcribe is world.transcribe  # the injected ones reach every tick
+        assert http_client is world.http_client
         seen.append(now)
         ticks.set()
 
     monkeypatch.setattr(document_queue, "run_tick", tick)
     monkeypatch.setattr(settings, "document_queue_poll_s", 0.01)
 
-    document_queue.start_queue(transcribe=world.transcribe)
-    document_queue.start_queue(transcribe=world.transcribe)  # idempotent
+    document_queue.start_queue(transcribe=world.transcribe, http_client=world.http_client)
+    document_queue.start_queue(
+        transcribe=world.transcribe, http_client=world.http_client
+    )  # idempotent
     await asyncio.wait_for(ticks.wait(), timeout=5)
     await document_queue.stop_queue()
     await document_queue.stop_queue()  # idempotent
@@ -1581,7 +1597,7 @@ async def test_the_folder_of_a_refused_job_that_stayed_is_deleted_too(
     assert not (world.root / "queue" / str(job_id)).exists()
 
 
-async def test_the_folders_of_live_and_stored_jobs_and_unknown_entries_are_never_deleted(
+async def test_the_folders_of_live_jobs_and_unknown_entries_are_never_deleted_but_a_stored_ones_is(
     world: _World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     read = await _read_job_aged(world, monkeypatch, 1)
@@ -1601,8 +1617,10 @@ async def test_the_folders_of_live_and_stored_jobs_and_unknown_entries_are_never
 
     await _tick(world, _DAY)
 
-    for kept in (read, approved, stored):
+    for kept in (read, approved):
         assert (world.root / "queue" / str(kept)).is_dir()
+    # A stored job's folder is what its store could not delete when it ended (Plan 0093 Task 8).
+    assert not (world.root / "queue" / str(stored)).exists()
     assert stranger.is_dir()
     assert staging.is_file()
     assert unknown.is_dir()
