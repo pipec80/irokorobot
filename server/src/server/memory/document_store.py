@@ -9,6 +9,7 @@ Nothing here logs a title or a text.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date
 import hashlib
 import sqlite3
 from typing import TYPE_CHECKING, Final, Literal, cast
@@ -29,7 +30,6 @@ from server.timestamps import day_text
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-    from datetime import date
 
     import aiosqlite
 
@@ -49,6 +49,7 @@ __all__ = [
     "NewSection",
     "NewSource",
     "OutlineEntry",
+    "PipelineSource",
     "SectionContext",
     "count_sections_of_another_model",
     "current_pipeline_version",
@@ -57,6 +58,8 @@ __all__ = [
     "document_index_health",
     "insert_source",
     "mark_section_refused",
+    "move_pipeline_version",
+    "other_pipeline_sources",
     "outline_entries",
     "projection_counts",
     "readable_titles",
@@ -67,6 +70,7 @@ __all__ = [
     "section_vector_hits",
     "sections_by_id",
     "sections_for_export",
+    "sections_to_embed_in",
     "sections_without_vector",
     "source_by_hash",
     "source_id_of",
@@ -93,7 +97,7 @@ LEGACY_PIPELINE_VERSION: Final = "legacy"
 # (ADR 0043 decision 2); the embedding model joins them from the settings. Raise a stage's number
 # when its output changes: the sources read by the old one are then listed to be read again.
 _PIPELINE_STAGES: Final = "extractor=pages-v2;chunker=sections-v2;contextualizer=header-v1"
-_SOURCE_COLUMNS: Final = "id, title, format, level, loaded_at, sections, characters"
+_SOURCE_COLUMNS: Final = "id, title, format, level, loaded_at, sections, characters, document_date"
 # The sections to (re-)embed, oldest first: no vector, or a vector of another model; a section the
 # configured model refused as too long (D-10) is not offered to it again.
 _SECTIONS_TO_EMBED_SQL: Final = (
@@ -195,6 +199,7 @@ class DocumentSource:
     loaded_at: str
     sections: int
     characters: int
+    document_date: date | None = None
 
 
 @dataclass(frozen=True)
@@ -405,6 +410,7 @@ async def sources_of(*, owner_entity_id: int) -> list[DocumentSource]:
             loaded_at=str(r[4]),
             sections=int(r[5]),
             characters=int(r[6]),
+            document_date=None if r[7] is None else date.fromisoformat(str(r[7])),
         )
         for r in rows
     ]
@@ -728,21 +734,102 @@ async def section_contexts(ids: Sequence[int]) -> dict[int, SectionContext]:
     }
 
 
-async def sources_with_other_pipeline() -> list[int]:
-    """Return the ids of the sources read by another pipeline version than the current one.
+@dataclass(frozen=True)
+class PipelineSource:
+    """A source read by another pipeline version than the current one (Plan 0093 Task 10).
+
+    ``file_sha256`` names its kept original; nothing here shows a title.
+    """
+
+    id: int
+    version: str
+    file_sha256: str
+    format: str
+    level: DocumentLevel
+
+
+async def other_pipeline_sources() -> list[PipelineSource]:
+    """Return the sources read by another pipeline version than the current one, by id.
 
     A change of any stage or of the embedding model lists them: they are the sources Plan 0093
-    re-reads. The backfill re-embeds only on a change of the embedding model (a section whose
-    vector another model computed); a change of the chunker or the header alone is not re-embedded
-    by it.
+    re-reads or re-embeds (``document_reread`` tells which). The backfill alone re-embeds only on a
+    change of the embedding model (a section whose vector another model computed).
     """
     cursor = await db.get_conn().execute(
-        "SELECT id FROM document_sources WHERE pipeline_version <> ? ORDER BY id",
+        "SELECT id, pipeline_version, file_sha256, format, level FROM document_sources "
+        "WHERE pipeline_version <> ? ORDER BY id",
         (current_pipeline_version(),),
     )
     rows = await cursor.fetchall()
     await cursor.close()
-    return [int(row[0]) for row in rows]
+    # The column's CHECK keeps the level in the set (migration 023); ``cast`` only tells the types.
+    return [
+        PipelineSource(int(r[0]), str(r[1]), str(r[2]), str(r[3]), cast("DocumentLevel", str(r[4])))
+        for r in rows
+    ]
+
+
+async def sources_with_other_pipeline() -> list[int]:
+    """Return the ids of the sources read by another pipeline version than the current one."""
+    return [source.id for source in await other_pipeline_sources()]
+
+
+async def move_pipeline_version(
+    source_id: int,
+    *,
+    expected: str,
+    new: str,
+    clear_models: bool = False,
+    unnamed_model: str | None = None,
+) -> bool:
+    """Set a source's pipeline version if it still holds *expected* (a compare-and-set).
+
+    Args:
+        source_id: The source.
+        expected: The version it must hold now.
+        new: The version to set.
+        clear_models: Also forget which model embedded each of its sections (set it NULL), so the
+            backfill embeds them again; their old vectors stay searchable until replaced (the
+            same model, so the same space).
+        unnamed_model: The model to name on its sections that name none: the one that computed the
+            vectors they still hold, so the search's guard counts them as another model's.
+
+    Returns:
+        ``False`` when the source is gone or holds another version: nothing changed.
+    """
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            "UPDATE document_sources SET pipeline_version = ? WHERE id = ? AND pipeline_version = ?",
+            (new, source_id, expected),
+        )
+        changed = cursor.rowcount > 0
+        await cursor.close()
+        if changed and clear_models:
+            await conn.execute(
+                "UPDATE document_sections SET embedding_model = NULL WHERE source_id = ?",
+                (source_id,),
+            )
+        if changed and unnamed_model is not None:
+            await conn.execute(
+                "UPDATE document_sections SET embedding_model = ? "
+                "WHERE source_id = ? AND embedding_model IS NULL",
+                (unnamed_model, source_id),
+            )
+    return changed
+
+
+async def sections_to_embed_in(source_id: int) -> int:
+    """Count the source's sections the backfill would still embed (the same rule as its query).
+
+    A section is done when the configured model embedded it or refused it as too long (D-10).
+    """
+    return await count_rows(
+        db.get_conn(),
+        "SELECT COUNT(*) FROM document_sections WHERE source_id = ?1 "
+        "AND (embedding_model IS NULL OR embedding_model <> ?2) "
+        "AND (vector_refused_by IS NULL OR vector_refused_by <> ?2)",
+        (source_id, settings.embedding_model),
+    )
 
 
 async def count_sections_of_another_model(owner_entity_id: int) -> int:

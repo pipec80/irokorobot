@@ -389,6 +389,57 @@ async def test_the_queue_estimates_the_time_left_of_a_job_being_read(owner: int)
     assert "Estimación del carril ligero:" in shown  # the rule is printed, never hidden
 
 
+async def _legacy_source(owner: int, title: str) -> int:
+    """A source stored before Plan 0092 (no original was kept for it)."""
+    await db.open_db()
+    try:
+        async with db.transaction() as conn:
+            return await document_store.insert_source(
+                conn,
+                source=document_store.NewSource(
+                    owner_entity_id=owner,
+                    title=title,
+                    file_sha256=f"{next(_SHAS):064x}",
+                    format="md",
+                    level="normal",
+                    channel="admin_local",
+                    loaded_at="2026-12-01T10:00:00.000000+00:00",
+                    loaded_by_entity_id=owner,
+                    pipeline_version=document_store.LEGACY_PIPELINE_VERSION,
+                ),
+                sections=[document_store.NewSection(position=0, heading="", body=_prose(2, 5))],
+            )
+    finally:
+        await db.close_db()
+        db._conn = None
+
+
+async def test_the_queue_lists_the_sources_with_no_original_by_id_and_count_never_by_title(
+    owner: int,
+) -> None:
+    first = await _legacy_source(owner, "Epicrisis secreta canaria")
+    second = await _legacy_source(owner, "Receta secreta canaria")
+
+    code, lines = await _run(_request("queue"))
+
+    shown = _shown(lines)
+    assert code == 0
+    assert "Sin original: 2" in shown
+    assert f"[{first}] sin original: vuelve a dejar el archivo" in shown
+    assert f"[{second}] sin original: vuelve a dejar el archivo" in shown
+    assert "secreta" not in shown
+
+
+async def test_the_queue_says_nothing_of_originals_when_every_source_is_current(
+    owner: int,
+) -> None:
+    await _stored(owner)
+
+    _code, lines = await _run(_request("queue"))
+
+    assert "sin original" not in _shown(lines).lower()
+
+
 async def test_a_job_with_no_unit_read_yet_has_no_estimate(owner: int) -> None:
     await _seed_job(state=JobState.QUEUED)
 

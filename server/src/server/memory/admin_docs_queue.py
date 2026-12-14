@@ -80,6 +80,7 @@ from server.memory.document_report import (
     closest_source,
     shingles,
 )
+from server.memory.document_reread import plan_rereads
 from server.memory.document_store import (
     DocumentSource,
     sources_of,
@@ -130,6 +131,9 @@ _LOCKED: Final = (
 _TITLE_TAKEN_NOW: Final = "Ese título ya lo tiene otro documento; vuelve a revisarlo."
 _GIVE_UP: Final = "Demasiados intentos: no se aprobó nada."
 _NEEDS_JOB: Final = "review necesita el número del trabajo, --all o --rereads."
+_NO_ORIGINAL: Final = "sin original: vuelve a dejar el archivo"
+# The ids shown under «Sin original»: the count is always complete, a long list is not.
+_NO_ORIGINAL_SHOWN: Final = 20
 _NO_ESTIMATE: Final = "sin estimación"
 _NIGHT_WAIT: Final = "espera la ventana nocturna"
 _NIGHT_READ: Final = "sin estimación (se lee de noche)"
@@ -333,6 +337,23 @@ def _queue_line(job: DocumentJob, moment: datetime) -> str:
     return "  " + ", ".join(parts)
 
 
+async def _without_original(write_text: WriteText) -> None:
+    """List the stored sources an older reader read and whose file was never kept (Task 10, D-24).
+
+    Ids and the count only, never a title: this listing asks for no PIN.
+    """
+    missing = (await plan_rereads()).without_original
+    if not missing:
+        return
+    write_text(
+        f"Sin original: {len(missing)} (el mismo archivo, en la carpeta de entrada, se vuelve a leer)."
+    )
+    for source_id in missing[:_NO_ORIGINAL_SHOWN]:
+        write_text(f"  [{source_id}] {_NO_ORIGINAL}")
+    if len(missing) > _NO_ORIGINAL_SHOWN:
+        write_text(f"  y {len(missing) - _NO_ORIGINAL_SHOWN} más.")
+
+
 async def _queue(write_text: WriteText, now: str) -> int:
     """List every live job, the jobs that ended with a reason lately, and the files nothing reads."""
     moment = parse_instant(now)
@@ -354,6 +375,7 @@ async def _queue(write_text: WriteText, now: str) -> int:
             f"En la carpeta de entrada hay archivos que nadie leerá: {ignored.unsupported} de "
             f"un formato que no se admite y {ignored.too_big} demasiado grandes."
         )
+    await _without_original(write_text)
     return 0
 
 

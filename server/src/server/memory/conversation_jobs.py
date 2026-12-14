@@ -37,6 +37,7 @@ from server.memory.conversation_record import (
     set_episode_status,
 )
 from server.memory.document_index import backfill_sections
+from server.memory.document_reread import complete_reembeds, prepare_reembeds
 from server.memory.household_time import household_day
 from server.memory.pending_naming import name_topic
 from server.memory.pending_store import (
@@ -182,7 +183,11 @@ async def _vectors(client: httpx.AsyncClient) -> _Done | None:
 
 
 async def _sections(client: httpx.AsyncClient) -> _Done | None:
+    # A source an older contextualizer read is embedded again in place (Plan 0093 Task 10): the
+    # preparation and the completion call no model; the backfill between them does the work.
+    await prepare_reembeds()
     embedded = await backfill_sections(client)
+    await complete_reembeds()
     return _Done(None, "embedded") if embedded else None
 
 

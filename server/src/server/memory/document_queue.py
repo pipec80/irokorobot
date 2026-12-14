@@ -123,6 +123,7 @@ from server.memory.document_range import (
     read_range,
 )
 from server.memory.document_range_media import Transcribe, read_recording_range
+from server.memory.document_reread import queue_rereads
 from server.memory.document_sections import SECTION_MAX_CHARS, TOO_LONG, cut_sections, max_sections
 from server.memory.household_time import household_zone
 from server.memory.owner_credentials import get_ready_owner
@@ -144,6 +145,7 @@ __all__ = [
     "MAX_RETRIES",
     "MAX_UNIT_FAILURES",
     "PARK_FOR",
+    "REREAD_PLAN_EVERY",
     "ChildUnavailableError",
     "in_window",
     "run_tick",
@@ -163,6 +165,9 @@ MAX_RETRIES: Final = 3
 #: for the whole night; short enough that one that clears (Ollama gave the GPU back, memory freed)
 #: is retried some twenty times inside the five-hour window (``DOCUMENT_QUEUE_WINDOW``).
 PARK_FOR: Final = timedelta(minutes=15)
+#: How often the worker plans the re-reads of the sources an older reader read (Task 10): at its
+#: first tick and then rarely, since each one copies an original into ``queue/``.
+REREAD_PLAN_EVERY: Final = timedelta(hours=6)
 #: Every reason a refusal may carry; a child's refusal outside it is shown as ``UNREADABLE``.
 _KNOWN_REASONS: Final = REFUSAL_REASONS | CLOSED_REASONS
 
@@ -242,6 +247,7 @@ class _State:
     stuck_folders: set[int] = field(default_factory=set)
     ended_seen: str = ""  # the newest end the log was last checkpointed after
     owner_missing: bool = False  # «no owner is ready» was said already
+    rereads_planned: datetime | None = None  # when the re-reads were last planned
 
 
 _state = _State()
@@ -746,6 +752,21 @@ async def _take_from_inbox(now: datetime) -> None:
         _log_step(None, _Step(_Outcome.ERROR, error=type(exc).__name__))
 
 
+async def _plan_rereads(now: datetime) -> None:
+    """Queue the re-reads of the sources an older reader read, at start-up and then every few hours.
+
+    An error of its own is logged by its type and goes no further; the next planning tries again.
+    """
+    planned = _state.rereads_planned
+    if planned is not None and now - planned < REREAD_PLAN_EVERY:
+        return
+    _state.rereads_planned = now
+    try:
+        await queue_rereads()
+    except Exception as exc:  # the planning must not stop the reading
+        _log_step(None, _Step(_Outcome.ERROR, error=type(exc).__name__))
+
+
 async def run_tick(now: datetime, transcribe: Transcribe, http_client: httpx.AsyncClient) -> None:
     """Run one tick of the worker: the inbox, one approved job to store, then one batch of one job.
 
@@ -767,6 +788,7 @@ async def run_tick(now: datetime, transcribe: Transcribe, http_client: httpx.Asy
         await _tidy(now)
         await _take_from_inbox(now)
         await _store_one(now, http_client)
+        await _plan_rereads(now)
         if not _enough_memory():
             return
         job = await _claim(now)

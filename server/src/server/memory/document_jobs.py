@@ -31,7 +31,7 @@ from server.memory.document_store import DocumentLevel
 from server.timestamps import day_text, instant_text, parse_instant
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 
     import aiosqlite
 
@@ -81,6 +81,7 @@ __all__ = [
     "record_stored_source",
     "release_store_claims",
     "require_approved",
+    "reread_source_ids",
     "set_lane",
     "set_units_total",
     "stage_unit",
@@ -866,6 +867,28 @@ async def ended_ids(job_ids: Sequence[int]) -> set[int]:
     rows = await cursor.fetchall()
     await cursor.close()
     return {int(row[0]) for row in rows}
+
+
+async def reread_source_ids(states: Collection[JobState]) -> frozenset[int]:
+    """Return the sources that have a job in one of *states* reading their own bytes again.
+
+    A job counts only when its file hash is its source's: a re-read (of the kept original or of
+    the same file dropped again), never an owner's new version of the document. An ended job keeps
+    its hash and state, which is how the planner remembers a re-read that was cancelled or refused.
+
+    Args:
+        states: The job states to look at (``LIVE_STATES``, or the refused and cancelled ones).
+    """
+    wanted = sorted(state.value for state in states)
+    cursor = await db.get_conn().execute(
+        "SELECT DISTINCT j.replaces_source_id FROM document_jobs j "  # noqa: S608
+        "JOIN document_sources s ON s.id = j.replaces_source_id AND s.file_sha256 = j.file_sha256 "
+        f"WHERE j.state IN ({_marks(wanted)})",
+        tuple(wanted),
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return frozenset(int(row[0]) for row in rows)
 
 
 async def approved_jobs() -> list[DocumentJob]:

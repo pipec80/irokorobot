@@ -361,8 +361,17 @@ async def _complete(
 def _new_source(
     job: DocumentJob, owner: int, replaced: DocumentSource | None, now: datetime
 ) -> NewSource:
-    """The source an approved job becomes (the approval's title, level and date)."""
+    """The source an approved job becomes (the approval's title, level and date).
+
+    A re-read that was approved with no date keeps the date of the source it replaces (the owner
+    typed none, so the stored one stands); a date the owner typed wins.
+    """
     approved = job.level or job.suggested_level
+    day = (
+        job.document_date
+        if job.document_date is not None or replaced is None
+        else replaced.document_date
+    )
     return NewSource(
         owner_entity_id=owner,
         title=printable(job.title or "", MAX_TITLE) or DEFAULT_TITLE,
@@ -372,7 +381,7 @@ def _new_source(
         channel=_CHANNEL,
         loaded_at=instant_text(now),
         loaded_by_entity_id=owner,
-        document_date=job.document_date,
+        document_date=day,
     )
 
 
