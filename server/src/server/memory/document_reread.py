@@ -61,6 +61,7 @@ from server.memory.document_store import (
 from server.settings import settings
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -75,6 +76,7 @@ __all__ = [
     "plan_rereads",
     "prepare_reembeds",
     "queue_rereads",
+    "sweep_copies",
 ]
 
 #: Re-read jobs alive at once (queued, being read or waiting for the owner): each holds a copy of
@@ -87,7 +89,10 @@ _EVENT: Final = "document.reread"
 _CAMERA: Final = "camera"
 _ENDED: Final = frozenset({JobState.REFUSED, JobState.CANCELLED})
 _BYTES_PER_MB: Final = 1024 * 1024
-_TEMP_NAME: Final = ".reread-{sha256}"
+_TEMP_PREFIX: Final = ".reread-"
+# The name of a re-read's copy in its job's folder: the worker takes any ``original*``, and this one
+# tells a copy of ours from a file the owner left, so only ours is ever swept.
+_COPY_STEM: Final = f"{ORIGINAL_STEM}-reread"
 _KEYS: Final = ("extractor", "chunker", "contextualizer", "embedding")
 
 
@@ -308,7 +313,7 @@ def _copy_beside_the_queue(kept: Path, sha256: str) -> Path:
     queue = settings.documents_dir / QUEUE_DIR
     files.plain_dir_or_absent(queue)
     queue.mkdir(parents=True, exist_ok=True)
-    temporary = queue / _TEMP_NAME.format(sha256=sha256)
+    temporary = queue / f"{_TEMP_PREFIX}{sha256}"
     if not files.discard_staged(queue, temporary):
         raise OSError("a stale temporary copy could not be removed")
     holds = False
@@ -329,8 +334,7 @@ def _place_copy(temporary: Path, job_id: int, suffix: str) -> None:
     folder = queue / str(job_id)
     files.plain_dir_or_absent(folder)
     folder.mkdir(exist_ok=True)
-    # ``replace``: a crash between this and the commit leaves a folder whose id is given again.
-    temporary.replace(folder / f"{ORIGINAL_STEM}{suffix}")
+    temporary.replace(folder / f"{_COPY_STEM}{suffix}")
 
 
 async def _queue_one(source: PipelineSource) -> bool:
@@ -373,7 +377,7 @@ async def _queue_one(source: PipelineSource) -> bool:
         files.discard_staged(temporary.parent, temporary)
         return False
     except OSError as exc:
-        files.discard_staged(temporary.parent, temporary)
+        await sweep_copies()
         logger.warning(
             "Re-read not placed (%s)",
             type(exc).__name__,
@@ -387,6 +391,60 @@ async def _queue_one(source: PipelineSource) -> bool:
     return True
 
 
+def _copies_left(queue: Path) -> tuple[list[Path], dict[int, Path]]:
+    """The temporary copies in ``queue/``, and the job folders holding nothing but a copy of ours."""
+    if not files.plain_dir_or_absent(queue):
+        return [], {}
+    temporaries: list[Path] = []
+    folders: dict[int, Path] = {}
+    for entry in queue.iterdir():
+        if entry.name.startswith(_TEMP_PREFIX):
+            temporaries.append(entry)
+        elif (
+            entry.name.isascii()
+            and entry.name.isdecimal()
+            and files.is_plain_dir(entry)
+            and all(child.name.startswith(_COPY_STEM) for child in entry.iterdir())
+        ):
+            folders[int(entry.name)] = entry
+    return temporaries, folders
+
+
+async def _without_a_job(job_ids: Collection[int]) -> set[int]:
+    """Which of *job_ids* have no job row at all."""
+    cursor = await db.get_conn().execute("SELECT id FROM document_jobs")
+    known = {int(row[0]) for row in await cursor.fetchall()}
+    await cursor.close()
+    return set(job_ids) - known
+
+
+async def sweep_copies() -> int:
+    """Delete the copies a crash or a failure left in ``queue/``; return how many.
+
+    They are the bytes of an owner's document: one left behind would outlive its deletion. A
+    temporary copy always goes; a job's folder goes only when no job has its id and it holds
+    nothing but a copy made here, never a file the owner left. The worker calls it at start-up and
+    before each planning, in its one loop, so no copy is being made meanwhile.
+
+    Raises:
+        OSError: If ``queue/`` is not a plain folder or cannot be listed.
+    """
+    queue = settings.documents_dir / QUEUE_DIR
+    temporaries, folders = await asyncio.to_thread(_copies_left, queue)
+    swept = 0
+    for temporary in temporaries:
+        swept += await asyncio.to_thread(files.discard_staged, queue, temporary)
+    for job_id in await _without_a_job(folders):
+        swept += await asyncio.to_thread(files.discard_job_folder, queue, folders[job_id])
+    if swept:
+        logger.info(
+            "Re-read copies swept: %d",
+            swept,
+            extra={"event": _EVENT, "outcome": "swept", "count": swept},
+        )
+    return swept
+
+
 async def queue_rereads() -> int:
     """Queue the re-reads of the sources with a kept original, a few at a time.
 
@@ -398,6 +456,7 @@ async def queue_rereads() -> int:
     Returns:
         How many jobs were queued.
     """
+    await sweep_copies()
     room = MAX_LIVE_REREADS - len(await reread_source_ids(LIVE_STATES))
     queued = 0
     for source in (await _classify()).reread:

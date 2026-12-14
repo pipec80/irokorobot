@@ -34,6 +34,7 @@ from server.memory.document_reread import (
     plan_rereads,
     prepare_reembeds,
     queue_rereads,
+    sweep_copies,
 )
 from server.memory.document_store import NewSection, NewSource
 from server.settings import settings
@@ -438,7 +439,7 @@ async def test_a_source_with_an_original_gets_a_heavy_job_that_reads_a_copy_and_
     (job,) = await document_jobs.live_jobs()
     assert (job.state, job.lane, job.replaces_source_id) == (JobState.QUEUED, Lane.HEAVY, source)
     assert (job.format, job.suggested_level, job.file_sha256) == ("txt", "sensitive", _sha(data))
-    copy = world.root / "queue" / str(job.id) / "original.txt"
+    copy = world.root / "queue" / str(job.id) / "original-reread.txt"
     assert copy.read_bytes() == data
     assert kept.read_bytes() == data  # the original never moves
     assert not copy.samefile(kept)  # a copy, not a second name of the same file
@@ -521,6 +522,32 @@ async def test_a_copy_that_cannot_be_placed_leaves_no_job_and_is_planned_again(
     assert await _fetch("SELECT id FROM document_jobs") == []
     assert (await plan_rereads()).reread == [source]
     assert await queue_rereads() == 1
+
+
+async def test_the_copies_a_crash_left_are_swept_and_the_owners_files_are_not(
+    world: _World, owner: int
+) -> None:
+    await _source(owner, _data("viva"), document_store.LEGACY_PIPELINE_VERSION)
+    _keep(world, _data("viva"))
+    assert await queue_rereads() == 1
+    queue = settings.documents_dir / document_queue_files.QUEUE_DIR
+    (live,) = await _fetch("SELECT id FROM document_jobs")
+    (queue / ".reread-abc").write_bytes(b"canario")  # a crash while copying
+    (queue / "900").mkdir()  # a crash between the placing and the commit
+    (queue / "900" / "original-reread.txt").write_bytes(b"canario")
+    (queue / "901").mkdir()  # a file the owner left, whose row an older backup does not hold
+    (queue / "901" / "original.txt").write_bytes(b"canario")
+    assert await sweep_copies() == 2
+    assert sorted(entry.name for entry in queue.iterdir()) == sorted([str(live[0]), "901"])
+    assert await sweep_copies() == 0
+
+
+async def test_the_repair_at_start_up_sweeps_the_copies(world: _World, owner: int) -> None:
+    queue = settings.documents_dir / document_queue_files.QUEUE_DIR
+    queue.mkdir(parents=True, exist_ok=True)
+    (queue / ".reread-abc").write_bytes(b"canario")
+    await document_queue.store.repair_stored(document_queue._HOST)
+    assert not (queue / ".reread-abc").exists()
 
 
 async def test_a_kept_file_that_no_longer_holds_its_hash_is_never_queued(

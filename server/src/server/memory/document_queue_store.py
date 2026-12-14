@@ -96,6 +96,7 @@ from server.memory.document_queue_files import (
     check_original,
 )
 from server.memory.document_report import prepare_document
+from server.memory.document_reread import sweep_copies
 from server.memory.document_store import (
     DocumentExistsError,
     NewSection,
@@ -488,10 +489,17 @@ async def store_checked(
 
 
 async def _sweep(host: Host) -> None:
-    """Delete the half copies a crash left in ``originals/``; a failure is logged by its type."""
+    """Delete the copies a crash left in ``originals/`` and (a re-read's) in ``queue/``.
+
+    A failure is logged by its type.
+    """
     try:
         await asyncio.to_thread(originals.sweep_temporaries, settings.documents_dir)
     except OSError as exc:  # a link where the folder should be: the store reports it when it runs
+        host.failed(None, type(exc).__name__)
+    try:
+        await sweep_copies()
+    except OSError as exc:
         host.failed(None, type(exc).__name__)
 
 
