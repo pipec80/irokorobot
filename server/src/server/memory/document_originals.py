@@ -9,7 +9,7 @@ for a junction in the microseconds between the folder check and the link can hav
 written through it. That attacker could read the file and the database directly, which is outside
 ADR 0025's boundary; the post-move hash would show a changed file, not a changed folder.
 
-Four things live here, all of them plain file steps (nothing parses a byte of an original: only
+Five things live here, all of them plain file steps (nothing parses a byte of an original: only
 the child opens one by path, ADR 0042; this module hashes, ``lstat``-s, links, copies and deletes):
 
 * **The name.** ``original_name`` is the file's SHA-256 (64 lower-case hex digits) plus a suffix of
@@ -37,6 +37,10 @@ the child opens one by path, ADR 0042; this module hashes, ``lstat``-s, links, c
   recognises it (same file, both names, the hash holds) and drops the queue's name.
 * **Sweeping** (``sweep_temporaries``): a power cut leaves a half ``.<sha256>.tmp`` of a medical
   file; the worker's start-up repair deletes them (each as an entry, a link never followed).
+* **Deleting** (``delete_kept``, Task 9): the original goes with the source that held it. The
+  deletion register calls it after the source's deletion commits and only when no stored source
+  and no live job holds the same hash (``document_originals_sweep``); this module
+  only deletes the plain file of one hash, as an entry, and never another name in the folder.
 
 ``find_kept`` looks a kept original up by its hash alone, which is what a crash repair has (the
 queue file may already be gone). Nothing here logs: it returns or raises, and the caller logs
@@ -69,6 +73,7 @@ __all__ = [
     "OriginalConflictError",
     "complete_interrupted_move",
     "copy_original",
+    "delete_kept",
     "discard_copy",
     "find_kept",
     "keep_from_queue",
@@ -180,6 +185,14 @@ def _same_bytes_kept(target: Path, sha256: str) -> bool:
     if not files.is_plain_file(info) or files.sha256_of(target) != sha256:
         raise OriginalConflictError("something else is kept under the name of this original")
     return True
+
+
+def _is_name_of(entry: Path, sha256: str) -> bool:
+    """Whether the entry's name is the name an original of this hash is kept under."""
+    try:
+        return entry.name == original_name(sha256, entry.suffix)
+    except ValueError:  # a suffix outside the closed table
+        return False
 
 
 def _entry_for(folder: Path, sha256: str) -> Path | None:
@@ -332,6 +345,43 @@ def find_kept(root: Path, sha256: str) -> Path | None:
         raise ValueError("a kept original is named by a lower-case SHA-256 hash")
     folder = _originals_folder(root, create=False)
     return None if folder is None else _entry_for(folder, sha256)
+
+
+def delete_kept(root: Path, sha256: str) -> bool:
+    """Delete every name in ``originals/`` that is this hash's original; ``True`` once none is left.
+
+    The server calls it once the source that held the original is deleted for good and no other
+    source and no live job holds the bytes. Each name of the form ``<sha256><suffix>`` goes as an
+    entry, never through a link: a plain file, a hard link (one name of a file with a second name,
+    wherever the other is: a backup tool, the queue folder after a cut move; that other name is
+    never touched, so its owner keeps the bytes it keeps), a symbolic link or junction (removed,
+    its target left alone) and an empty folder. Any other name in ``originals/`` stays. Nothing is
+    created, and a file already missing is no failure.
+
+    Args:
+        root: ``DOCUMENTS_DIR``.
+        sha256: The hash that names the original, 64 lower-case hex digits.
+
+    Returns:
+        ``True`` when no name of this hash remains; ``False`` when one could not be deleted (a
+        folder with something in it, a locked file) and the caller keeps the hash owed.
+
+    Raises:
+        ValueError: If *sha256* is not a lower-case SHA-256 hash.
+        NotPlainFolderError: If ``originals`` is a link, a junction or a file.
+        OSError: If the folder cannot be listed.
+    """
+    if not _SHA256.fullmatch(sha256):
+        raise ValueError("a kept original is named by a lower-case SHA-256 hash")
+    folder = _originals_folder(root, create=False)
+    if folder is None:
+        return True
+    cleared = True
+    for entry in sorted(folder.iterdir()):
+        if _is_name_of(entry, sha256):
+            # Every name is tried: one that stays must not keep the others from going.
+            cleared = files.discard_staged(folder, entry) and cleared
+    return cleared
 
 
 def sweep_temporaries(root: Path) -> int:

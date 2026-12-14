@@ -80,6 +80,7 @@ from server.memory.deletion_register import (
     waiting_deletions,
     withdraw_conversation_consent,
 )
+from server.memory.document_jobs import release_store_claims
 from server.memory.entity_labels import get_person_label
 from server.memory.export_files import export_folder, folder_name, write_export
 from server.memory.export_model import ExportScope, ExportScopeKind
@@ -849,7 +850,7 @@ async def _docs(
     write_text: WriteText,
     now: str,
 ) -> int:
-    """Add, list or remove the owner's documents under the PIN (Plan 0088 D-16)."""
+    """Add, replace, list or remove the owner's documents under the PIN (Plan 0088 D-16)."""
 
     async def verify_pin() -> bool:
         return await _grant_pin_if_needed(
@@ -936,6 +937,10 @@ async def _replay_and_warn(write_text: WriteText) -> None:
             f"Aviso: {waiting} borrados prometidos esperan: una clave de identidad "
             "(rol, consentimiento, perfil) los retiene. Revócala y se aplican solos."
         )
+        return
+    # The server is off, so no claim is alive: one a crash left would exempt its job from an
+    # owner's later deletion of the source it replaces. After the replay, which still needs it.
+    await release_store_claims()
 
 
 async def run_admin_command(
@@ -987,7 +992,7 @@ def _server_answers() -> bool:
 
 
 def _add_docs_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    """The `docs` sub-command and its three actions (Plan 0088 D-16)."""
+    """The `docs` sub-command and its actions (Plan 0088 D-16; ``replace``, Plan 0093 D-14)."""
     docs = sub.add_parser("docs", help="agrega, lista o borra los documentos de la titular (PIN)")
     docs_sub = docs.add_subparsers(dest="action", required=True)
     docs_add = docs_sub.add_parser(
@@ -1002,11 +1007,17 @@ def _add_docs_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
         "--title", nargs="+", help="el título (por defecto, el nombre del archivo)"
     )
     docs_add.add_argument("--level", choices=("normal", "sensitive"))
+    docs_replace = docs_sub.add_parser(
+        "replace",
+        help="reemplaza un documento por una versión nueva: conserva título y nivel (PIN)",
+    )
+    docs_replace.add_argument("row_id", type=int, help="el id del documento que se reemplaza")
+    docs_replace.add_argument("file", type=Path)
     docs_sub.add_parser("list", help="lista los documentos (PIN)")
     _add_queue_parsers(docs_sub)
     docs_remove = docs_sub.add_parser("remove", help="borra para siempre un documento (PIN)")
     docs_remove.add_argument("row_id", type=int)
-    for docs_action in (docs_add, docs_remove):
+    for docs_action in (docs_add, docs_replace, docs_remove):
         docs_action.add_argument("--dry-run", action="store_true")
         docs_action.add_argument("--actor", nargs="+")
 

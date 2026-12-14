@@ -272,3 +272,30 @@ def test_a_flood_of_combining_marks_keeps_at_most_two_per_base_character() -> No
 
 def test_a_name_with_ordinary_accents_is_left_as_it_is() -> None:
     assert titles.printable("Epicrisis de Niño y mamá (é)", 80) == ("Epicrisis de Niño y mamá (é)")
+
+
+# --- the one question about the document date (the review and ``docs replace`` ask it) ----------
+
+
+def test_the_date_prompt_shows_the_suggestion_or_no_date() -> None:
+    assert "[3 de marzo de 2026]" in titles.day_prompt(date(2026, 3, 3))
+    assert f"[{titles.NO_DATE}]" in titles.day_prompt(None)
+    assert f"«{titles.NO_DATE}»" in titles.day_prompt(None)
+
+
+@pytest.mark.parametrize(
+    "answer, suggested, expected",
+    [
+        ("", date(2026, 3, 3), (True, date(2026, 3, 3))),
+        ("   ", None, (True, None)),
+        ("Sin Fecha", date(2026, 3, 3), (True, None)),
+        ("5 de abril de 2026", None, (True, date(2026, 4, 5))),
+        ("2026-04-05", date(2026, 3, 3), (True, date(2026, 4, 5))),
+        ("ayer a la tarde", date(2026, 3, 3), (False, None)),
+        ("31/02/2026", None, (False, None)),
+    ],
+)
+def test_a_typed_date_is_read_or_refused(
+    answer: str, suggested: date | None, expected: tuple[bool, date | None]
+) -> None:
+    assert titles.read_day(answer, suggested) == expected

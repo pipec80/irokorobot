@@ -17,7 +17,9 @@ audit row that holds the source and job ids only). The order is:
    refused, so it cannot lose a race against what follows.
 3. The source and its audit row in one transaction (which still checks the job is ``approved``).
 4. The file moves to ``originals/<sha256><suffix>`` (``document_originals``).
-5. The replaced source, if any, is deleted through the deletion register.
+5. The replaced source, if any, is deleted through the deletion register; once that commits, the
+   register unlinks the replaced source's original unless a stored source (the same bytes of a
+   re-read) or a live job still holds it (Task 9).
 6. The job's folder goes (a folder that cannot be deleted is the worker's tidy-up to retry, not a
    reason to leave the job open) and the job ends ``stored``: its staged text erased, the log
    checkpointed.
@@ -26,7 +28,12 @@ A re-read keeps the bytes of its old source, and one owner cannot hold two sourc
 bytes, so for a re-read steps 3 and 5 are one: the register line is written first and the old row
 is deleted and the new one inserted in the same transaction. A new version (other bytes) is stored
 first and its predecessor forgotten afterwards (D-33). A replacement never weakens the level of
-what it replaces.
+what it replaces. The deletion of a source ends the live jobs that would store it again (migration
+026's trigger) but never the claimed job that has stored nothing, which is the one doing the
+replacement; and once the register line is on disk the job stays claimed and is retried whatever
+fails next (``ReplacementPendingError`` for a refusal in that window), because a cancel or a refusal
+then would lose the old version with nothing in its place. The lifespan replays the register
+*before* the repair clears the claims, which is what keeps that job alive after a crash.
 
 Every step is safe to repeat, so a crash at any point is repaired by ``repair_stored``, the loop's
 first act after a start (the lifespan has replayed the register by then). It clears the claims a
@@ -104,6 +111,7 @@ from server.settings import settings
 from server.timestamps import instant_text
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from datetime import datetime
     from pathlib import Path
 
@@ -112,7 +120,7 @@ if TYPE_CHECKING:
 
     from server.memory.document_store import DocumentSource
 
-__all__ = ["Host", "repair_stored", "store_checked"]
+__all__ = ["Host", "ReplacementPendingError", "repair_stored", "store_checked"]
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +129,16 @@ _ACTOR: Final = "document_queue"
 _AUDIT_JOB: Final = "job:{job_id}"
 _AUDIT_DROPPED: Final = ";dropped_sections:{count}"
 _CHANNEL: Final = "admin_local"
+
+
+class ReplacementPendingError(Exception):
+    """A re-read's register line is on disk but its store did not finish: the job stays claimed.
+
+    The line will be applied by the next ``forget`` or ``replay_register`` and deletes the old
+    source, so refusing the job now, or letting the owner cancel it, would lose both versions. The
+    loop treats it as any failure of ours: it logs the type and retries the job (``__cause__`` says
+    what failed).
+    """
 
 
 class Host(Protocol):
@@ -220,13 +238,19 @@ async def _write_source(
 
 
 async def _replace_in_one_step(
-    job: DocumentJob, source: NewSource, prepared: _Prepared, old: int, now: datetime
+    job: DocumentJob,
+    source: NewSource,
+    prepared: _Prepared,
+    old: int,
+    now: datetime,
+    on_durable: Callable[[], None],
 ) -> int:
     """Delete the old source and store the new one in the register's own transaction.
 
     The register line is written before anything changes (a crash leaves the old one deleted at the
     replay and the job to be stored again); the job is claimed by then, so the owner's cancel
-    cannot land between that line and the new source.
+    cannot land between that line and the new source, and the deletion's trigger leaves a claimed
+    job that stored nothing alone. *on_durable* is called when the line is on disk.
     """
     at = instant_text(now)
     stored: list[int] = []
@@ -235,7 +259,9 @@ async def _replace_in_one_step(
         stored.append(await _write_source(conn, job, source, prepared, at))
         await _audit(AdminOperationKind.DELETE, old, job.id, at)
 
-    await forget([Deletion(DeletionKind.DOCUMENT, old)], now=now, audit=write)
+    await forget(
+        [Deletion(DeletionKind.DOCUMENT, old)], now=now, audit=write, on_durable=on_durable
+    )
     return stored[0]
 
 
@@ -246,10 +272,13 @@ async def _insert(
     now: datetime,
     *,
     replacing_same_bytes: int | None,
+    on_durable: Callable[[], None],
 ) -> int:
     """Store the source: in its own transaction, or in the deletion of the source it re-reads."""
     if replacing_same_bytes is not None:
-        return await _replace_in_one_step(job, source, prepared, replacing_same_bytes, now)
+        return await _replace_in_one_step(
+            job, source, prepared, replacing_same_bytes, now, on_durable
+        )
     async with db.transaction() as conn:
         return await _write_source(conn, job, source, prepared, instant_text(now))
 
@@ -364,20 +393,39 @@ async def _replaced_by(job: DocumentJob, owner: int) -> DocumentSource | None:
 async def _write(
     job: DocumentJob, owner: int, now: datetime, client: httpx.AsyncClient, existing: int | None
 ) -> int:
-    """Cut the text, claim the job and write the source; release the claim if that fails.
+    """Cut the text, claim the job and write the source; release the claim if nothing was decided.
+
+    The claim is released when the failure came before the re-read's register line was on disk. From
+    then on the old source is promised to the register, so the job stays claimed and is retried: a
+    cancel or a refusal now would lose the old version with nothing in its place.
 
     Raises:
         DocumentRefusedError: With the closed reason of the text or of the replaced source.
         DocumentExistsError: If the owner already holds a source with these bytes.
-        Exception: A failure of ours; the claim is released first.
+        ReplacementPendingError: If the line was on disk and the write then failed with a refusal.
+        Exception: A failure of ours; the claim is released first unless the line was on disk.
     """
     source = _new_source(job, owner, await _replaced_by(job, owner), now)
     prepared = await _prepare(job, source.title, client)
     await claim_for_store(job.id)
+    promised = False
+
+    def line_is_durable() -> None:
+        nonlocal promised
+        promised = True
+
     try:
-        return await _insert(job, source, prepared, now, replacing_same_bytes=existing)
-    except Exception:
+        return await _insert(
+            job, source, prepared, now, replacing_same_bytes=existing, on_durable=line_is_durable
+        )
+    except (DocumentRefusedError, DocumentExistsError) as refusal:
+        if promised:  # the job is not refused while the old source is owed to the register
+            raise ReplacementPendingError("the old source is promised to the register") from refusal
         await release_store_claims(job.id)  # nothing was stored: the owner may cancel again
+        raise
+    except Exception:
+        if not promised:
+            await release_store_claims(job.id)
         raise
 
 

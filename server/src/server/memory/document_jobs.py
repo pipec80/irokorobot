@@ -72,6 +72,7 @@ __all__ = [
     "finished_ids",
     "insert_job",
     "latest_ended_at",
+    "live_hashes",
     "live_jobs",
     "mark_now",
     "now_utc",
@@ -790,6 +791,17 @@ async def live_jobs() -> list[DocumentJob]:
     return [_job_from(row) for row in rows]
 
 
+async def live_hashes() -> frozenset[str]:
+    """Every file hash a live job holds (a job that may still store, or keep, that file)."""
+    cursor = await db.get_conn().execute(
+        f"SELECT DISTINCT file_sha256 FROM document_jobs WHERE state IN ({_LIVE_MARKS})",  # noqa: S608
+        _LIVE_VALUES,
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return frozenset(str(row[0]) for row in rows)
+
+
 async def _jobs_where(clause: str, values: Sequence[object]) -> list[DocumentJob]:
     """The jobs a ``WHERE`` clause (written in this module, never by a caller) selects, by id."""
     cursor = await db.get_conn().execute(
@@ -869,10 +881,16 @@ async def claim_for_store(job_id: int) -> None:
     refused with ``JobStoringError``; the claim ends with the job (``finish`` clears it) or with
     ``release_store_claims``. Claiming twice is no error: one worker stores one job at a time.
 
+    The claim is committed under ``synchronous=FULL``: the register line of the deletion the store
+    is about to promise is ``fsync``-ed, and at the replay after a power cut the claim is the only
+    thing that exempts this job from the deletion of the source it replaces. A claim a cut lost
+    would end the job with the old version deleted and no new one stored. The FULL commit also
+    makes every earlier commit durable (the approval), the log being sequential.
+
     Raises:
         JobMovedError: If the job does not exist or is not ``approved`` (the owner cancelled it).
     """
-    async with db.transaction() as conn:
+    async with db.transaction(durable=True) as conn:
         cursor = await conn.execute(
             "UPDATE document_jobs SET storing = 1 WHERE id = ? AND state = ?",
             (job_id, JobState.APPROVED.value),

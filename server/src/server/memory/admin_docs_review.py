@@ -42,12 +42,14 @@ from server.memory.document_store import (
     stricter,
 )
 from server.memory.document_titles import (
+    BAD_DATE,
     MAX_TITLE,
     clean_title,
+    day_prompt,
     fold,
     free_title,
-    parse_date,
     printable,
+    read_day,
     read_file_name,
     spanish_date,
     suggest_date,
@@ -84,13 +86,11 @@ NAME_CHARS: Final = 80
 OTHER_REREAD: Final = "Ya hay otra relectura de ese documento esperando."
 _REPLACE: Final = "reemplazar"
 _KEEP_APART: Final = "guardar aparte"
-_NO_DATE: Final = "sin fecha"
 _KNOWN_REASONS: Final = REFUSAL_REASONS | CLOSED_REASONS
 _TITLE_TAKEN: Final = "Ya tienes un documento con ese título; escribe otro."
 _TITLE_EMPTY: Final = "El título no tiene nada que se pueda leer; escribe otro."
 _TITLE_LONG: Final = f"El título tiene como máximo {MAX_TITLE} caracteres."
 _BAD_LEVEL: Final = "El nivel es normal o sensitive."
-_BAD_DATE: Final = "No entendí la fecha: escribe 3 de marzo de 2026, 03/03/2026 o «sin fecha»."
 _BAD_VERSION: Final = "Responde reemplazar o guardar aparte."
 _LEFT_OUT_REREAD: Final = OTHER_REREAD[0].lower() + OTHER_REREAD[1:].rstrip(".")
 _LEFT_OUT_TAKEN: Final = "su título ya lo tiene otro documento"
@@ -220,14 +220,10 @@ def _level_parser(suggested: DocumentLevel) -> Callable[[str], DocumentLevel]:
 
 def _date_parser(suggested: date | None) -> Callable[[str], date | None]:
     def parse(raw: str) -> date | None:
-        answer = raw.strip()
-        if not answer:
-            return suggested
-        if answer.lower() == _NO_DATE:
-            return None
-        if (typed := parse_date(answer)) is None:
-            raise BadAnswerError(_BAD_DATE)
-        return typed
+        understood, day = read_day(raw, suggested)
+        if not understood:
+            raise BadAnswerError(BAD_DATE)
+        return day
 
     return parse
 
@@ -306,13 +302,7 @@ def decide(
             f"Nivel [{job.suggested_level}] (normal o sensitive; Enter acepta): ",
             _level_parser(job.suggested_level),
         )
-    shown = "sin fecha" if suggested_day is None else spanish_date(suggested_day)
-    day = ask(
-        read_text,
-        write_text,
-        f"Fecha del documento [{shown}] (Enter acepta, otra fecha o «{_NO_DATE}»): ",
-        _date_parser(suggested_day),
-    )
+    day = ask(read_text, write_text, day_prompt(suggested_day), _date_parser(suggested_day))
     return Answers(title=title, level=level, day=day, replaces=None if kept is None else kept.id)
 
 

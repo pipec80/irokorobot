@@ -15,6 +15,8 @@ copia», «Copia de informe», «informe - Copy (2)») is the base plus a number
 gives the base alone, which a stored title can equal (a version candidate, D-33). ``free_title`` is
 the title a collision leaves (the document date, else the next number). ``suggest_date`` finds the
 three patterns of D-30 on the first two pages; ``parse_date`` reads what the owner types.
+``day_prompt`` and ``read_day`` are the one question about the document date that the review and
+``docs replace`` both ask.
 """
 
 from __future__ import annotations
@@ -32,14 +34,18 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
 
 __all__ = [
+    "BAD_DATE",
     "DEFAULT_TITLE",
     "MAX_TITLE",
+    "NO_DATE",
     "FileTitle",
     "clean_title",
+    "day_prompt",
     "fold",
     "free_title",
     "parse_date",
     "printable",
+    "read_day",
     "read_file_name",
     "spanish_date",
     "suggest_date",
@@ -52,6 +58,9 @@ MAX_TITLE: Final = 120
 DEFAULT_TITLE: Final = FALLBACK_NAME
 #: Pages searched for the document date (D-30).
 DATE_PAGES: Final = 2
+#: What the owner types to say a document has no date, and the line said for an answer that is none.
+NO_DATE: Final = "sin fecha"
+BAD_DATE: Final = "No entendí la fecha: escribe 3 de marzo de 2026, 03/03/2026 o «sin fecha»."
 
 _MIN_YEAR: Final = 1900
 _MAX_YEAR: Final = 2100
@@ -284,3 +293,24 @@ def parse_date(typed: str) -> date | None:
         return _valid(int(iso[1]), int(iso[2]), int(iso[3]))
     dates = _dates_in(text)
     return dates[0][2] if len(dates) == 1 and dates[0][:2] == (0, len(text)) else None
+
+
+def day_prompt(suggested: date | None) -> str:
+    """The question about the document date, with the suggestion (or «sin fecha») in brackets."""
+    shown = NO_DATE if suggested is None else spanish_date(suggested)
+    return f"Fecha del documento [{shown}] (Enter acepta, otra fecha o «{NO_DATE}»): "
+
+
+def read_day(raw: str, suggested: date | None) -> tuple[bool, date | None]:
+    """Read the answer to ``day_prompt``: ``(understood, day)``.
+
+    Enter takes the suggestion, «sin fecha» means none, anything else must be a date
+    ``parse_date`` reads; ``(False, None)`` is an answer that is none of those.
+    """
+    answer = raw.strip()
+    if not answer:
+        return True, suggested
+    if answer.lower() == NO_DATE:
+        return True, None
+    typed = parse_date(answer)
+    return typed is not None, typed

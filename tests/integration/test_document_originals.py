@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from server.exceptions import BrainMemoryError
 from server.memory import (
     admin_docs_queue,
     admin_docs_review,
@@ -1408,23 +1409,21 @@ async def test_a_replacement_whose_old_source_is_another_persons_is_refused_and_
     assert await _audit() == []
 
 
-async def test_a_source_deleted_after_the_approval_leaves_a_plain_new_document_to_store(
+async def test_a_source_deleted_after_the_approval_ends_the_job_that_would_replace_it(
     world: _World, owner: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The job keeps its row when the source it replaces goes (the key sets it to NULL)."""
+    """The owner forgot the document: the job must not store its replacement as a new one."""
     old = await _old_source(owner, sha="a" * 64)
     job_id = await _approved(world, monkeypatch, replaces=old)
     await deletion_register.forget(
         [deletion_register.Deletion(deletion_register.DeletionKind.DOCUMENT, old)], now=_DAY
     )
-    lines_before = len(deletion_register._read(deletion_register.register_path())[0])
 
     await _tick(world, _DAY)
 
-    ((new_id, *_rest),) = await _sources()
-    assert new_id != old
-    assert (await _row(job_id))[0] == "stored"
-    assert len(deletion_register._read(deletion_register.register_path())[0]) == lines_before
+    assert await _sources() == []
+    assert (await _row(job_id))[0] == "cancelled"
+    assert await _unit_count(job_id) == 0
 
 
 async def test_a_replacement_never_weakens_the_level_of_what_it_replaces(
@@ -1821,3 +1820,253 @@ async def test_the_store_logs_and_audits_closed_fields_and_never_a_title_a_name_
     for secret in ("Epicrisis zzsecreta", "informe-canario", "zzreceta", _CODE, str(world.root)):
         assert secret not in shown
     assert f"job:{job_id}" in shown
+
+
+# --- Task 9: the original goes with its source, a forgotten source never comes back, and the
+# --- claim outlives a register line that is already on disk --------------------------------------
+
+
+def _put_original(world: _World, data: bytes, suffix: str = ".txt") -> Path:
+    """An original kept earlier (what a past store left in ``originals/``)."""
+    path = _kept(world, data, suffix)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+async def _forget_source(source_id: int) -> None:
+    await deletion_register.forget(
+        [deletion_register.Deletion(deletion_register.DeletionKind.DOCUMENT, source_id)], now=_DAY
+    )
+
+
+async def _re_read(
+    world: _World, owner: int, monkeypatch: pytest.MonkeyPatch
+) -> tuple[int, int, bytes]:
+    """An approved re-read of a stored source with the same bytes: job, old source, the bytes."""
+    _use(monkeypatch, _Fake([_PAGE]))
+    data = b"epicrisis canaria de una lectura vieja"
+    old = await _old_source(owner, sha=_sha(data))
+    job_id = await _queue_job(world, data=data)
+    await _tick(world, _DAY)
+    await _approve(job_id, title="Informe viejo", level="sensitive", replaces=old)
+    return job_id, old, data
+
+
+async def test_a_new_version_deletes_the_old_original_and_keeps_its_own(
+    world: _World, owner: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_id, _old, data = await _version(world, owner, monkeypatch)
+    old_original = _put_original(world, b"a" * 5)  # not the old source's hash: must stay
+    own = world.root / ORIGINALS_DIR / ("a" * 64 + ".txt")
+    own.parent.mkdir(parents=True, exist_ok=True)
+    own.write_bytes(b"epicrisis vieja canaria")  # the old source's original
+
+    await _tick(world, _DAY)
+
+    assert (await _row(job_id))[0] == "stored"
+    assert not own.exists()  # the replaced source's original went with it
+    assert _kept(world, data).read_bytes() == data  # the new version's original is kept
+    assert old_original.exists()  # a file no deleted source named is never swept
+
+
+async def test_a_re_read_keeps_the_original_its_old_and_new_sources_share(
+    world: _World, owner: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_id, old, data = await _re_read(world, owner, monkeypatch)
+    shared = _put_original(world, data)
+
+    await _tick(world, _DAY)
+
+    ((new_id, *_rest),) = await _sources()
+    assert new_id != old
+    assert (await _row(job_id))[0] == "stored"
+    assert shared.read_bytes() == data  # the new source reads the file the old one read
+    await deletion_register.replay_register()  # a later start does not take it either
+    assert shared.read_bytes() == data
+
+
+async def test_a_re_read_of_a_forgotten_source_cannot_bring_it_back(
+    world: _World, owner: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_id, old, _data = await _re_read(world, owner, monkeypatch)
+    await _forget_source(old)
+
+    await _tick(world, _DAY)
+    await _restart(monkeypatch)
+    await _tick(world, _DAY)
+
+    assert await _sources() == []
+    assert (await _row(job_id))[0] == "cancelled"
+    assert await _unit_count(job_id) == 0
+
+
+async def test_a_job_stored_but_not_completed_is_not_stored_again_after_its_source_is_deleted(
+    world: _World, owner: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A crash left the job approved with its source written; the owner then deletes that source."""
+    job_id = await _approved(world, monkeypatch)
+
+    async def power_cut(*_args: object, **_kwargs: object) -> None:
+        raise _PowerCutError
+
+    with monkeypatch.context() as cut:
+        cut.setattr(document_queue_store, "_complete", power_cut)
+        with pytest.raises(_PowerCutError):
+            await _tick(world, _DAY)
+    ((stored_id, *_rest),) = await _sources()
+    assert await document_jobs.stored_source_id(job_id) == stored_id
+
+    await _forget_source(int(str(stored_id)))
+    await _restart(monkeypatch)
+    await _tick(world, _DAY)
+
+    assert await _sources() == []  # the deletion is not undone
+    assert (await _row(job_id))[0] == "cancelled"
+
+
+async def test_the_replay_runs_before_the_claims_are_cleared_so_the_job_that_made_the_line_lives(
+    world: _World, owner: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The line is on disk, the transaction never ran: both orders of the start-up, side by side."""
+    job_id, old, _data = await _re_read(world, owner, monkeypatch)
+
+    async def power_cut(*_args: object, **_kwargs: object) -> int:
+        raise _PowerCutError
+
+    with monkeypatch.context() as cut:
+        cut.setattr(deletion_register, "_apply_lines", power_cut)
+        with pytest.raises(_PowerCutError):
+            await _tick(world, _DAY)
+    assert await _claimed(job_id)
+
+    # The order the lifespan keeps: replay (the claim is still there), then the repair.
+    await deletion_register.replay_register()
+    assert await _sources() == []  # the old source is gone
+    assert (await _state(job_id), await _claimed(job_id)) == ("approved", True)
+    await document_queue_store.release_store_claims()
+    await _tick(world, _DAY)
+
+    ((new_id, *_rest),) = await _sources()  # after the restart the new version is stored
+    assert new_id != old
+    assert (await _row(job_id))[0] == "stored"
+
+
+async def test_clearing_the_claims_first_would_end_the_job_and_lose_both_versions(
+    world: _World, owner: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Why the lifespan replays the register before the queue's repair runs (pinned below)."""
+    job_id, _old, _data = await _re_read(world, owner, monkeypatch)
+
+    async def power_cut(*_args: object, **_kwargs: object) -> int:
+        raise _PowerCutError
+
+    with monkeypatch.context() as cut:
+        cut.setattr(deletion_register, "_apply_lines", power_cut)
+        with pytest.raises(_PowerCutError):
+            await _tick(world, _DAY)
+
+    await document_queue_store.release_store_claims()  # the wrong order
+    await deletion_register.replay_register()
+
+    assert await _sources() == []
+    assert (await _row(job_id))[0] == "cancelled"  # the job and the old source: both gone
+
+
+def test_the_lifespan_replays_the_register_before_it_starts_the_queue() -> None:
+    main = (Path(__file__).parents[2] / "server" / "src" / "server" / "main.py").read_text(
+        encoding="utf-8"
+    )
+    replay, start = main.index("deletion_register.replay_register()"), main.index("start_queue(")
+    assert replay < start  # the queue's first act is the repair that clears the claims
+
+
+async def test_a_failure_after_the_register_line_keeps_the_re_read_claimed_and_stores_it_later(
+    world: _World, owner: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_id, old, _data = await _re_read(world, owner, monkeypatch)
+
+    async def full_disk(*_args: object, **_kwargs: object) -> int:
+        raise OSError(errno.ENOSPC, "disco lleno")
+
+    with monkeypatch.context() as cut:
+        cut.setattr(deletion_register, "_apply_lines", full_disk)
+        await _tick(world, _DAY)
+    assert (await _state(job_id), await _claimed(job_id)) == ("approved", True)
+    with pytest.raises(document_jobs.JobStoringError):  # a cancel now would lose the old source
+        await document_jobs.finish(job_id, JobState.CANCELLED, checkpoint=False)
+
+    await _tick(world, _DAY)  # the line is applied by this store's own forget
+
+    ((new_id, *_rest),) = await _sources()
+    assert new_id != old
+    assert (await _row(job_id))[0] == "stored"
+
+
+async def test_a_refusal_after_the_register_line_never_refuses_the_job(
+    world: _World, owner: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_id, old, _data = await _re_read(world, owner, monkeypatch)
+
+    async def exists(*_args: object, **_kwargs: object) -> int:
+        raise document_store.DocumentExistsError  # raised inside the register's transaction
+
+    with monkeypatch.context() as cut:
+        cut.setattr(document_queue_store, "insert_source", exists)
+        await _tick(world, _DAY)
+    assert (await _state(job_id), await _claimed(job_id)) == ("approved", True)
+    assert [row[0] for row in await _sources()] == [old]  # rolled back; the line is promised
+
+    await _tick(world, _DAY)
+
+    ((new_id, *_rest),) = await _sources()
+    assert new_id != old
+    assert (await _row(job_id))[0] == "stored"
+
+
+async def test_a_failure_before_the_register_line_releases_the_claim(
+    world: _World, owner: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_id, old, _data = await _re_read(world, owner, monkeypatch)
+
+    async def refused(*_args: object, **_kwargs: object) -> None:
+        raise BrainMemoryError("deletion refused by a foreign key: nothing was deleted")
+
+    with monkeypatch.context() as cut:
+        cut.setattr(deletion_register, "_probe", refused)
+        await _tick(world, _DAY)
+
+    assert (await _state(job_id), await _claimed(job_id)) == ("approved", False)
+    assert [row[0] for row in await _sources()] == [old]
+    assert deletion_register._read(deletion_register.register_path())[0] == []
+
+
+async def test_a_re_read_cut_at_the_replay_keeps_the_level_the_review_approved(
+    world: _World, owner: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F7: after the replay the job no longer names what it replaces, so the approved level counts.
+
+    The review writes the stricter of the stored level and the job's
+    (``test_a_re_read_takes_the_stricter_level_and_says_it_before_si``), so a re-read of a
+    ``sensitive`` document is approved ``sensitive`` and comes back ``sensitive`` after the cut.
+    """
+    job_id, old, _data = await _re_read(world, owner, monkeypatch)  # old is sensitive, approved too
+
+    async def power_cut(*_args: object, **_kwargs: object) -> int:
+        raise _PowerCutError
+
+    with monkeypatch.context() as cut:
+        cut.setattr(deletion_register, "_apply_lines", power_cut)
+        with pytest.raises(_PowerCutError):
+            await _tick(world, _DAY)
+    await _restart(monkeypatch)  # replay, then the repair that clears the claim
+    assert (await _row(job_id))[0] == "approved"
+    assert (await _fetch("SELECT replaces_source_id FROM document_jobs WHERE id = ?", job_id))[0][
+        0
+    ] is None  # SET NULL: the review's old source is gone
+
+    await _tick(world, _DAY)
+
+    ((new_id, _owner, _title, level, *_rest),) = await _sources()
+    assert new_id != old
+    assert level == "sensitive"

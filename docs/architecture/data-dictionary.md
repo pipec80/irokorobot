@@ -298,7 +298,7 @@ The table is STRICT. `length` of a BLOB counts bytes on every supported SQLite (
 - **Owner module:** `memory/document_jobs.py`
 - **Domain:** memory
 - **Classification:** document content while the job is live (the file name and the title may be sensitive; never logged); system state once it has ended
-- **Retention:** A live job holds its file name, and its title and date once approved. When the job ends, `finish` sets `file_name`, `title` and `document_date` to NULL and deletes its units in the same durable transaction, then checkpoints the log until done: the row stays as a record of how the file ended (hash, counts, state, reason, lane, format, level, times) with no text about the document. A live job holds its file hash unique; an ended one frees it.
+- **Retention:** A live job holds its file name, and its title and date once approved. When the job ends (by `finish`, or by the trigger `document_sources_forgotten` when the source it would store, replace or re-read is deleted: it erases the same columns and the units, with the wall-clock instant in the form Python writes, a trigger taking no arguments; the same file hash is not scoped to an owner, a job having no owner column, which the `family` profile must revisit), `finish` sets `file_name`, `title` and `document_date` to NULL and deletes its units in the same durable transaction, then checkpoints the log until done: the row stays as a record of how the file ended (hash, counts, state, reason, lane, format, level, times) with no text about the document. A live job holds its file hash unique; an ended one frees it.
 
 | Column | Type | Rules |
 |---|---|---|
@@ -314,9 +314,9 @@ The table is STRICT. `length` of a BLOB counts bytes on every supported SQLite (
 | `unit_failures` | INTEGER | NOT NULL, default 0: how many times in a row the job has failed at the same unit, its next unread one (a batch that reads past it resets it to 0; the worker refuses the job at the third) |
 | `read_now` | INTEGER | NOT NULL, default 0, `0` or `1`: the owner's mark «read this one now» (`docs queue --now`, written while the server runs); the worker reads a heavy job outside the night window only when it is `1` |
 | `storing` | INTEGER | NOT NULL, default 0, `0` or `1`, only while the job is `approved`: the server's claim on a job it is about to store (set before anything irreversible is written, cleared when the job ends or at the next start); the owner's cancel refuses a claimed job |
-| `stored_source_id` | INTEGER | FK `document_sources`, SET NULL, only while `approved` or `stored`: the source the server wrote for this job, recorded in the transaction that writes it; after a crash it tells the job's own source from another source with the same bytes |
+| `stored_source_id` | INTEGER | FK `document_sources`, SET NULL, only while `approved` or `stored`: the source the server wrote for this job, recorded in the transaction that writes it; after a crash it tells the job's own source from another source with the same bytes. The trigger `document_sources_forgotten` ends a live job whose stored source is deleted, so the SET NULL never leaves a live job that would store the document again |
 | `refusal_reason` | TEXT | 1 to 200 characters, one of the closed Spanish reasons (the code checks the set); required when the state is `refused`; a `cancelled` job may carry one |
-| `replaces_source_id` | INTEGER | FK `document_sources`, SET NULL: the source a re-read or an approved new version replaces |
+| `replaces_source_id` | INTEGER | FK `document_sources`, SET NULL: the source a re-read or an approved new version replaces. Deleting that source first ends, in the same transaction, the live jobs that replace it (trigger `document_sources_forgotten`), except a claimed job (`storing = 1`) that has stored nothing: it is the one doing the replacement |
 | `title` | TEXT | 1 to 120 characters; set by `approve`, required when the state is `approved`, NULL once the job has ended |
 | `level` | TEXT | `normal` or `sensitive`; set by `approve`, required when the state is `approved`; kept when the job ends (it names no document) |
 | `document_date` | TEXT | an ISO day (`YYYY-MM-DD`, a real calendar day) or NULL: the date the document is about, set by `approve`, NULL once the job has ended |
@@ -395,7 +395,7 @@ The table is STRICT. `length` of a BLOB counts bytes on every supported SQLite (
 - **Owner module:** `memory/document_store.py`
 - **Domain:** memory
 - **Classification:** document content (the title may be sensitive)
-- **Retention:** Kept until the owner removes it (`iroko-admin docs remove`: a `document` line in the deletion register, then a physical delete of the source, its sections, word rows and vectors); deleted with its owner (CASCADE).
+- **Retention:** Kept until the owner removes it (`iroko-admin docs remove`: a `document` line in the deletion register, then a physical delete of the source, its sections, word rows and vectors); deleted with its owner (CASCADE). Deleting a source by any path fires the trigger `document_sources_forgotten` (BEFORE DELETE, migration 026), in the same transaction: it lists the source's hash in the `meta` key `document_originals_owed` and ends the live jobs that would store it again. Once the deletion is durable the server unlinks the kept original (`originals/<sha256><suffix>`, outside the database) unless a stored source or a live job holds the same bytes (`document_originals_sweep`, after a `forget`, after the alta's `--replace`, and at every start). Only a hash a deleted source named is unlinked, never a file the database has not heard of; `docs add` and `docs replace` owe the hash before copying a file, and storing a source takes its hash off the list in its own transaction, so a copy a crash left without a source is found by the next sweep. A database restored from an older backup replays the owner's later deletions, their originals included.
 
 | Column | Type | Rules |
 |---|---|---|
@@ -662,7 +662,7 @@ The table is STRICT.
 - **Owner module:** `memory/meta.py`
 - **Domain:** administration
 - **Classification:** system state
-- **Retention:** Kept; a flag is overwritten in place.
+- **Retention:** Kept; a flag is overwritten in place. `deletion_register_seq` is the register's replay marker; `deletion_register_waiting` the lines a key refused; `document_originals_owed` the comma separated hashes of deleted document sources whose kept original is still to be unlinked (written by the trigger `document_sources_forgotten`, by `docs add` and `docs replace` before a copy, and settled by the sweep or by storing a source with that hash).
 
 | Column | Type | Rules |
 |---|---|---|

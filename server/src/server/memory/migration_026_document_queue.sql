@@ -19,7 +19,9 @@
 -- day or NULL. `document_job_units` is the text of each unit (a page, a minute, a sheet) read so
 -- far, so a reading that a restart interrupted goes on from the last unit; it is the job's text and
 -- goes with the job (CASCADE) and is deleted when the job ends. `replaces_source_id` names the
--- source a re-read or an approved new version replaces; deleting that source keeps the job.
+-- source a re-read or an approved new version replaces. Deleting a source ends, in the same
+-- transaction, every live job that would store it again (trigger `document_sources_forgotten`
+-- below), so a forgotten document never comes back through the queue.
 -- `document_sources` gains `document_date` as an `ADD COLUMN` (the cheapest form, ADR 0038): every
 -- existing row keeps NULL. No transaction statements: the runner wraps this file.
 
@@ -94,3 +96,60 @@ ALTER TABLE document_sources ADD COLUMN document_date TEXT CHECK (
         AND date(document_date) IS document_date
     )
 );
+
+-- A source is deleted for good (the deletion register, the cascade of its owner, the alta's
+-- `--replace`): the same transaction (1) owes the deletion of its kept original (`meta` key
+-- `document_originals_owed`, a list of hashes the server unlinks after the commit once no source
+-- and no live job holds the bytes) and (2) ends every live job that would store the document
+-- again: the job that stored it, and a job that replaces it or holds its file and has stored
+-- nothing and is not claimed. A claimed job that has stored nothing is the one doing the
+-- replacement, so its own deletion never ends it; a job that already stored another source is
+-- left alone. Ending a job erases its text, name, title and date as `finish` does (the keys would
+-- only null the links afterwards, and a CHECK refuses a stored source on an ended job).
+--
+-- Why a trigger and not Python: a source is deleted by a cascade (its owner's deletion) and by
+-- `delete_sources_by_channel` as well as by the register, and a trigger is the only construct a
+-- future delete path cannot forget; it also runs in the same transaction, so there is no moment
+-- when the source is gone and its original or its job is not yet accounted for. The Python twin of
+-- the rules written here is `document_jobs` (`LIVE_STATES`, `finish`) and `document_originals_owed`
+-- (the list); `tests/integration/test_deletion_register.py` pins that the trigger ends a job exactly as
+-- `finish` does and with the same live states, so a change to one must change the other (and, once
+-- this migration is released, a new migration that drops and recreates the trigger).
+-- Instants: a trigger takes no arguments, so it cannot receive the caller's `now` as ADR 0038
+-- decision 5 wants; it writes the wall clock in the very same form (UTC, microseconds, `+00:00`),
+-- and a test pins the format. The job's `updated_at` is therefore the wall clock, not the caller's.
+-- The match on the same file hash is not scoped to an owner: a job has no owner column and the
+-- `personal` profile has one owner. With the `family` profile (several owners) a job should
+-- carry its owner, and this clause be scoped to it.
+CREATE TRIGGER document_sources_forgotten BEFORE DELETE ON document_sources BEGIN
+    INSERT INTO meta (key, value, updated_at)
+    VALUES (
+        'document_originals_owed', old.file_sha256,
+        strftime('%Y-%m-%dT%H:%M:%f', 'now') || '000+00:00'
+    )
+    ON CONFLICT (key) DO UPDATE SET
+        value = meta.value || ',' || excluded.value, updated_at = excluded.updated_at;
+    DELETE FROM document_job_units WHERE job_id IN (
+        SELECT id FROM document_jobs
+        WHERE state IN ('queued', 'reading', 'read', 'approved')
+          AND (
+              stored_source_id = old.id
+              OR (
+                  stored_source_id IS NULL AND storing = 0
+                  AND (replaces_source_id = old.id OR file_sha256 = old.file_sha256)
+              )
+          )
+    );
+    UPDATE document_jobs SET
+        state = 'cancelled', refusal_reason = NULL, file_name = NULL, title = NULL,
+        document_date = NULL, storing = 0, stored_source_id = NULL,
+        updated_at = strftime('%Y-%m-%dT%H:%M:%f', 'now') || '000+00:00'
+    WHERE state IN ('queued', 'reading', 'read', 'approved')
+      AND (
+          stored_source_id = old.id
+          OR (
+              stored_source_id IS NULL AND storing = 0
+              AND (replaces_source_id = old.id OR file_sha256 = old.file_sha256)
+          )
+      );
+END;

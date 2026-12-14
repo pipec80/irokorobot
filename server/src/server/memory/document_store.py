@@ -19,6 +19,7 @@ from server import db
 from server.exceptions import BrainMemoryError
 from server.memory.document_language import detect_language
 from server.memory.document_lexical import fold_lexical
+from server.memory.document_originals_owed import settle_in
 from server.memory.embeddings import EMBEDDING_DIM
 from server.memory.export_model import StoredRows, fetch_count, fetch_stored_rows
 from server.memory.recall_store import count_rows
@@ -73,6 +74,7 @@ __all__ = [
     "sources_of",
     "sources_with_other_pipeline",
     "store_section_vector",
+    "stored_hashes",
     "stricter",
 ]
 
@@ -320,6 +322,8 @@ async def insert_source(
         raise
     source_id = int(cursor.lastrowid or 0)
     await cursor.close()
+    # A stored source holds these bytes: whatever owed the original a deletion no longer does.
+    await settle_in(conn, [source.file_sha256])
     await conn.executemany(
         "INSERT INTO document_sections (source_id, position, heading, body, body_sha256, "
         "lexical_body, page_from, page_to, ocr_confidence, language) "
@@ -352,6 +356,14 @@ async def source_id_of(*, owner_entity_id: int, file_sha256: str) -> int | None:
     row = await cursor.fetchone()
     await cursor.close()
     return None if row is None else int(row[0])
+
+
+async def stored_hashes() -> frozenset[str]:
+    """Every file hash a stored source holds, whoever owns it (who keeps an original on disk)."""
+    cursor = await db.get_conn().execute("SELECT DISTINCT file_sha256 FROM document_sources")
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return frozenset(str(row[0]) for row in rows)
 
 
 async def source_by_hash(

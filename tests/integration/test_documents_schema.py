@@ -840,7 +840,9 @@ async def test_migration_026_keeps_every_source_section_and_word(
         await _unit(job, 0)
         await db.get_conn().execute("DELETE FROM document_sources WHERE id = ?", (kept,))
         assert await _scalar("SELECT COUNT(*) FROM document_sections") == 0
-        assert await _scalar("SELECT COUNT(*) FROM document_job_units") == 1
+        # Task 9: the trigger ends the job that would replace the deleted source, units erased.
+        assert await _scalar("SELECT state FROM document_jobs WHERE id = ?", job) == "cancelled"
+        assert await _scalar("SELECT COUNT(*) FROM document_job_units") == 0
 
 
 @pytest.mark.parametrize("final", _FINAL_STATES)
