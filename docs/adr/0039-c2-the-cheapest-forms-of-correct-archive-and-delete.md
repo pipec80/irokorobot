@@ -132,3 +132,14 @@ Built by Plan 0086 (PR #285, `fac1817`) with the fixes its review and its hardwa
   review and on hardware. A voice change also refuses a `medical` pending topic and a fact or
   relation that is not `personal`; a correction's new value must pass the preference gate; a
   message with a secret is never a change; a spoken change is never itself a recall unit.
+
+## Note (Plan 0093, 2026-12-15)
+
+The register of decision 1 also owes a deleted **document source's kept original** (ADR 0043
+decision 9): the trigger of migration 026 lists its hash in the same transaction as the deletion,
+and once that commit is durable the original `originals/<sha256><suffix>` is unlinked, unless a
+stored source or a live job still holds the same bytes (a re-read stores the same bytes again). The
+sweep also runs at every replay, so a cut or a failed unlink is finished at the next deletion or
+start. The line stays what decision 1 says (`seq`, `kind`, `id`, `at`, never a value); the owed
+hashes live in `meta.document_originals_owed`, not in the register's file. A restored backup never
+deletes an original it did not owe.

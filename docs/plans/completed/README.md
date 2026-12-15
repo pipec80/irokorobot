@@ -163,6 +163,19 @@ hardware; the [operational board](../README.md#operational-board) has the full c
   data dictionary and `iroko-admin health`. Accepted on real hardware (schema version 20, health 0)
   on 2026-11-17; ADR 0038 `Accepted`, ADR 0032 decision 1 implemented.
   [Record](../../evals/0085-storage-foundation-acceptance.md).
+- [Plan 0093](0093-the-document-loading-queue.md): the document loading queue (row 9d, second half).
+  - A second door: the inbox of the running server (`inbox/normal/`, `inbox/sensitive/`), taken
+    only while nobody talks (one idle gate shared with the diary job); light files read between
+    turns, heavy ones (OCR, audio, video) in the night window or with `docs queue --now`, in batches
+    a turn cuts short and a restart resumes. Migrations 026 and 027, schema version 27.
+  - The owner's review under the PIN (`docs pending | review | cancel`, a batch with `--all`,
+    re-reads with `--rereads`); the original kept and deleted with its source; a document date,
+    `docs replace`, copies and versions read as one base name; alike titles, «¿qué documentos
+    tienes?», a follow-up and a held title answered with no model.
+  - Accepted on real hardware on 2026-12-15 with Pipec's cut (the restart midway and steps 5 to 8
+    not run); the real database had already run migration 026, fixed by 027. ADR 0043 decisions 8
+    and 9 `Accepted`. [Record](../../evals/0093-document-queue-acceptance.md),
+    [measurements](../../evals/0093-document-queue-measurements.md).
 - [Plan 0092](0092-document-reading-quality.md): document reading quality (row 9d, first half).
   - A PDF read page by page (text layer or OCR, a deadline per page, a memory cap on the child);
     every section traceable to its pages with its OCR confidence; repeated headers removed;

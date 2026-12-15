@@ -2,7 +2,9 @@
 
 - **Status:** **Accepted** for decisions 1 to 7 (2026-12-08, [Plan 0092](../plans/completed/0092-document-reading-quality.md)
   closed on real hardware, [record](../evals/0092-document-quality-acceptance.md), with the
-  deviations below); **Proposed** for decisions 8 and 9 until Plan 0093 closes. Pipec accepted
+  deviations below); **Accepted** for decisions 8 and 9 (2026-12-15, [Plan 0093](../plans/completed/0093-the-document-loading-queue.md)
+  closed on real hardware, [record](../evals/0093-document-queue-acceptance.md), with the
+  deviations of *Deviations at implementation (Plan 0093)*). Pipec accepted
   every recommended option of its design draft on 2026-11-30 (D-1 to D-19) and chose the deadline
   per page for decision 4 (D-20).
 - **Date:** 2026-11-30
@@ -106,7 +108,11 @@ fallback.
 For a scanned PDF and for media the child must report each page or minute within
 `DOCUMENT_UNIT_STALL_S` (30 s); silence past it kills the child. The total limit of
 ADR 0042 decision 4 is replaced for these formats by that deadline and the existing page and minute
-caps (which bound the whole). Text, Office and text-layer files keep their 30 s. The child also runs
+caps (which bound the whole). Text, Office and text-layer files keep their 30 s. *Added by Plan 0093
+(Pipec, 2026-12-15):* until a per-unit child has reported its first unit read, its window is the
+30 s plus `DOCUMENT_CHILD_START_S` (60 s), so the interpreter's start, the file's opening and the
+OCR's load are not counted as a stall; once that first unit is reported the window is the plain
+30 s per unit, and a child never gets the allowance twice. The child also runs
 under a memory cap (a Windows Job Object, `RLIMIT_AS` on Linux) at its measured peak plus a margin,
 and inside the server its reading never blocks the event loop.
 
@@ -237,6 +243,36 @@ Each one decided by Pipec during the plan, or found by its reviews and fixed tes
    instead of conversing: the model never speaks for a held document (decision 5). A weak cue
    naming no held document still converses (Plan 0088).
 
+## Deviations at implementation (Plan 0093, 2026-12-15)
+
+Found by its reviews, its measurements or the hardware sitting
+([record](../evals/0093-document-queue-acceptance.md)).
+
+1. **Decision 9 (the answer's date):** a spoken date is `NamedDate(day, month, year | None)`, not a
+   `datetime.date`: the spoken date has no year.
+2. **Decision 8 (a held title with no cue):** the text-only title hint reads **normal** titles only,
+   because it runs before anyone is identified and a match on a sensitive title would be a timing
+   signal to a stranger. A sensitive held title asked with no cue still reaches the model: a pending
+   fix (Pipec, 2026-12-15, keep the timing protection now), in the plan's *Not done here*. The residual
+   timing difference narrows to normal titles.
+3. **Decision 4 (the child's start):** `DOCUMENT_CHILD_START_S` (60 s): the child's start is not counted
+   in a unit's deadline until its first unit is read (decision 4 above). Left as minors: no async
+   slow-start test; a child that reports `0 N` and then goes silent holds its window for about 180 s.
+4. **Decision 9 (the schema):** two migrations, not one. Migration 026 had already run on the real
+   database when the plan added `document_jobs.pipeline_version` to it, so the column is migration
+   027 and 026 is back to what the database ran.
+5. **Decision 8 (the idle gate):** Ollama keeps generating after the client hangs up, so cancelling an
+   in-flight background call is warranted but **not built**; the Whisper window of 60 s could shorten
+   to 15 to 20 s. Both are follow-ups ([measurements](../evals/0093-document-queue-measurements.md),
+   sections 5, 7 and 9).
+6. **Hardware:** the restart midway and the plan's steps 5 to 8 were not run on hardware (Pipec's cut);
+   their automated tests stand in.
+
+Also found there, left to their owners: a PDF with link annotations is refused whole by ADR 0042's
+gate, which refuses most real manuals (F-8, a decision for Pipec); a text layer with a bad encoding
+is read as sound (F-1); a voice note is one section (F-17); the vectors of a stored document arrive 5
+sections per background tick (F-9).
+
 ## Alternatives considered
 
 - **Keep the per-document PDF decision and raise its caps:** a mixed file would still lose its
@@ -264,9 +300,10 @@ Each one decided by Pipec during the plan, or found by its reviews and fixed tes
 
 ### Negative
 
-- Two migrations (sections and sources in Plan 0092; jobs and originals in Plan 0093).
-- Documents loaded before Plan 0092 have no page: the owner reloads them to get one (the original
-  was not kept).
+- Three migrations (sections and sources in Plan 0092, 025; jobs, originals and the version of a
+  queued re-read in Plan 0093, 026 and 027).
+- Documents loaded before Plan 0092 have no page: the owner drops the file again to get one (the
+  original was not kept, so it must come again).
 - Originals at rest hold medical text; they rely on the disk encryption floor and the register.
 - More closed lists to keep (markers, qualifiers, abbreviations); each ships with its canaries.
 
@@ -279,8 +316,10 @@ Each one decided by Pipec during the plan, or found by its reviews and fixed tes
 | Handwriting, PDF tables, reading order of complex layouts | R4, by measurement, through decision 7's slots |
 | A model that words answers, summaries, HyDE | Decision 7, after the planted-order eval passes |
 | Loading by voice; the remote dashboard's upload | After the line (ADR 0025), as a door to decision 8's inbox |
-| Several documents with the same or near title («epicrisis médica 1, 2, 3»): the review's title rule and how a question picks one | Plan 0093 (decision 8's review), from Plan 0092's hardware |
-| Asking which documents are stored («¿qué documentos tienes?»); a follow-up that names no document («¿qué dice el informe sobre …?») | Plan 0093, from Plan 0092's hardware |
+| Several documents with the same or near title («epicrisis médica 1, 2, 3»): the review's title rule and how a question picks one | **Done** in Plan 0093 (Tasks 7 and 11) |
+| Asking which documents are stored («¿qué documentos tienes?»); a follow-up that names no document («¿qué dice el informe sobre …?») | **Done** in Plan 0093 (Tasks 12 and 13) |
+| A sensitive held title asked with no cue still reaches the model | A later plan on the document voice paths (deviation 2 of Plan 0093) |
+| PDFs with link annotations refused whole (F-8) and the other findings of Plan 0093's sitting | Pipec's decision and the owners in the [acceptance record](../evals/0093-document-queue-acceptance.md) |
 
 ## Review
 

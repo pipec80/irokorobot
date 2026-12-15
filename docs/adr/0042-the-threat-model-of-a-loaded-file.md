@@ -17,8 +17,9 @@
   (2026-12-08, Plan 0092): decision 3 (a code in a PDF no longer refuses it, on any page),
   decision 4 (a scan and a recording have a deadline per unit instead of a total, text-layer pages
   share one 30 s total, and the child runs under a memory cap on Windows), and the media magic
-  bytes and demuxer allowlist that complete decision 1. Decision 5 (the original kept) waits for
-  Plan 0093.
+  bytes and demuxer allowlist that complete decision 1. Decision 5 (the original kept) was replaced
+  by Plan 0093 (2026-12-15, ADR 0043 decision 9), and the inbox of the running server is a second
+  door through the same gate (ADR 0043 decision 8); see the note under decision 5.
 - **Delivers:** the threat model row 9b needs before more formats arrive, and the formats of R2b,
   row 9b of the [path](../roadmap/cognitive-roadmap.md#closing-path-of-conversational-memory).
 
@@ -89,6 +90,16 @@ that decodes. A long reading prints its progress (pages or minutes) to the termi
 The text only, cut into sections as today, with the format of the table; the transformation is
 `original` for `md` and `txt` and `extracted` for every other format (ADR 0034 deviation 4). The
 file itself, a frame of a video and an audio's samples are never stored.
+
+*Amended by [ADR 0043](0043-the-document-memory-reading-guards-answers-and-the-loading-queue.md)
+(Plan 0093, 2026-12-15):* the original file **is** now kept, in `originals/<sha256>`, opened only by
+the child and deleted with its source through the deletion register. The inbox of the running server
+is a **second door** through this same gate and child: a file the gate refuses leaves the inbox and
+becomes a job row `refused` with its closed reason (listed by `docs queue`, never with a title), and
+nothing else of it is kept. Active content and links still refuse a PDF whole, and on the hardware
+that refused a real 87-page manual because it carried URL links (finding F-8 of the
+[acceptance record](../evals/0093-document-queue-acceptance.md)); whether link annotations alone
+should still refuse a PDF is a decision for Pipec, not made here.
 
 ### Deviations in execution (Plan 0091, 2026-11-30)
 
