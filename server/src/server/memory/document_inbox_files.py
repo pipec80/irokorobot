@@ -81,6 +81,8 @@ _OPEN_EXISTING: Final = 3
 _FILE_ATTRIBUTE_NORMAL: Final = 0x80
 _INVALID_HANDLE: Final = ctypes.c_void_p(-1).value
 _IN_USE_ERRORS: Final = frozenset({32, 33})  # ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+# A plain ``bool``: testing ``sys.platform`` itself makes the type checkers drop a branch.
+_ON_WINDOWS: Final[bool] = sys.platform == "win32"
 
 
 class FileInUseError(OSError):
@@ -197,25 +199,45 @@ def restore(staged: Path, original: Path) -> bool:
     return True
 
 
-@cache
-def _kernel32() -> ctypes.CDLL:
-    """``kernel32`` with the prototypes this module uses, built once (Windows only)."""
-    if sys.platform != "win32":
+# The Win32 calls live in one platform block, so the type checkers skip it off Windows (as
+# document_extract does for its Job Object).
+if sys.platform == "win32":
+
+    @cache
+    def _kernel32() -> ctypes.CDLL:
+        """``kernel32`` with the prototypes this module uses, built once."""
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        return kernel32
+
+    def _last_error() -> OSError:
+        """The error of the last failed Win32 call: ``FileInUseError`` for winerror 32/33."""
+        code = ctypes.get_last_error()
+        error = ctypes.WinError(code)
+        if code in _IN_USE_ERRORS:
+            return FileInUseError(error.errno, error.strerror)
+        return error
+
+else:
+
+    def _kernel32() -> ctypes.CDLL:
+        """``kernel32`` exists on Windows only."""
         raise OSError("kernel32 exists on Windows only")
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateFileW.restype = wintypes.HANDLE
-    kernel32.CreateFileW.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.LPVOID,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.HANDLE,
-    ]
-    kernel32.CloseHandle.restype = wintypes.BOOL
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    return kernel32
+
+    def _last_error() -> OSError:
+        """No Win32 error exists off Windows."""
+        return OSError("CreateFileW exists on Windows only")
 
 
 def open_handle(path: Path, access: int, share: int) -> int:
@@ -235,11 +257,7 @@ def open_handle(path: Path, access: int, share: int) -> int:
         str(path), access, share, None, _OPEN_EXISTING, _FILE_ATTRIBUTE_NORMAL, None
     )
     if handle in (None, _INVALID_HANDLE):
-        code = ctypes.get_last_error()
-        error = ctypes.WinError(code)
-        if code in _IN_USE_ERRORS:
-            raise FileInUseError(error.errno, error.strerror)
-        raise error
+        raise _last_error()
     return int(handle)
 
 
@@ -274,7 +292,7 @@ def hold(path: Path) -> Hold:
         FileInUseError: If another process holds the file open for writing or deleting.
         OSError: For any other failure to open it.
     """
-    if sys.platform != "win32":
+    if not _ON_WINDOWS:
         return Hold(None)
     return Hold(open_handle(path, _GENERIC_READ, _SHARE_READ))
 

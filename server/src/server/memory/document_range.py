@@ -95,7 +95,10 @@ _MAX_SIDE_BYTES: Final = 1_000_000
 _MAX_PROTOCOL_LINE: Final = 4096
 # A range's child runs below normal priority, so a voice turn is never slowed by a page's OCR: the
 # parent sets the Windows class when it starts the child; elsewhere the child nices itself.
-_CREATION_FLAGS: Final = subprocess.BELOW_NORMAL_PRIORITY_CLASS if sys.platform == "win32" else 0
+if sys.platform == "win32":
+    _CREATION_FLAGS: Final = subprocess.BELOW_NORMAL_PRIORITY_CLASS
+else:
+    _CREATION_FLAGS: Final = 0
 # The longest a killed child is waited for, and so the longest a cancel takes to return.
 _KILL_WAIT_S: Final = 5.0
 # A unit that failed (its deadline, a crash, a page too heavy) names the unit; a refusal of the
