@@ -688,6 +688,7 @@ any change to the API, the robot or the camera reading.
 | A knowledge set per use case (every file about one illness for a carer, every comic for a fan) | Not a personal document: what it is, who reads it in the family profile, and the laptop's scale (67 minutes for 750 scanned pages; search measured at tens of thousands of sections) | Its own ADR after this plan |
 | A repeated header read by the OCR with small differences (0092 step 2) | A reading rule, measured on real scans | A later reading plan (R4, ADR 0043 decision 7) |
 | `DOUBTFUL_OCR_BELOW` recalibration on real scans (733 of 749 pages doubtful) | A reading threshold, not the queue | The same later reading plan |
+| A `sensitive` held title asked with no cue («¿qué dice la guía de cuidados del remedio?») still reaches the model: the text-only title hint compares only `normal` titles (commit aa2ee7ca), because it runs before anyone is identified and a match would be a timing signal to a stranger. A sensitive document is asked by its cue («mi guía …»). Pending fix: answer it without the model and without the timing signal (for example, judge the identity on every question while the owner holds a sensitive title, or make the work the same whether a title matches) | Pipec's ruling (2026-12-15): keep the timing protection now, the fix later; Task 15 step 6 uses a `normal` file | A later plan on the document voice paths |
 
 ## Self-review (2026-12-08)
 
