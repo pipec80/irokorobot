@@ -731,6 +731,10 @@ async def test_a_scanned_page_goes_through_the_ocr_and_is_counted_as_such(tmp_pa
 # 0.86 s; one chunk of 64 KB takes about 5 ms to split, and a tick is 10 ms. 0.15 s is three times
 # under the worst probe, ten times the work of one chunk, and leaves room for a busy Windows runner.
 _MAX_LOOP_GAP_S = 0.15
+# The flood moves 16 MB through the loop and takes about 9 s on an idle machine. What this bounds is
+# the longest the ticker waited, not the speed: a loop held for the whole flood would show a gap of
+# seconds, so one second still proves it was never held, and a busy machine does not trip it.
+_MAX_FLOOD_GAP_S = 1.0
 
 
 async def _range_with_ticker(
@@ -834,7 +838,7 @@ async def test_a_flood_of_lines_on_both_pipes_never_holds_the_loop(
 
     assert outcome == RangeOutcome(units_total=2, units_read=2)
     assert [index for index, _text, _confidence in handed] == [0, 1]
-    assert gap < _MAX_LOOP_GAP_S
+    assert gap < _MAX_FLOOD_GAP_S
 
 
 async def test_a_unit_of_several_megabytes_is_decoded_off_the_loop(

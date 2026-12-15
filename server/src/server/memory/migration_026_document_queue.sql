@@ -19,7 +19,9 @@
 -- day or NULL. `document_job_units` is the text of each unit (a page, a minute, a sheet) read so
 -- far, so a reading that a restart interrupted goes on from the last unit; it is the job's text and
 -- goes with the job (CASCADE) and is deleted when the job ends. `replaces_source_id` names the
--- source a re-read or an approved new version replaces. Deleting a source ends, in the same
+-- source a re-read or an approved new version replaces. `pipeline_version` is the version a queued
+-- re-read was made for (NULL for any other job): an ended re-read only stops the planner from
+-- queueing the same source again for that same version, never for a newer one. Deleting a source ends, in the same
 -- transaction, every live job that would store it again (trigger `document_sources_forgotten`
 -- below), so a forgotten document never comes back through the queue.
 -- `document_sources` gains `document_date` as an `ADD COLUMN` (the cheapest form, ADR 0038): every
@@ -45,6 +47,7 @@ CREATE TABLE document_jobs (
     stored_source_id    INTEGER REFERENCES document_sources(id) ON DELETE SET NULL,
     refusal_reason      TEXT CHECK (refusal_reason IS NULL OR length(refusal_reason) BETWEEN 1 AND 200),
     replaces_source_id  INTEGER REFERENCES document_sources(id) ON DELETE SET NULL,
+    pipeline_version    TEXT CHECK (pipeline_version IS NULL OR length(pipeline_version) BETWEEN 1 AND 200),
     title               TEXT CHECK (title IS NULL OR length(title) BETWEEN 1 AND 120),
     level               TEXT CHECK (level IS NULL OR level IN ('normal', 'sensitive')),
     document_date       TEXT CHECK (

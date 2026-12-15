@@ -937,9 +937,10 @@ async def _replay_and_warn(write_text: WriteText) -> None:
             f"Aviso: {waiting} borrados prometidos esperan: una clave de identidad "
             "(rol, consentimiento, perfil) los retiene. Revócala y se aplican solos."
         )
-        return
     # The server is off, so no claim is alive: one a crash left would exempt its job from an
     # owner's later deletion of the source it replaces. After the replay, which still needs it.
+    # Released even when a line waits: only a RESTRICT key makes a line wait, and no key on
+    # ``document_sources`` is one (CASCADE and SET NULL), so a waiting line is never a document's.
     await release_store_claims()
 
 

@@ -204,6 +204,8 @@ class NewJob:
         suggested_level: The level the reading suggests for the owner to confirm.
         units_total: How many units (pages, minutes, sheets) the file has, 0 when unknown.
         replaces_source_id: The source a re-read or an approved new version replaces, or ``None``.
+        pipeline_version: The pipeline version a re-read was queued for, or ``None`` (any other
+            job, and the re-reads queued before the version was kept): it never blocks a planning.
     """
 
     file_sha256: str
@@ -213,6 +215,7 @@ class NewJob:
     suggested_level: DocumentLevel
     units_total: int
     replaces_source_id: int | None = None
+    pipeline_version: str | None = None
 
 
 @dataclass(frozen=True)
@@ -430,8 +433,8 @@ async def insert_job(conn: aiosqlite.Connection, job: NewJob) -> int:
     try:
         cursor = await conn.execute(
             "INSERT INTO document_jobs (file_sha256, file_name, format, lane, suggested_level, "
-            "state, units_total, replaces_source_id, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "state, units_total, replaces_source_id, pipeline_version, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 job.file_sha256,
                 job.file_name,
@@ -441,6 +444,7 @@ async def insert_job(conn: aiosqlite.Connection, job: NewJob) -> int:
                 JobState.QUEUED.value,
                 job.units_total,
                 job.replaces_source_id,
+                job.pipeline_version,
                 now,
                 now,
             ),
@@ -869,7 +873,9 @@ async def ended_ids(job_ids: Sequence[int]) -> set[int]:
     return {int(row[0]) for row in rows}
 
 
-async def reread_source_ids(states: Collection[JobState]) -> frozenset[int]:
+async def reread_source_ids(
+    states: Collection[JobState], *, pipeline_version: str | None = None
+) -> frozenset[int]:
     """Return the sources that have a job in one of *states* reading their own bytes again.
 
     A job counts only when its file hash is its source's: a re-read (of the kept original or of
@@ -878,13 +884,17 @@ async def reread_source_ids(states: Collection[JobState]) -> frozenset[int]:
 
     Args:
         states: The job states to look at (``LIVE_STATES``, or the refused and cancelled ones).
+        pipeline_version: Count only the jobs recorded for this pipeline version (a job with no
+            version never matches); ``None`` counts them all.
     """
     wanted = sorted(state.value for state in states)
+    version_clause = "" if pipeline_version is None else " AND j.pipeline_version = ?"
+    params = (*wanted, *(() if pipeline_version is None else (pipeline_version,)))
     cursor = await db.get_conn().execute(
         "SELECT DISTINCT j.replaces_source_id FROM document_jobs j "  # noqa: S608
         "JOIN document_sources s ON s.id = j.replaces_source_id AND s.file_sha256 = j.file_sha256 "
-        f"WHERE j.state IN ({_marks(wanted)})",
-        tuple(wanted),
+        f"WHERE j.state IN ({_marks(wanted)}){version_clause}",
+        params,
     )
     rows = await cursor.fetchall()
     await cursor.close()

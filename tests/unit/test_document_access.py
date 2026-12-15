@@ -428,5 +428,8 @@ async def test_the_listing_log_holds_counts_and_never_a_title(
 
     records = [r for r in caplog.records if getattr(r, "event", None) == "document.read"]
     assert [r.__dict__["outcome"] for r in records] == ["listing"]
+    assert records[0].__dict__["count"] == 7
+    assert "hits" not in records[0].__dict__  # a listing has no hits: its number is a count
+    assert "hit(s)" not in caplog.text
     assert "canario" not in caplog.text
     assert "canaria" not in caplog.text

@@ -292,6 +292,49 @@ async def test_a_re_read_the_owner_cancelled_or_the_worker_refused_is_not_planne
     assert await queue_rereads() == 0
 
 
+async def test_an_ended_re_read_blocks_only_the_pipeline_version_it_was_queued_for(
+    world: _World, owner: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = await _source(owner, _data("viejo"), document_store.LEGACY_PIPELINE_VERSION)
+    _keep(world, _data("viejo"))
+    assert await queue_rereads() == 1
+    (job,) = [job.id for job in await document_jobs.live_jobs()]
+    await document_jobs.finish(job, JobState.CANCELLED)
+    assert (await plan_rereads()).reread == []  # version A: the owner said no
+
+    monkeypatch.setattr(
+        document_store,
+        "_PIPELINE_STAGES",
+        document_store._PIPELINE_STAGES.replace("pages-v2", "pages-v3"),
+    )
+
+    assert (await plan_rereads()).reread == [source]  # version B: a new reader, a new question
+    assert await queue_rereads() == 1
+
+
+async def test_an_ended_job_with_no_recorded_version_never_blocks_a_re_read(
+    world: _World, owner: int
+) -> None:
+    source = await _source(owner, _data("sin version"), document_store.LEGACY_PIPELINE_VERSION)
+    _keep(world, _data("sin version"))
+    async with db.transaction() as conn:
+        job = await document_jobs.insert_job(
+            conn,
+            document_jobs.NewJob(
+                file_sha256=_sha(_data("sin version")),
+                file_name="informe.txt",
+                format="txt",
+                lane=Lane.LIGHT,
+                suggested_level="normal",
+                units_total=0,
+                replaces_source_id=source,
+            ),
+        )
+    await document_jobs.finish(job, JobState.CANCELLED)
+
+    assert (await plan_rereads()).reread == [source]
+
+
 # --- re-embedding in place -----------------------------------------------------------------------
 
 

@@ -1122,10 +1122,10 @@ async def test_a_claim_a_crash_left_does_not_shield_its_job_from_the_owners_remo
     assert await _job_state(job) == ("cancelled", 0)  # not left to store the forgotten document
 
 
-async def test_a_claim_is_kept_while_a_deletion_line_still_waits(
+async def test_an_unrelated_waiting_line_does_not_keep_a_stale_claim_alive(
     owner: int, manual: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A claim guarding an unapplied line is not released: the replay has not finished its work."""
+    """A line a role key holds back is no reason to keep a crash's claim: the remove still wins."""
     await _run(_add(manual), "SI")
     (source,) = await _sources(owner)
     job = await _insert_claimed_job(source.id)
@@ -1134,11 +1134,12 @@ async def test_a_claim_is_kept_while_a_deletion_line_still_waits(
         return 1
 
     monkeypatch.setattr(admin_cli, "waiting_deletions", one_waits)
-    code, lines = await _run(AdminRequest(command="docs", action="list"))
+    code, lines = await _run(AdminRequest(command="docs", action="remove", row_id=source.id), "SI")
 
     assert code == 0
-    assert any("esperan" in line for line in lines)
-    assert await _job_state(job) == ("approved", 1)
+    assert any("esperan" in line for line in lines)  # the warning is kept
+    assert await _sources(owner) == []
+    assert await _job_state(job) == ("cancelled", 0)  # not left to store the forgotten document
 
 
 async def test_docs_add_owes_the_hash_before_the_copy_and_the_store_settles_it(

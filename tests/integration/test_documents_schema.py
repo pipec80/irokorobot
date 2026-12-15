@@ -551,6 +551,7 @@ async def test_migration_026_creates_the_job_and_unit_tables(owner: int) -> None
         "stored_source_id",
         "refusal_reason",
         "replaces_source_id",
+        "pipeline_version",
         "title",
         "level",
         "document_date",
@@ -558,6 +559,7 @@ async def test_migration_026_creates_the_job_and_unit_tables(owner: int) -> None
         "updated_at",
     }
     assert set(units) == {"job_id", "unit_index", "text", "ocr_confidence"}
+    assert jobs["pipeline_version"] == ("TEXT", 0, None)
     assert jobs["state"] == ("TEXT", 1, "'queued'")
     assert jobs["units_total"] == ("INTEGER", 1, "0")
     assert jobs["read_now"] == ("INTEGER", 1, "0")

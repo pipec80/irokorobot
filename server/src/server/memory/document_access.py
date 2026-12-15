@@ -76,20 +76,30 @@ def readable_levels(faces: FusionReason | None) -> frozenset[DocumentLevel]:
     return _NORMAL_ONLY if faces is FusionReason.VETO_MULTIPLE_FACES else _BOTH
 
 
+def _hits(search: DocumentSearch | None) -> int:
+    return 0 if search is None else len(search.hits)
+
+
 def _logged(
-    cue: DocumentCue, outcome: str, search: DocumentSearch | None = None, *, count: int = 0
+    cue: DocumentCue,
+    outcome: str,
+    search: DocumentSearch | None = None,
+    *,
+    count: int | None = None,
 ) -> None:
-    hits = count if search is None else len(search.hits)
+    # A listing names documents, it finds no hits: its number is logged as a count, never as hits.
+    key, number = ("count", count) if count is not None else ("hits", _hits(search))
     logger.info(
-        "Document read: %s (%s, %d hit(s))",
+        "Document read: %s (%s, %s=%d)",
         outcome,
         cue.strength.value,
-        hits,
+        key,
+        number,
         extra={
             "event": "document.read",
             "route": cue.strength.value,
             "outcome": outcome,
-            "hits": hits,
+            key: number,
             "rejected": 0 if search is None else search.rejected,
             "named": len(cue.named),
             "specific": len(cue.specific),

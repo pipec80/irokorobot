@@ -23,8 +23,10 @@ compared one by one and each source needs exactly one of two things:
   in the inbox becomes its re-read (D-24, ``document_inbox``).
 
 A re-read the owner cancelled or the worker refused is remembered by the ended job's row, which keeps
-its hash and state: a source with such a row is not planned again. The memory is not per version (no
-column keeps one): the owner brings it back by dropping the file or with ``docs replace``.
+its hash, its state and the pipeline version it was queued for: a source with such a row for the
+*current* version is not planned again, and a newer reader asks again. A job with no version (one
+the owner's file made, not a queued re-read) never blocks. The owner brings a re-read back by
+dropping the file or with ``docs replace``.
 
 Nothing here logs a title, a file name or a path: counts only.
 """
@@ -177,7 +179,7 @@ async def _classify() -> _Classified:
         return result
     current = _current_stages()
     alive = await reread_source_ids(LIVE_STATES)
-    ended = await reread_source_ids(_ENDED)
+    ended = await reread_source_ids(_ENDED, pipeline_version=current_pipeline_version())
     unknown = 0
     for source in sources:
         if not _needs_the_file(parse_version(source.version), current):
@@ -366,6 +368,7 @@ async def _queue_one(source: PipelineSource) -> bool:
         suggested_level=source.level,
         units_total=0,
         replaces_source_id=source.id,
+        pipeline_version=current_pipeline_version(),
     )
     try:
         # The copy is placed inside the row's transaction: a failure or a crash here rolls the row
