@@ -63,6 +63,8 @@ __all__ = [
     "DOCUMENT_MAX_HITS_PER_PAGE",
     "DOCUMENT_MAX_RESULTS",
     "DOCUMENT_VECTOR_K",
+    "SourcedOutline",
+    "SourcedSearch",
     "outline_document",
     "production_document_gate",
     "search_documents",
@@ -74,6 +76,20 @@ DOCUMENT_MAX_RESULTS: Final = 3
 #: Hits of one page at most (ADR 0043 decision 5): a page never fills the answer on its own.
 DOCUMENT_MAX_HITS_PER_PAGE: Final = 2
 _MAX_TERMS: Final = 8
+
+
+@dataclass(frozen=True)
+class SourcedSearch(DocumentSearch):
+    """A search that also says the one source its answer came from, when there is exactly one."""
+
+    source_id: int | None = None
+
+
+@dataclass(frozen=True)
+class SourcedOutline(DocumentOutline):
+    """An outline that also says the source it outlined."""
+
+    source_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -208,7 +224,9 @@ async def outline_document(
         (len(normalize_spanish(t.title).split()), t.source_id, t.title) for t in step.picked
     )
     entries = await outline_entries(source_id, owner_entity_id=owner_entity_id, levels=levels)
-    return DocumentOutline(scope_found=True, title=title, entries=tuple(entries))
+    return SourcedOutline(
+        scope_found=True, title=title, entries=tuple(entries), source_id=source_id
+    )
 
 
 def _page_key(pair: tuple[DocumentSection, float | None]) -> Hashable:
@@ -314,6 +332,13 @@ async def _gated(
     return [(by_id[section_id], distances.get(section_id)) for section_id in order], rejected
 
 
+def _one_source(scope: Sequence[int] | None, answered: Sequence[int]) -> int | None:
+    """The one source the answer came from: that of its hits, else the single one in scope."""
+    if len(set(answered)) == 1:
+        return answered[0]
+    return scope[0] if not answered and scope is not None and len(scope) == 1 else None
+
+
 async def search_documents(
     owner_entity_id: int,
     cue: DocumentCue,
@@ -323,6 +348,7 @@ async def search_documents(
     now: datetime,
     gate: Gate | None = None,
     title_step: bool = True,
+    only_source: int | None = None,
 ) -> DocumentSearch:
     """Search the owner's readable documents for a document question.
 
@@ -336,6 +362,9 @@ async def search_documents(
             The document bench passes candidate rules here, so it measures the real pipeline.
         title_step: ``False`` searches every readable source whatever the cue names (the bench
             measures the title step's gain).
+        only_source: Read this one source and no other (the follow-up of Plan 0093 D-27): the
+            title step is skipped, and a source that is not the owner's or not readable at
+            *levels* now (deleted, replaced, ``sensitive`` with a second face) is no scope.
 
     Returns:
         ``scope_found=False`` when the cue names a document none of the titles holds; else at
@@ -347,7 +376,12 @@ async def search_documents(
     del now  # documents do not expire; kept so both searches share their signature
     sources: list[int] | None = None
     alike = 0
-    if title_step and cue.named:
+    if only_source is not None:
+        readable = await readable_titles(owner_entity_id=owner_entity_id, levels=levels)
+        if all(title.source_id != only_source for title in readable):
+            return DocumentSearch(scope_found=False, hits=())
+        sources = [only_source]
+    elif title_step and cue.named:
         step = await _title_step(owner_entity_id, cue, levels)
         if not step.holding:
             return DocumentSearch(scope_found=False, hits=())
@@ -379,10 +413,11 @@ async def search_documents(
     kept = capped(
         qualified, key=_page_key, total=DOCUMENT_MAX_RESULTS, per_key=DOCUMENT_MAX_HITS_PER_PAGE
     )
-    return DocumentSearch(
+    return SourcedSearch(
         scope_found=True,
         hits=tuple(DocumentHit(section=section, distance=distance) for section, distance in kept),
         rejected=rejected,
         alike=alike,
         picked=cue.picked,
+        source_id=_one_source(sources, [section.source_id for section, _ in kept]),
     )

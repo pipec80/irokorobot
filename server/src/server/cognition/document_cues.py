@@ -18,6 +18,7 @@ from enum import StrEnum
 import re
 from typing import Final
 
+from server.cognition.household_request import has_question_mark, states_a_request
 from server.cognition.recall_cues import CueStrength, content_words, specific_words
 from server.cognition.spoken_dates import day_month_label
 from server.text_keys import normalize_spanish
@@ -28,6 +29,7 @@ __all__ = [
     "DocumentCue",
     "NamedDate",
     "PaperAsk",
+    "asks_a_question",
     "classify_document_cue",
     "classify_paper_question",
     "is_keep_phrase",
@@ -171,6 +173,8 @@ class DocumentCue:
             document's outline, not a quoted sentence.
         listing: ``True`` for «¿qué documentos tienes?»: the answer is the count and the first
             titles of the owner's documents (Plan 0093 D-26); no name, no query.
+        followup: ``True`` for «¿y qué dice el informe sobre …?»: no document is named, so the
+            route reads the one of its follow-up slot, or nothing (Plan 0093 D-27).
     """
 
     strength: CueStrength
@@ -182,6 +186,7 @@ class DocumentCue:
     named_date: NamedDate | None = None
     picked: frozenset[str] = frozenset()
     listing: bool = False
+    followup: bool = False
 
 
 @dataclass(frozen=True)
@@ -329,6 +334,38 @@ def _listing_cue(normalized: str) -> DocumentCue | None:
     return DocumentCue(strength=CueStrength.STRONG, named=(), query="", listing=True)
 
 
+# The follow-up forms (Plan 0093 D-27), the whole message, the leading «y» required: «¿y qué dice
+# el informe sobre …?», «¿y qué dice ahí / eso sobre …?», «¿y qué más dice sobre …?».
+_FOLLOWUP: Final = re.compile(
+    r"^(?:(?:iroko|oye|a ver|por favor) )*y "
+    rf"(?:que dice (?:(?:el|la) (?:{_TYPES})|ahi|eso)|que mas dice) "
+    r"(?:sobre|acerca del|acerca de) (?P<query>.+?)(?: (?:iroko|por favor))*$"
+)
+
+
+def _followup_cue(normalized: str, message: str) -> DocumentCue | None:
+    """The cue of a follow-up question that names no document, or None."""
+    match = _FOLLOWUP.match(normalized)
+    if match is None or not content_words(match["query"]):
+        return None
+    return DocumentCue(
+        strength=CueStrength.WEAK,
+        named=(),
+        query=match["query"],
+        specific=specific_words(message),
+        followup=True,
+    )
+
+
+def asks_a_question(message: str) -> bool:
+    """Whether *message* has an interrogative form: a question mark, or an opening question word.
+
+    Args:
+        message: Raw transcript or chat text in Spanish.
+    """
+    return states_a_request(normalize_spanish(message), marked=has_question_mark(message))
+
+
 def classify_document_cue(message: str) -> DocumentCue | None:
     """Return the document question *message* asks, or ``None`` when it asks none.
 
@@ -343,7 +380,10 @@ def classify_document_cue(message: str) -> DocumentCue | None:
         (alone, with «míos» / «guardados» / «de mí») is the strong listing cue.
     """
     normalized = normalize_spanish(message)
-    if closed := _listing_cue(normalized) or _outline_cue(normalized):
+    closed = (
+        _listing_cue(normalized) or _outline_cue(normalized) or _followup_cue(normalized, message)
+    )
+    if closed:
         return closed
     for pattern in _ALL_SOURCES:
         if match := pattern.search(normalized):

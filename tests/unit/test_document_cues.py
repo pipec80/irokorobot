@@ -509,3 +509,60 @@ def test_the_listing_question_has_its_other_usual_openings(message: str) -> None
     cue = classify_document_cue(message)
     assert cue is not None
     assert cue.listing
+
+
+# --- the follow-up: no document named, the slot's document read (Plan 0093 Task 13, D-27) ---------
+
+
+@pytest.mark.parametrize(
+    "message, query",
+    [
+        ("¿Y qué dice el informe sobre la dosis?", "la dosis"),
+        ("¿Y qué dice la receta acerca de la dosis?", "la dosis"),
+        ("¿Y qué dice ahí sobre el horario?", "el horario"),
+        ("Y qué dice eso sobre el horario", "el horario"),
+        ("Oye Iroko, ¿y qué más dice sobre la dosis?", "la dosis"),
+        ("¿Y qué más dice acerca del horario, por favor?", "horario"),
+    ],
+)
+def test_the_three_follow_up_forms_are_weak_cues_that_name_no_document(
+    message: str, query: str
+) -> None:
+    cue = classify_document_cue(message)
+
+    assert cue is not None
+    assert (cue.followup, cue.strength, cue.named, cue.query) == (
+        True,
+        CueStrength.WEAK,
+        (),
+        query,
+    )
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "¿Qué dice el informe sobre la dosis?",  # no leading «y»: not a follow-up form
+        "¿Y sobre la dosis?",  # the bare form is D-27 (b), not built
+        "¿Y qué dice sobre la dosis?",
+        "¿Y qué dice el informe canario sobre la dosis?",  # a name: an ordinary named cue
+        "¿Y qué dice el informe?",  # nothing to look for
+        "¿Y qué más dice sobre eso?",
+        "Y qué dice la gente sobre la dosis",
+        "Mi vecino dijo y qué dice ahí sobre la dosis de ayer en la feria",
+    ],
+)
+def test_other_sentences_are_no_follow_up(message: str) -> None:
+    cue = classify_document_cue(message)
+
+    assert cue is None or not cue.followup
+
+
+def test_a_follow_up_resolves_to_the_document_need_only_with_documents_on() -> None:
+    message = "¿Y qué dice el informe sobre la dosis?"
+
+    on = resolve_information_need(message, documents=True)
+    off = resolve_information_need(message)
+
+    assert on.need is InformationNeed.DOCUMENT
+    assert off.need is InformationNeed.GENERIC_CONVERSATION

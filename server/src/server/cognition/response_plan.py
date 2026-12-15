@@ -257,12 +257,16 @@ class DocumentReply:
         found: ``True`` when *text* was worded from found sections.
         scope_found: ``False`` when the cue named a document the owner has none of: a weak cue
             then converses.
+        source_id: The one document the answer came from, when it came from exactly one (the
+            route keeps it for «¿y qué dice el informe sobre …?», Plan 0093 D-27); an id, never a
+            text.
     """
 
     text: str | None = field(repr=False)
     denied: bool = False
     found: bool = False
     scope_found: bool = True
+    source_id: int | None = None
 
 
 @dataclass(frozen=True)
