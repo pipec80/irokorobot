@@ -398,6 +398,7 @@ async def test_the_child_runs_below_normal_priority_on_windows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The class of the real interpreter that reads (the venv's launcher passes it on)."""
+    assert sys.platform == "win32"  # the type checkers then know the Win32 names
     _fake_range_child(
         monkeypatch,
         "import ctypes\n"

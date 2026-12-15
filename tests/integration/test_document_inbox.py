@@ -761,6 +761,7 @@ _WINDOWS_ONLY = pytest.mark.skipif(sys.platform != "win32", reason="Windows file
 
 def _hold(path: Path, access: int) -> int:
     """Open *path* as a tool that allows rename and delete does, and keep the handle."""
+    assert sys.platform == "win32"  # the type checkers then know the Win32 names
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateFileW.restype = wintypes.HANDLE
     kernel32.CreateFileW.argtypes = [
@@ -780,6 +781,7 @@ def _hold(path: Path, access: int) -> int:
 
 
 def _release(handle: int) -> None:
+    assert sys.platform == "win32"
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle(handle)
