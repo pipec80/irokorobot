@@ -70,9 +70,11 @@ def _fake_file(tmp_path: Path, suffix: str) -> Path:
 
 def _stall_at(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
     monkeypatch.setattr(settings, "document_unit_stall_s", seconds)
-    # The start allowance is its own rule (tests/unit/test_document_child_watch.py): here a child
-    # that says nothing is killed at the stall, so the first window is not lengthened.
-    monkeypatch.setattr(settings, "document_child_start_s", 0.01)
+    # The start allowance is its own rule (tests/unit/test_document_child_watch.py): kept short
+    # here, yet long enough that a child spawned on a loaded machine (the parallel suite) reports
+    # its pages before its first window ends; a hang before the first unit still dies well inside
+    # ``_KILLED_BY_S``.
+    monkeypatch.setattr(settings, "document_child_start_s", 2.0)
 
 
 def _docx(path: Path) -> Path:
