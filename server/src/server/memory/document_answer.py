@@ -37,6 +37,11 @@ from server.cognition.response_plan import (
     DOCUMENT_CHECK_ORIGINAL,
     DOCUMENT_DATE,
     DOCUMENT_DOUBTFUL,
+    DOCUMENT_LISTING,
+    DOCUMENT_LISTING_MANY,
+    DOCUMENT_LISTING_MORE,
+    DOCUMENT_LISTING_NONE,
+    DOCUMENT_LISTING_ONE,
     DOCUMENT_NO_SENTENCE,
     DOCUMENT_OTHER_PART,
     DOCUMENT_OUTLINE,
@@ -63,6 +68,7 @@ if TYPE_CHECKING:
 
     from server.memory.document_language import Language
     from server.memory.document_store import (
+        DocumentListing,
         DocumentOutline,
         DocumentSearch,
         DocumentSection,
@@ -71,11 +77,13 @@ if TYPE_CHECKING:
 
 __all__ = [
     "EXCEPTION_MAX_CHARS",
+    "LISTING_MAX_TITLES",
     "MAX_ANSWER_CHARS",
     "body_sentences",
     "cap_answer",
     "gives_an_order",
     "word_document",
+    "word_listing",
     "word_outline",
 ]
 
@@ -741,3 +749,46 @@ def word_outline(outline: DocumentOutline) -> str:
         return NOT_IN_DOCUMENTS
     sentence = _outline_sentence(title, chosen, more=len(chosen) < len(topics))
     return NOT_IN_DOCUMENTS if _outline_refused(title, chosen, sentence) else sentence
+
+
+# «¿Qué documentos tienes?» (Plan 0093 D-26) is answered with no model: the count of the documents
+# the speaker may hear and the newest titles, «; » between them (a title may hold a comma). A title
+# that gives an order or holds a code is counted and not said; titles that give an order or hold a
+# code only read together (by a space, by a line break) are none of them said. The count never
+# includes a level the speaker may not hear, so nothing tells that one exists.
+#: How many titles at most are read and said.
+LISTING_MAX_TITLES: Final = 5
+_LISTING_JOIN: Final = "; "
+
+
+def _sayable(titles: Sequence[str]) -> list[str]:
+    """The shortened titles that give no order and hold no code, alone or read together."""
+    said = [
+        short
+        for title in titles
+        if not (flags_secret(short := _shorten(title, _MAX_TITLE_CHARS)) or gives_an_order(short))
+    ]
+    return [] if flags_secret_joined(said) or _order_joined(said) else said
+
+
+def word_listing(listing: DocumentListing) -> str:
+    """The spoken list of the documents a speaker holds: the count and the newest titles.
+
+    Args:
+        listing: The readable count and the newest titles, newest first.
+
+    Returns:
+        «Tienes N documentos: A; B; y M más; pregúntame por un nombre o un tema.» (singular for
+        one; no «y M más» when every document is named; no titles when none may be said), or the
+        fixed phrase of no readable document.
+    """
+    if listing.count == 0:
+        return DOCUMENT_LISTING_NONE
+    said = _sayable(listing.titles[:LISTING_MAX_TITLES])
+    more = listing.count - len(said)
+    spoken = [*said, DOCUMENT_LISTING_MORE.format(more=more)] if said and more else said
+    return DOCUMENT_LISTING.format(
+        count=listing.count,
+        noun=DOCUMENT_LISTING_ONE if listing.count == 1 else DOCUMENT_LISTING_MANY,
+        titles=f": {_LISTING_JOIN.join(spoken)}" if said else "",
+    )

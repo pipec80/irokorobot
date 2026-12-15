@@ -169,6 +169,8 @@ class DocumentCue:
             document's words left out.
         outline: ``True`` for «¿qué temas trae el {tipo} de {nombre}?»: the answer is the
             document's outline, not a quoted sentence.
+        listing: ``True`` for «¿qué documentos tienes?»: the answer is the count and the first
+            titles of the owner's documents (Plan 0093 D-26); no name, no query.
     """
 
     strength: CueStrength
@@ -179,6 +181,7 @@ class DocumentCue:
     named_number: int | None = None
     named_date: NamedDate | None = None
     picked: frozenset[str] = frozenset()
+    listing: bool = False
 
 
 @dataclass(frozen=True)
@@ -309,6 +312,23 @@ def _outline_cue(normalized: str) -> DocumentCue | None:
     )
 
 
+# «¿Qué documentos tienes?» (Plan 0093 D-26): the whole message, with the usual fillers around it
+# and an optional «míos» / «guardados» / «de mí» on either side of the verb.
+_LISTING_OWN: Final = r"(?: (?:mios|guardados|de mi))*"
+_LISTING: Final = re.compile(
+    r"^(?:(?:iroko|oye|a ver|por favor) )*"
+    rf"(?:dime )?(?:que|cuantos) (?:documentos|papeles){_LISTING_OWN} (?:tienes|tengo){_LISTING_OWN}"
+    r"(?: (?:iroko|por favor))*$"
+)
+
+
+def _listing_cue(normalized: str) -> DocumentCue | None:
+    """The cue of «¿qué documentos tienes?», or None."""
+    if not _LISTING.match(normalized):
+        return None
+    return DocumentCue(strength=CueStrength.STRONG, named=(), query="", listing=True)
+
+
 def classify_document_cue(message: str) -> DocumentCue | None:
     """Return the document question *message* asks, or ``None`` when it asks none.
 
@@ -319,11 +339,12 @@ def classify_document_cue(message: str) -> DocumentCue | None:
         The cue; ``None`` for no cue, or a cue with nothing to look for. «Según mis documentos,
         ¿qué dice el manual del horno sobre …?» still names its document («manual horno»).
         «¿Qué temas trae el manual de la lavadora?» (and «¿de qué trata …?», «¿qué contiene …?»)
-        is the outline cue: ``outline`` is set and there is no query.
+        is the outline cue: ``outline`` is set and there is no query. «¿Qué documentos tienes?»
+        (alone, with «míos» / «guardados» / «de mí») is the strong listing cue.
     """
     normalized = normalize_spanish(message)
-    if outline := _outline_cue(normalized):
-        return outline
+    if closed := _listing_cue(normalized) or _outline_cue(normalized):
+        return closed
     for pattern in _ALL_SOURCES:
         if match := pattern.search(normalized):
             query = match.group("query")

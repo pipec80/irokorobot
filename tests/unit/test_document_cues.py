@@ -445,3 +445,67 @@ def test_the_other_ways_of_saying_a_date_pick_too(said: str, expected: NamedDate
 
 def test_a_sentence_about_a_letter_is_no_name_without_de() -> None:
     assert classify_document_cue("¿Qué dice mi carta que llegó ayer sobre el seguro?") is None
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "¿Qué documentos tienes?",
+        "¿Qué documentos tengo?",
+        "¿Qué papeles míos tienes?",
+        "¿Qué papeles tengo guardados?",
+        "Iroko, ¿qué documentos tienes guardados de mí?",
+        "Oye, a ver, ¿qué documentos míos tienes, por favor?",
+        "Qué documentos tienes",
+    ],
+)
+def test_the_listing_question_is_a_strong_closed_cue(message: str) -> None:
+    cue = classify_document_cue(message)
+
+    assert cue == DocumentCue(strength=CueStrength.STRONG, named=(), query="", listing=True)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "¿Qué documentos tengo que llevar al banco?",
+        "¿Qué documentos tienes sobre el filtro?",
+        "¿Qué documentos necesito para el pasaporte?",
+        "Dime qué documentos tienes y qué dicen",
+        "¿Qué documentos tienes en la lavadora?",
+    ],
+)
+def test_a_longer_sentence_is_not_the_listing_cue(message: str) -> None:
+    cue = classify_document_cue(message)
+
+    assert cue is None or not cue.listing
+
+
+def test_no_earlier_rule_takes_the_listing_question() -> None:
+    """The listing question reaches the document rule even with every other rule on."""
+    for message in (
+        "¿Qué documentos tienes?",
+        "¿Qué documentos tengo?",
+        "¿Qué papeles míos tienes?",
+    ):
+        resolution = resolve_information_need(
+            message,
+            recall=True,
+            sensitive=True,
+            secrets=True,
+            alta=True,
+            occurred=True,
+            changes=True,
+            documents=True,
+            reading=True,
+        )
+
+        assert resolution.need is InformationNeed.DOCUMENT
+        assert resolution.rule_id == "document.strong.v1"
+
+
+@pytest.mark.parametrize("message", ["Dime qué documentos tienes.", "¿Cuántos documentos tienes?"])
+def test_the_listing_question_has_its_other_usual_openings(message: str) -> None:
+    cue = classify_document_cue(message)
+    assert cue is not None
+    assert cue.listing

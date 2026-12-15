@@ -230,6 +230,13 @@ DOCUMENT_OUTLINE: Final = "Estos son los temas de {title}: {topics}"
 DOCUMENT_OUTLINE_MORE: Final = "y más"
 DOCUMENT_OUTLINE_AND: Final = "y"
 DOCUMENT_OUTLINE_PAGE: Final = "{line} (página {number})"
+#: «¿Qué documentos tienes?» (Plan 0093 D-26): «Tienes 7 documentos: A; B; y 2 más; pregúntame por
+#: un nombre o un tema.» ``{titles}`` is empty or «: A; B»; the fixed phrase when none is readable.
+DOCUMENT_LISTING: Final = "Tienes {count} {noun}{titles}; pregúntame por un nombre o un tema."
+DOCUMENT_LISTING_ONE: Final = "documento"
+DOCUMENT_LISTING_MANY: Final = "documentos"
+DOCUMENT_LISTING_MORE: Final = "y {more} más"
+DOCUMENT_LISTING_NONE: Final = "No tengo documentos tuyos para contarte."
 #: The doubtful reading (ADR 0043 decision 5), a sentence of its own after the answer.
 DOCUMENT_DOUBTFUL: Final = "Esa parte la leí con dificultad; revisa el original{page}."
 #: Spoken when the alta loaded no relative of the kind asked about (ADR 0028 decision 9).

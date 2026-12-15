@@ -6,15 +6,24 @@ Canary rows only.
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
+from uuid import uuid4
 
+import httpx
 import pytest
+from server.cognition.authorization import evaluate_authorization
+from server.cognition.document_cues import classify_document_cue
+from server.cognition.identity_fusion import FusionReason
 from server.memory import document_store
 from server.memory.declarative import upsert_entity
+from server.memory.document_access import document_reply
 from server.memory.document_store import DocumentLevel, NewSection, NewSource
 from server.settings import settings
 
 from server import db
+from tests.unit.test_recall_access import _OWNER, _actor
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -109,6 +118,54 @@ async def test_readable_titles_follow_the_owner_and_the_levels(owners: tuple[int
     assert sorted((t.source_id, t.title) for t in both) == sorted(
         [(normal, "Manual canario"), (sensitive, "Guia canaria")]
     )
+
+
+async def _load_at(
+    owner: int, title: str, loaded_at: str, *, level: DocumentLevel, sha: str
+) -> int:
+    source = replace(_new(owner, title, level=level, sha=sha), loaded_at=loaded_at)
+    async with db.transaction() as conn:
+        return await document_store.insert_source(
+            conn, source=source, sections=[NewSection(position=0, heading="", body="zzcuerpo")]
+        )
+
+
+async def test_recent_titles_count_and_name_the_newest_first(owners: tuple[int, int]) -> None:
+    owner, other = owners
+    await _load_at(
+        owner, "Primero canario", "2026-11-01T10:00:00.000000+00:00", level="normal", sha="a"
+    )
+    await _load_at(
+        owner, "Tercero canario", "2026-11-03T10:00:00.000000+00:00", level="normal", sha="b"
+    )
+    await _load_at(
+        owner, "Cuarto canario", "2026-11-03T10:00:00.000000+00:00", level="normal", sha="c"
+    )
+    await _load_at(
+        owner, "Secreto canario", "2026-11-09T10:00:00.000000+00:00", level="sensitive", sha="d"
+    )
+    await _load_at(
+        other, "Ajeno canario", "2026-11-10T10:00:00.000000+00:00", level="normal", sha="e"
+    )
+
+    normal = await document_store.recent_titles(owner_entity_id=owner, levels=_NORMAL, limit=2)
+    both = await document_store.recent_titles(owner_entity_id=owner, levels=_BOTH, limit=10)
+
+    # The same instant ties on the id, newest id first; the count ignores the limit.
+    assert (normal.count, normal.titles) == (3, ("Cuarto canario", "Tercero canario"))
+    assert (both.count, both.titles) == (
+        4,
+        ("Secreto canario", "Cuarto canario", "Tercero canario", "Primero canario"),
+    )
+    assert "canario" not in repr(both)
+
+
+async def test_recent_titles_of_nobody_are_empty(owners: tuple[int, int]) -> None:
+    owner, _ = owners
+
+    empty = await document_store.recent_titles(owner_entity_id=owner, levels=_BOTH, limit=5)
+
+    assert (empty.count, empty.titles) == (0, ())
 
 
 async def test_word_hits_filter_by_owner_level_and_source(owners: tuple[int, int]) -> None:
@@ -320,3 +377,26 @@ async def test_the_bodies_of_an_owner_are_read_at_the_query_and_no_other_row_is_
 
     assert bodies == {mine: ["uno", "dos"]}
     assert fetched == [2]  # the other owner's five rows never left the database
+
+
+async def test_the_listing_question_reads_the_real_store(owners: tuple[int, int]) -> None:
+    """``document_reply`` with its own read (no double): the call shape is the store's."""
+    for number in range(_OWNER):  # entity ids up to the test actor's person id
+        await upsert_entity(name=f"Canary {number}", type="person")
+    await _load_at(_OWNER, "Informe canario", _NOW, level="normal", sha="f")
+    cue = classify_document_cue("¿Qué documentos tienes?")
+    assert cue is not None
+    async with httpx.AsyncClient() as client:
+        reply = await document_reply(
+            _actor(),
+            cue,
+            question="¿Qué documentos tienes?",
+            faces=FusionReason.FACE_ONLY,
+            correlation_id=uuid4(),
+            now=datetime(2026, 11, 24, 10, tzinfo=UTC),
+            client=client,
+            policy=evaluate_authorization,
+            audit=AsyncMock(),
+        )
+    assert reply.found
+    assert reply.text == "Tienes 1 documento: Informe canario; pregúntame por un nombre o un tema."

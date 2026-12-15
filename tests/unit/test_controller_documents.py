@@ -139,3 +139,43 @@ async def test_without_the_answerer_a_document_question_is_conversation() -> Non
     plan = await _controller(None, _actor(7), legacy=legacy).handle(_event(_WEAK))
 
     assert plan.response == "Respuesta normal."
+
+
+_LISTING = "¿Qué documentos tienes?"
+_LISTED = "Tienes 2 documentos: Informe canario; Carta canaria; pregúntame por un nombre o un tema."
+
+
+async def test_the_listing_question_is_a_document_plan_and_no_model_speaks() -> None:
+    """Plan 0093 D-26: the listing cue reaches the answerer as a strong listing cue; the answer is
+    spoken as it is and the legacy (model) turn is never asked."""
+    legacy = _legacy()
+    answerer = _reply(text=_LISTED, found=True)
+
+    plan = await _controller(answerer, _actor(7), legacy=legacy).handle(_event(_LISTING))
+
+    assert (plan.need, plan.status, plan.response) == (
+        InformationNeed.DOCUMENT,
+        KnowledgeStatus.KNOWN,
+        _LISTED,
+    )
+    legacy.assert_not_awaited()
+    assert answerer.await_args is not None
+    _, cue, _ = answerer.await_args.args
+    assert (cue.strength, cue.listing) == (CueStrength.STRONG, True)
+
+
+@pytest.mark.parametrize(
+    "actor", [_actor(None), _actor(9, role=HouseholdRole.GUEST)], ids=["no face", "visitor"]
+)
+async def test_nobody_identified_hears_the_generic_denial_for_the_listing(
+    actor: ActivePersonContext,
+) -> None:
+    legacy = _legacy()
+    answerer = _reply(text=None, denied=True)
+
+    plan = await _controller(answerer, actor, legacy=legacy).handle(_event(_LISTING))
+
+    assert plan.response == _REFUSAL
+    legacy.assert_not_awaited()
+    if actor.person_id is None:
+        answerer.assert_not_awaited()

@@ -42,6 +42,7 @@ __all__ = [
     "DocumentHit",
     "DocumentIndexHealth",
     "DocumentLevel",
+    "DocumentListing",
     "DocumentOutline",
     "DocumentSearch",
     "DocumentSection",
@@ -64,6 +65,7 @@ __all__ = [
     "outline_entries",
     "projection_counts",
     "readable_titles",
+    "recent_titles",
     "section_bodies_of",
     "section_contexts",
     "section_distances_of",
@@ -228,6 +230,19 @@ class ReadableTitle:
     source_id: int
     title: str = field(repr=False)
     document_date: date | None = None
+
+
+@dataclass(frozen=True)
+class DocumentListing:
+    """What «¿qué documentos tienes?» reads: how many readable documents, the newest titles.
+
+    Attributes:
+        count: Every document the reader may hear (the titles below are only the newest).
+        titles: The newest titles first; hidden from ``repr``.
+    """
+
+    count: int
+    titles: tuple[str, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -453,6 +468,33 @@ async def readable_titles(
         )
         for row in rows
     ]
+
+
+async def recent_titles(
+    *, owner_entity_id: int, levels: frozenset[DocumentLevel], limit: int
+) -> DocumentListing:
+    """Return how many documents the owner holds at *levels* and the newest *limit* titles.
+
+    «¿Qué documentos tienes?» (Plan 0093 D-26): newest is the later ``loaded_at``, then the
+    higher id. A level not in *levels* is neither counted nor named.
+    """
+    if not levels:
+        return DocumentListing(count=0)
+    level_marks, level_params = _marks("level", sorted(levels))
+    where = f"owner_entity_id = :owner AND level IN ({level_marks})"
+    params = {"owner": owner_entity_id, **level_params}
+    conn = db.get_conn()
+    cursor = await conn.execute(f"SELECT COUNT(*) FROM document_sources WHERE {where}", params)  # noqa: S608
+    count = int((await cursor.fetchone() or (0,))[0])
+    await cursor.close()
+    cursor = await conn.execute(
+        f"SELECT title FROM document_sources WHERE {where} "  # noqa: S608
+        "ORDER BY loaded_at DESC, id DESC LIMIT :limit",
+        {**params, "limit": limit},
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return DocumentListing(count=count, titles=tuple(str(row[0]) for row in rows))
 
 
 def _scope(
