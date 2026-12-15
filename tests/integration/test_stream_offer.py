@@ -361,7 +361,9 @@ async def test_committing_the_offer_never_counts_as_model_time(
     llm_ms = done["llm_ms"]
     assert isinstance(total_ms, int)
     assert isinstance(llm_ms, int)
-    assert total_ms >= 500  # the commit really ran inside the measured turn
+    # The commit really ran inside the measured turn: a half-second sleep, less the granularity of
+    # the Windows timer (it has measured 498 ms).
+    assert total_ms >= 480
     assert llm_ms < 100
 
 

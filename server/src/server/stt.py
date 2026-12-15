@@ -5,7 +5,7 @@ Audio contract: WAV · 16000 Hz · mono · int16.
 
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 import importlib.util
 import io
@@ -534,6 +534,26 @@ def _whisper_transcript(audio: bytes, hotwords: str | None) -> Transcript:
         raise TranscriptionError("Whisper inference failed") from exc
 
 
+def recording_window_text(model: WhisperModel, wav: bytes) -> str:
+    """Decode one window of a recording: the one decode of ``docs add`` and of the queue.
+
+    The same options as a conversation turn, except that no initial prompt is given (it describes
+    a conversation with the robot, which a recording is not, and on music or noise Whisper returns
+    it as speech) and no hotwords. Blocking: run it in a thread or in the child process.
+
+    Args:
+        model: A loaded Whisper model.
+        wav: One window as WAV bytes — 16 kHz, mono, int16.
+
+    Returns:
+        The window's text, stripped; ``""`` when Whisper heard nothing or wrote a known
+        hallucination.
+    """
+    options = replace(decode_options(settings), initial_prompt=None)
+    text = run_whisper(model, wav, options, None).text.strip()
+    return "" if not text or is_known_hallucination(text) else text
+
+
 def preload() -> None:
     """Load Whisper model into memory.
 
@@ -570,3 +590,33 @@ async def transcribe(audio: bytes, *, extra_hotwords: list[str] | None = None) -
     """
     hotwords = _merge_hotwords(settings.whisper_hotwords, extra_hotwords)
     return await run_in_executor_with_context(_executor, partial(_transcribe_sync, audio, hotwords))
+
+
+def _window_text_sync(wav: bytes) -> str:
+    """Decode one recording window with the loaded model (blocking; the executor's thread).
+
+    Args:
+        wav: One window as WAV bytes — 16 kHz, mono, int16 — at most a minute long.
+
+    Returns:
+        The text heard, ``""`` when nothing was (see ``recording_window_text``).
+    """
+    return recording_window_text(_get_model(), wav)
+
+
+async def transcribe_recording_window(wav: bytes) -> str:
+    """Transcribe one window of a queued recording on this module's bounded executor.
+
+    The document queue's transcriber (the lifespan injects it; the queue never imports this
+    module). It shares the executor, and so the model, with live speech.
+
+    Args:
+        wav: One window as WAV bytes — 16 kHz, mono, int16.
+
+    Returns:
+        The window's text; ``""`` when Whisper heard nothing or a known hallucination.
+
+    Raises:
+        Exception: Whatever Whisper raises (a failure of the machine, not of the recording).
+    """
+    return await run_in_executor_with_context(_executor, partial(_window_text_sync, wav))

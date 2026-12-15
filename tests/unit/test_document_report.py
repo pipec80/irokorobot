@@ -20,9 +20,14 @@ from server.memory.document_extract import (
 from server.memory.document_gate import EMPTY, NO_TEXT, NO_TEXT_IN_IMAGE
 from server.memory.document_report import (
     HOLDS_A_CODE,
+    NEAR_DUPLICATE_AT,
     IngestionReport,
+    NearDuplicate,
+    closest_source,
+    near_duplicate_line,
     prepare_document,
     report_lines,
+    shingles,
 )
 
 pytestmark = pytest.mark.unit
@@ -497,3 +502,142 @@ def test_the_report_never_carries_a_text() -> None:
 
     assert "zzsecreto" not in shown
     assert "DE89" not in shown
+
+
+# --- the near-duplicate line (Plan 0093 Task 7, D-33) --------------------------------------------
+
+_VOCABULARY = [
+    "alfa",
+    "beta",
+    "gamma",
+    "delta",
+    "epsilon",
+    "zeta",
+    "eta",
+    "theta",
+    "iota",
+    "kappa",
+    "lambda",
+    "sigma",
+    "omicron",
+    "tau",
+    "upsilon",
+    "phi",
+    "chi",
+    "psi",
+    "omega",
+    "nu",
+    "xi",
+    "rho",
+    "pi",
+    "mu",
+    "canario",
+    "hilo",
+    "cobre",
+    "sauce",
+    "roble",
+    "pino",
+    "nube",
+    "lago",
+    "cima",
+    "valle",
+    "isla",
+    "duna",
+    "bahia",
+    "cabo",
+    "faro",
+    "muelle",
+    "puente",
+    "torre",
+    "arco",
+    "domo",
+    "patio",
+    "jardin",
+    "huerto",
+    "prado",
+    "monte",
+]
+
+
+def _canary_text(seed: int, sentences: int) -> str:
+    """Invented prose: ``sentences`` sentences of six words, fixed by ``seed``."""
+    words = _VOCABULARY
+    return " ".join(
+        "El "
+        + " ".join(words[(seed * 31 + n * 17 + k * 5) % len(words)] for k in range(6))
+        + f" informe{n}."
+        for n in range(sentences)
+    )
+
+
+def test_an_identical_text_is_a_full_match_and_names_only_the_source() -> None:
+    text = _canary_text(1, 40)
+    stored = {7: shingles((text,))}
+
+    found = closest_source(shingles((text,)), stored)
+
+    assert found == NearDuplicate(source_id=7, percent=100)
+    assert near_duplicate_line(found) == "Texto casi igual al de [7]: 100 % coincide."
+
+
+def test_a_text_edited_in_a_few_places_is_a_near_duplicate() -> None:
+    text = _canary_text(1, 40)
+    edited = text.replace("informe5.", "informe5 corregido.").replace("informe20.", "nueva linea.")
+
+    found = closest_source(shingles((edited,)), {3: shingles((text,))})
+
+    assert found is not None
+    assert found.source_id == 3
+    assert found.percent >= round(NEAR_DUPLICATE_AT * 100)
+
+
+def test_two_documents_of_one_template_with_other_findings_are_not_near_duplicates() -> None:
+    template = _canary_text(1, 20)
+    one = template + " " + _canary_text(2, 20)
+    other = template + " " + _canary_text(3, 20)
+
+    assert closest_source(shingles((one,)), {1: shingles((other,))}) is None
+
+
+def test_unrelated_texts_and_texts_too_short_to_compare_are_not_near_duplicates() -> None:
+    assert (
+        closest_source(shingles((_canary_text(1, 30),)), {1: shingles((_canary_text(9, 30),))})
+        is None
+    )
+    short = shingles(("tres palabras sueltas",))
+    assert short == frozenset()
+    assert closest_source(short, {1: short}) is None
+
+
+def test_the_closest_of_several_stored_sources_is_named() -> None:
+    text = _canary_text(1, 40)
+    stored = {
+        1: shingles((_canary_text(5, 40),)),
+        2: shingles((text.replace("informe3.", "otra."),)),
+        3: shingles((_canary_text(6, 40),)),
+    }
+
+    found = closest_source(shingles((text,)), stored)
+
+    assert found is not None
+    assert found.source_id == 2
+
+
+def test_case_punctuation_and_page_breaks_do_not_hide_a_near_duplicate() -> None:
+    text = _canary_text(1, 40)
+    pages = (text[: len(text) // 2].upper(), text[len(text) // 2 :].replace(".", " ;"))
+
+    found = closest_source(shingles(pages), {4: shingles((text,))})
+
+    assert found is not None
+    assert found.percent >= 90
+
+
+def test_the_line_for_no_match_says_so_and_a_match_never_shows_a_text() -> None:
+    assert near_duplicate_line(None) == "No se parece a ningún documento guardado."
+    assert "informe" not in near_duplicate_line(NearDuplicate(source_id=4, percent=93))
+
+
+def test_the_report_lines_can_leave_out_the_time_of_the_cut() -> None:
+    assert any(line.startswith("Lectura: ") for line in report_lines(_BASE))
+    assert not any(line.startswith("Lectura: ") for line in report_lines(_BASE, with_time=False))

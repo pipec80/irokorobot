@@ -1,14 +1,18 @@
 # 0093 — The document loading queue: drop a file, read it when idle or at night, review it, ask about it
 
-> **Status:** **`Ready`** (2026-12-08). Written the same day; Pipec answered decisions D-21 to
+> **Status:** **Completed** (closed 2026-12-15): accepted by Pipec on real hardware with his cut
+> (steps 5 to 8 and the restart midway were not run there) and six deviations;
+> [record](../../evals/0093-document-queue-acceptance.md),
+> [measurements](../../evals/0093-document-queue-measurements.md). Was `Ready` on 2026-12-08,
+> written the same day; Pipec answered decisions D-21 to
 > D-31 with every recommended option («Acepto todas»), then added D-32 and D-33 (a batch reviewed
 > at once, the names of copies and versions) and kept the inbox at two folders. Decisions D-1 to
 > D-20 of ADR 0043's design
-> draft were answered on 2026-11-30 and are not reopened. To be executed on
+> draft were answered on 2026-11-30 and are not reopened. Executed on
 > `feat/0093-document-loading-queue`, one PR.
 >
 > **Source:** [ADR 0043](../../adr/0043-the-document-memory-reading-guards-answers-and-the-loading-queue.md)
-> decisions 8 and 9 (`Proposed`; this plan delivers them), its design draft of 2026-11-30
+> decisions 8 and 9 (`Accepted` when this plan closed; it delivers them), its design draft of 2026-11-30
 > (workstreams W4 and W5 and its findings register), and the hand-offs of Plan 0092's hardware
 > session ([record](../../evals/0092-document-quality-acceptance.md), step 3 and the cut of step 4).
 > Second half of row **9d** of the
@@ -627,29 +631,40 @@ source is deleted.
 Pipec at the laptop, one step per message; Claude runs the backup and reads the logs; his files
 stay out of the repository; the record holds outcomes only.
 
-1. A proven backup of the real database; the server started with `DOCUMENT_QUEUE_ENABLED=true`
-   (migration 026 applied).
-2. While Pipec talks to the robot, a short typed PDF of his dropped in `inbox/normal/`: read
-   between turns, no turn slower than the measured bound; `docs pending`, `docs review` (title
-   from the file name, the date suggested), stored; asked by voice: quoted with its date and page.
-3. A long scan dropped in `inbox/sensitive/`: part read with `--now` during the day, a server
-   restart midway (resumes at the first missing page), the rest in the night window; reviewed the
-   next morning; stored; asked by voice.
-4. A voice note dropped in `inbox/normal/`: transcribed at night by the server's Whisper; stored.
-5. The documents stored before Plan 0092 that Pipec still has, dropped again: recognised as
-   re-reads, reviewed with `--rereads`, stored with pages; one asked by voice names its page.
-6. Three documents with alike titles: one picked by its number, one by its date, one by neither
-   (the answer says which); «¿qué documentos tienes?» alone and with a second face; a follow-up
-   that names no document; a held title asked with no cue.
-7. The first turn after a start with the diary's backlog: its time against the 143 s of the 0092
-   sitting.
-8. A batch: several files of Pipec's fixed trial folder dropped at once, among them a copy with
-   «(1)» and the same content (refused as a duplicate) and a «- copia» with a different content
-   (asked as a version: once *reemplazar*, once *guardar aparte*); `docs review --all` approves
-   the rest with one `SI`.
+- [x] **1.** A proven backup of the real database; the server started with
+  `DOCUMENT_QUEUE_ENABLED=true` (migration 026 applied). *Done, after a fix:* the real database had
+  already run 026, so the column added to it afterwards went to migration 027 (finding F-0).
+- [x] **2.** While Pipec talks to the robot, a short typed PDF of his dropped in `inbox/normal/`: read
+  between turns, no turn slower than the measured bound; `docs pending`, `docs review` (title
+  from the file name, the date suggested), stored; asked by voice: quoted with its date and page.
+  *Passed;* the text had no date to suggest, so the answer quotes title and page.
+- [x] **3.** A long scan dropped in `inbox/sensitive/`: part read with `--now` during the day, a
+  server restart midway (resumes at the first missing page), the rest in the night window; reviewed
+  the next morning; stored; asked by voice. *Changed with Pipec's agreement:* an 87-page manual
+  (light lane, then heavy, read in about 6 minutes with `--now`, stored) and a 10-page PDF with a bad
+  text layer; **the restart midway was not done** (the read finished first; covered by the tests).
+- [x] **4.** A voice note dropped in `inbox/normal/`: transcribed at night by the server's Whisper;
+  stored. *Passed as a re-read of a stored voice note, transcribed with `--now` in 22 s and approved
+  with `--rereads`.*
+- [ ] **5.** The documents stored before Plan 0092 that Pipec still has, dropped again: recognised as
+  re-reads, reviewed with `--rereads`, stored with pages; one asked by voice names its page. *Not run:
+  Pipec no longer has the originals (the re-read path was proven in step 4).*
+- [ ] **6.** Three documents with alike titles: one picked by its number, one by its date, one by
+  neither (the answer says which); «¿qué documentos tienes?» alone and with a second face; a
+  follow-up that names no document; a held title asked with no cue. *Not run (Pipec's cut); covered by
+  the tests.*
+- [ ] **7.** The first turn after a start with the diary's backlog: its time against the 143 s of
+  the 0092 sitting. *Not run live; measured offline: 15.5 s against 83.1 s without the gate
+  ([measurements](../../evals/0093-document-queue-measurements.md), section 9).*
+- [ ] **8.** A batch: several files of Pipec's fixed trial folder dropped at once, among them a copy
+  with «(1)» and the same content (refused as a duplicate) and a «- copia» with a different content
+  (asked as a version: once *reemplazar*, once *guardar aparte*); `docs review --all` approves the
+  rest with one `SI`. *Not run (Pipec's cut); covered by the tests.*
 
-Record in `docs/evals/0093-document-queue-acceptance.md`; ADR 0043 decisions 8 and 9 accepted
-(with deviations); the documents of Task 15's row updated; the plan to `completed/`.
+Record in `docs/evals/0093-document-queue-acceptance.md` (**done**); ADR 0043 decisions 8 and 9
+accepted with deviations (**done**); the documents of Task 15's row updated (**done**, except the
+operator manual, which the follow-ups of the record list; the Archify diagram is regenerated apart); the plan to
+`completed/` (**done**).
 
 ## Completion criteria
 
@@ -688,6 +703,8 @@ any change to the API, the robot or the camera reading.
 | A knowledge set per use case (every file about one illness for a carer, every comic for a fan) | Not a personal document: what it is, who reads it in the family profile, and the laptop's scale (67 minutes for 750 scanned pages; search measured at tens of thousands of sections) | Its own ADR after this plan |
 | A repeated header read by the OCR with small differences (0092 step 2) | A reading rule, measured on real scans | A later reading plan (R4, ADR 0043 decision 7) |
 | `DOUBTFUL_OCR_BELOW` recalibration on real scans (733 of 749 pages doubtful) | A reading threshold, not the queue | The same later reading plan |
+| A `sensitive` held title asked with no cue («¿qué dice la guía de cuidados del remedio?») still reaches the model: the text-only title hint compares only `normal` titles (commit aa2ee7ca), because it runs before anyone is identified and a match would be a timing signal to a stranger. A sensitive document is asked by its cue («mi guía …»). Pending fix: answer it without the model and without the timing signal (for example, judge the identity on every question while the owner holds a sensitive title, or make the work the same whether a title matches) | Pipec's ruling (2026-12-15): keep the timing protection now, the fix later; Task 15 step 6 uses a `normal` file | A later plan on the document voice paths |
+| What the hardware sitting found and 0093 did not build: findings F-1 to F-18 (a link-bearing PDF refused, a bad text layer, vectors 5 sections per tick, the cue list, a voice note stored as one section, and others) | Outside the queue's goal, or a product decision | Each with its owner in the [acceptance record](../../evals/0093-document-queue-acceptance.md) |
 
 ## Self-review (2026-12-08)
 

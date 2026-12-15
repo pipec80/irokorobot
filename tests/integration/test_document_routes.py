@@ -22,6 +22,7 @@ from server.memory import continuity, document_search, document_store
 from server.memory.biometric_consent import grant_face_consent
 from server.memory.conversation_consent import grant_conversation_consent
 from server.memory.deletion_register import Deletion, DeletionKind, forget
+from server.memory.document_followup import FOLLOWUP_SLOT
 from server.memory.document_store import NewSection, NewSource
 from server.personal_setup import PersonalSetupInput, PersonalSetupResult, apply_personal_setup
 from server.routers import transcribe as transcribe_module
@@ -67,6 +68,7 @@ async def household(
     monkeypatch.setattr(settings, "recall_enabled", True)
     monkeypatch.setattr(settings, "documents_enabled", True)
     continuity.reset()
+    FOLLOWUP_SLOT.reset()
     db._conn = None
     await db.open_db()
     await db.run_migrations()
@@ -90,6 +92,7 @@ async def household(
             conn, source=source, sections=[NewSection(0, "Repuestos", _CANARY)]
         )
     yield result, source_id
+    FOLLOWUP_SLOT.reset()
     continuity.reset()
     await db.close_db()
     db._conn = None
@@ -296,3 +299,172 @@ async def test_alone_the_owner_hears_the_sensitive_document(
         response = await client.post(route, files=_files())
 
     assert "qqsensibleqq" in _spoken(response, route)
+
+
+# --- the follow-up and the held title (Plan 0093 Task 13, D-27, D-28), on both voice routes ------
+
+_FOLLOWUP = "¿Y qué dice el manual sobre el repuesto ZZK41?"
+_HELD = "¿Qué dice la lavadora sobre el repuesto ZZK41?"
+_QUOTED = f"Según Manual de la lavadora: {_CANARY}"
+
+
+@pytest.mark.parametrize(
+    "memory_enabled, documents_enabled, expected",
+    [(True, False, False), (False, True, False), (True, True, True)],
+    ids=["documents-off", "memory-off", "both-on"],
+)
+def test_the_held_title_finder_is_none_unless_both_switches_are_on(
+    monkeypatch: pytest.MonkeyPatch, memory_enabled: bool, documents_enabled: bool, expected: bool
+) -> None:
+    monkeypatch.setattr(settings, "memory_enabled", memory_enabled)
+    monkeypatch.setattr(settings, "documents_enabled", documents_enabled)
+
+    finder = transcribe_module._held_title_finder(AsyncMock())
+
+    assert (finder is not None) is expected
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+async def test_a_follow_up_reads_the_same_document_through_the_whole_order(
+    household: tuple[PersonalSetupResult, int], monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    _see_the_owner(monkeypatch)
+    _hear(monkeypatch, _ASK, _FOLLOWUP)
+    prompts = _models(monkeypatch)
+
+    async with _client() as client:
+        first = await client.post(route, files=_files())
+        second = await client.post(route, files=_files())
+
+    assert (_spoken(first, route), _spoken(second, route)) == (_QUOTED, _QUOTED)
+    assert prompts == []  # no model, ever
+    assert await _count(_DOCUMENT_AUDIT) == 2  # the follow-up has its own audit row
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+async def test_a_follow_up_with_no_slot_is_today_s_path(
+    household: tuple[PersonalSetupResult, int], monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    _see_the_owner(monkeypatch)
+    _hear(monkeypatch, _FOLLOWUP)
+    prompts = _models(monkeypatch)
+
+    async with _client() as client:
+        response = await client.post(route, files=_files())
+
+    assert _spoken(response, route) == "Hola."
+    assert len(prompts) == 1
+    assert "zzcanaryzz" not in response.text
+    assert await _count(_DOCUMENT_AUDIT) == 0
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+async def test_a_follow_up_is_no_cue_when_the_slot_belongs_to_someone_else(
+    household: tuple[PersonalSetupResult, int], monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    result, source_id = household
+    FOLLOWUP_SLOT.remember(result.owner_entity_id + 1000, source_id, datetime.now(UTC))
+    _see_the_owner(monkeypatch)
+    _hear(monkeypatch, _FOLLOWUP, _FOLLOWUP)
+    prompts = _models(monkeypatch)
+
+    async with _client() as client:
+        first = await client.post(route, files=_files())
+        second = await client.post(route, files=_files())
+
+    assert (_spoken(first, route), _spoken(second, route)) == ("Hola.", "Hola.")
+    assert len(prompts) == 2
+    assert await _count(_DOCUMENT_AUDIT) == 0
+    assert not FOLLOWUP_SLOT.is_open(datetime.now(UTC))  # the other person's slot ended
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+async def test_a_follow_up_with_no_face_reads_nothing(
+    household: tuple[PersonalSetupResult, int], monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    result, source_id = household
+    FOLLOWUP_SLOT.remember(result.owner_entity_id, source_id, datetime.now(UTC))
+    _hear(monkeypatch, _FOLLOWUP)
+    _models(monkeypatch)
+
+    async with _client() as client:
+        response = await client.post(route, files=_files(with_frame=False))
+
+    assert "zzcanaryzz" not in response.text
+    assert await _count(_DOCUMENT_AUDIT) == 0
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+async def test_a_held_title_said_with_no_cue_is_answered_from_that_document(
+    household: tuple[PersonalSetupResult, int], monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    _see_the_owner(monkeypatch)
+    _hear(monkeypatch, _HELD)
+    prompts = _models(monkeypatch)
+
+    async with _client() as client:
+        response = await client.post(route, files=_files())
+
+    assert _spoken(response, route) == _QUOTED
+    assert prompts == []
+    assert await _count(_DOCUMENT_AUDIT) == 1
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+async def test_a_held_title_with_nothing_found_says_the_fixed_phrase_never_the_model(
+    household: tuple[PersonalSetupResult, int], monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    _see_the_owner(monkeypatch)
+    _hear(monkeypatch, "¿Qué dice la lavadora sobre el repuesto QQX77?")
+    prompts = _models(monkeypatch)
+
+    async with _client() as client:
+        response = await client.post(route, files=_files())
+
+    assert _spoken(response, route) == NOT_IN_DOCUMENTS
+    assert prompts == []
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+async def test_an_ordinary_sentence_or_a_common_word_question_keeps_conversing(
+    household: tuple[PersonalSetupResult, int], monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    _see_the_owner(monkeypatch)
+    _hear(monkeypatch, "Ayer la lavadora hizo un ruido raro con el repuesto ZZK41.")
+    prompts = _models(monkeypatch)
+
+    async with _client() as client:
+        response = await client.post(route, files=_files())
+
+    assert _spoken(response, route) == "Hola."
+    assert len(prompts) == 1
+    assert await _count(_DOCUMENT_AUDIT) == 0
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+async def test_no_face_has_no_title_compared(
+    household: tuple[PersonalSetupResult, int], monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    _hear(monkeypatch, _HELD)
+    prompts = _models(monkeypatch)
+
+    async with _client() as client:
+        response = await client.post(route, files=_files(with_frame=False))
+
+    assert _spoken(response, route) == "Hola."
+    assert "zzcanaryzz" not in response.text
+    assert len(prompts) == 1
+    assert await _count(_DOCUMENT_AUDIT) == 0
+
+
+async def test_the_text_only_hint_never_compares_a_sensitive_title(
+    household: tuple[PersonalSetupResult, int],
+) -> None:
+    """The hint runs before anyone is identified: a sensitive title would be a timing signal."""
+    result, _ = household
+    await _sensitive_guide(result.owner_entity_id)
+    hint = transcribe_module._held_title_hint()
+    assert hint is not None
+
+    assert await hint("¿Qué dice el manual de la lavadora?")
+    assert not await hint("¿Qué dice la guía de cuidados?")

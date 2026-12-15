@@ -8,7 +8,12 @@ deletion of a memory goes through ``forget``, in this order:
    never a value;
 2. the rows are deleted by their owner modules in one transaction committed under
    ``synchronous=FULL``, which also moves the replay marker (``meta.deletion_register_seq``);
-3. the write-ahead log is checkpointed until SQLite reports it done.
+3. the write-ahead log is checkpointed until SQLite reports it done;
+4. a deleted document source leaves its kept original (``originals/<sha256><suffix>``) owed: the
+   trigger of migration 026 lists its hash in the same transaction, and once the commit is
+   durable the original is unlinked if no stored source and no live job holds the same bytes
+   (``document_originals_sweep``, which also runs at every ``replay_register``: a cut or a failed
+   unlink is finished at the next ``forget`` or start).
 
 ``replay_register`` runs after ``open_db`` (the server's start and ``iroko-admin``): every line
 after the marker is applied again, in order, then the marker moves. A cut between steps 1 and 2
@@ -39,6 +44,7 @@ from server.memory import (
     conversation_episodes,
     conversation_record,
     declarative,
+    document_originals_sweep,
     document_store,
     meta,
     pending_store,
@@ -100,6 +106,10 @@ class DeletionKind(StrEnum):
     PENDING_TOPIC = "pending_topic"
     # The id is the source's: its sections, their word rows and their vectors go with it.
     DOCUMENT = "document"
+
+
+# The kinds whose deletion can delete a document source: the source itself, or its owner (CASCADE).
+_DOCUMENT_KINDS: Final = frozenset({DeletionKind.DOCUMENT, DeletionKind.ENTITY})
 
 
 @dataclass(frozen=True)
@@ -348,7 +358,11 @@ async def _apply_lines(
 
 
 async def forget(
-    deletions: Sequence[Deletion], *, now: datetime, audit: Audit | None = None
+    deletions: Sequence[Deletion],
+    *,
+    now: datetime,
+    audit: Audit | None = None,
+    on_durable: Callable[[], None] | None = None,
 ) -> ForgetResult:
     """Delete rows for good under the protocol (probe, register, durable delete, checkpoint).
 
@@ -358,6 +372,11 @@ async def forget(
         now: The deletion instant written on every line.
         audit: Writes the operation's audit row inside the deletion's own transaction, so a
             deletion is never left unaudited (``iroko-admin``).
+        on_durable: Called once, as soon as the register lines are on disk and before anything
+            is deleted. From then on the deletion is promised: a failure after the call is
+            finished by the next ``forget`` or ``replay_register``, so the caller must not act as
+            if nothing had been decided (the queue keeps its claim). It is never called when the
+            probe refuses a deletion.
 
     Returns:
         How many rows went, and whether the write-ahead log was checkpointed.
@@ -374,8 +393,12 @@ async def forget(
     marker = await _marker()
     pending = [line for line in _read(register_path())[0] if line.seq > marker]
     lines = _append(deletions, at, marker=marker)
+    if on_durable is not None:
+        on_durable()
     rows = await _apply_lines([*pending, *lines], audit=audit)
     checkpointed = await db.checkpoint_wal_until_done()
+    if _DOCUMENT_KINDS & {deletion.kind for deletion in deletions}:
+        await document_originals_sweep.sweep_owed_originals()
     logger.info(
         "Deleted for good: %d line(s), %d row(s)",
         len(lines),
@@ -388,12 +411,22 @@ async def forget(
 async def replay_register() -> int:
     """Apply every register line after the marker, in order; call right after ``open_db``.
 
+    Then the originals still owed are unlinked (``document_originals_sweep``), whether or not a line
+    was pending: this is where a cut or a failed unlink of an earlier run is finished.
+
     Returns:
         How many lines were applied (0 on a database that already holds them all).
 
     Raises:
         BrainMemoryError: If a line is unreadable; the start must not go on.
     """
+    applied = await _replay_lines()
+    await document_originals_sweep.sweep_owed_originals()
+    return applied
+
+
+async def _replay_lines() -> int:
+    """Apply the pending register lines in order and move the marker."""
     lines, _ = _read(register_path())
     marker = await _marker()
     waiting = await _waiting()

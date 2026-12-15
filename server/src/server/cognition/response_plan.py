@@ -205,6 +205,13 @@ NOT_IN_DOCUMENTS: Final = "No lo encuentro en tus documentos."
 #: The closed phrases of a faithful document answer (Plan 0092, ADR 0043 decision 5), in neutral
 #: tuteo. ``{title}`` is the document's title, ``{page}`` its page phrase.
 DOCUMENT_ACCORDING_TO: Final = "Según {title}{page}:"
+#: The document's date after its title: «Según {title}, del 3 de marzo de 2026, página 4:» (D-14).
+DOCUMENT_DATE: Final = ", del {date}"
+#: When several titles hold the name the question said and no number or date picked one (D-25).
+DOCUMENT_ALIKE_ACCORDING_TO: Final = "Tengo {count} con ese nombre; según {title}{page}:"
+DOCUMENT_ALIKE_TOO_LONG: Final = (
+    "Tengo {count} con ese nombre; es largo; según {title}{page}, {start}"
+)
 DOCUMENT_PAGE: Final = ", página {number}"
 DOCUMENT_PAGE_RANGE: Final = ", páginas {first} a {last}"
 DOCUMENT_NO_SENTENCE: Final = "Encontré {title}, pero no una frase que responda eso."
@@ -223,6 +230,13 @@ DOCUMENT_OUTLINE: Final = "Estos son los temas de {title}: {topics}"
 DOCUMENT_OUTLINE_MORE: Final = "y más"
 DOCUMENT_OUTLINE_AND: Final = "y"
 DOCUMENT_OUTLINE_PAGE: Final = "{line} (página {number})"
+#: «¿Qué documentos tienes?» (Plan 0093 D-26): «Tienes 7 documentos: A; B; y 2 más; pregúntame por
+#: un nombre o un tema.» ``{titles}`` is empty or «: A; B»; the fixed phrase when none is readable.
+DOCUMENT_LISTING: Final = "Tienes {count} {noun}{titles}; pregúntame por un nombre o un tema."
+DOCUMENT_LISTING_ONE: Final = "documento"
+DOCUMENT_LISTING_MANY: Final = "documentos"
+DOCUMENT_LISTING_MORE: Final = "y {more} más"
+DOCUMENT_LISTING_NONE: Final = "No tengo documentos tuyos para contarte."
 #: The doubtful reading (ADR 0043 decision 5), a sentence of its own after the answer.
 DOCUMENT_DOUBTFUL: Final = "Esa parte la leí con dificultad; revisa el original{page}."
 #: Spoken when the alta loaded no relative of the kind asked about (ADR 0028 decision 9).
@@ -243,12 +257,16 @@ class DocumentReply:
         found: ``True`` when *text* was worded from found sections.
         scope_found: ``False`` when the cue named a document the owner has none of: a weak cue
             then converses.
+        source_id: The one document the answer came from, when it came from exactly one (the
+            route keeps it for «¿y qué dice el informe sobre …?», Plan 0093 D-27); an id, never a
+            text.
     """
 
     text: str | None = field(repr=False)
     denied: bool = False
     found: bool = False
     scope_found: bool = True
+    source_id: int | None = None
 
 
 @dataclass(frozen=True)

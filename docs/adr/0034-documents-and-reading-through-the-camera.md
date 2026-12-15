@@ -18,8 +18,10 @@
   row 9 of the path, before the home server; Pipec, 2026-11-11) and adds the camera as a source.
 - **Amended by:** [ADR 0043](0043-the-document-memory-reading-guards-answers-and-the-loading-queue.md)
   (2026-12-08, Plan 0092): deviation 12 (a flagged section is dropped, not the document) and the
-  code clause of deviation 13; the answer's rules (page, lead-in, exceptions read whole). Decision
-  1's second door and deviation 1 (dates, replace) wait for Plan 0093.
+  code clause of deviation 13; the answer's rules (page, lead-in, exceptions read whole); and, with
+  Plan 0093 (2026-12-15), decision 1's second door (the inbox of the running server, with its review
+  under the PIN) and deviation 1 (a document date asked at review and quoted in the answer, and
+  `iroko-admin docs replace`).
 - **Delivers:** R2 and the reading through the camera, row 9 of the
   [path to the finish line](../roadmap/cognitive-roadmap.md#closing-path-of-conversational-memory).
   Reserved since 2026-11-06.
@@ -210,6 +212,11 @@ with these changes, each with its reason; Pipec approved them on 2026-11-23.
     a photograph or a scanned PDF with a QR code or a barcode is no longer refused (the code is
     never decoded); a text-layer PDF with one still is. Word, Excel, CSV, JPG, PNG, voice notes,
     video and scanned PDFs are loaded under ADR 0042's gate; `.heic` stays refused.
+
+    **Note (Plan 0093, 2026-12-15):** the gate also guards the inbox of the running server, and a PDF
+    whose only active content is its links is still refused whole; on hardware that refused a real
+    manual (finding F-8 of the [acceptance record](../evals/0093-document-queue-acceptance.md)), and
+    whether to keep this clause is Pipec's decision.
 
 ## Not decided here
 

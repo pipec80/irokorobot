@@ -11,22 +11,30 @@ title; ``query`` is what to look for inside it. A closed outline question («¿q
 
 from __future__ import annotations
 
+from calendar import monthrange
 from dataclasses import dataclass
+from datetime import date
 from enum import StrEnum
 import re
 from typing import Final
 
+from server.cognition.household_request import has_question_mark, states_a_request
 from server.cognition.recall_cues import CueStrength, content_words, specific_words
+from server.cognition.spoken_dates import day_month_label
 from server.text_keys import normalize_spanish
 
 __all__ = [
     "DOCUMENT_TYPES",
+    "NUMBER_WORDS",
     "DocumentCue",
+    "NamedDate",
     "PaperAsk",
+    "asks_a_question",
     "classify_document_cue",
     "classify_paper_question",
     "is_keep_phrase",
     "is_reading_request",
+    "number_tokens",
 ]
 
 #: The closed list of document types a cue may name (folded).
@@ -55,6 +63,12 @@ _WHAT_IT_SAYS: Final = re.compile(
     rf"(?:^| )que dice (?P<det>mi|el|la) (?P<type>{_TYPES}) (?:de|del) (?P<rest>.+)$"
 )
 _INSIDE: Final = re.compile(rf"^en (?P<det>mi|el|la) (?P<type>{_TYPES}) (?:de|del) (?P<rest>.+)$")
+# «qué dice el informe canario 2 sobre …»: no «de» after the type, so only «sobre» or «acerca de»
+# closes the name (Plan 0093 Task 11).
+_WHAT_IT_SAYS_NAMED: Final = re.compile(
+    rf"(?:^| )que dice (?P<det>mi|el|la) (?P<type>{_TYPES}) (?P<name>.+?)"
+    r" (?:sobre|acerca del|acerca de) (?P<query>.+)$"
+)
 _ABOUT: Final = re.compile(r" (?:sobre|acerca del|acerca de) ")
 _OF: Final = re.compile(r" (?:de|del) ")
 # The words that open the question inside «en el manual de X, ¿cuánto dura…?» without a comma.
@@ -70,12 +84,79 @@ _ASKING: Final = re.compile(
 _OUTLINE: Final = re.compile(
     r"^(?:(?:iroko|oye|a ver|por favor) )*"
     r"(?:que temas (?:trae|tiene)|de que trata|que contiene) "
-    rf"(?P<det>mi|el|la) (?P<type>{_TYPES}) (?:de|del) (?P<name>.+?)(?: (?:iroko|por favor))*$"
+    rf"(?P<det>mi|el|la) (?P<type>{_TYPES}) (?P<of>(?:de|del) )?(?P<name>.+?)"
+    r"(?: (?:iroko|por favor))*$"
 )
-_NOT_AN_OUTLINE_NAME: Final = re.compile(
+_NOT_A_NAME: Final = re.compile(
     r" (?:sobre|acerca|para|que|cual|cuales|cuanto|cuanta|cuantos|cuantas|como|cuando|donde"
     r"|con|en|si|por) "
 )
+
+
+#: The numbers a question says as words (Whisper writes both), «uno» first.
+NUMBER_WORDS: Final = (
+    "uno",
+    "dos",
+    "tres",
+    "cuatro",
+    "cinco",
+    "seis",
+    "siete",
+    "ocho",
+    "nueve",
+    "diez",
+)
+# The month names, folded, from the one spoken-date reader (no third list of them).
+_MONTH_NAMES: Final = tuple(
+    day_month_label(date(2001, month, 1)).rsplit(" ", 1)[-1] for month in range(1, 13)
+)
+_TRAILING_DATE: Final = re.compile(
+    r"(?:^| )(?:(?:del|de|el) )?(?P<day>primero|\d{1,2})(?: ?[º°])? de (?P<month>"
+    + "|".join(_MONTH_NAMES)
+    + r")(?: (?:de|del) (?P<year>\d{4}))?$"
+)
+# «3/3/2026» and «03-03-2026», folded: the day, the month and the year apart.
+_NUMERIC_DATE: Final = re.compile(
+    r"(?:^| )(?:(?:del|de|el) )?(?P<day>\d{1,2}) (?P<month>\d{1,2}) (?P<year>\d{4})$"
+)
+_TRAILING_NUMBER: Final = re.compile(
+    r"(?:^| )(?:numero )?(?P<number>\d+|" + "|".join(NUMBER_WORDS) + ")$"
+)
+_BASE_YEAR: Final = 2000  # a leap year: «29 de febrero» without a year is a date
+
+
+def number_tokens(number: int) -> frozenset[str]:
+    """The folded tokens that say *number* in a title or a question: its digits, its word."""
+    words = {NUMBER_WORDS[number - 1]} if 1 <= number <= len(NUMBER_WORDS) else set()
+    return frozenset({str(number), *words})
+
+
+@dataclass(frozen=True)
+class NamedDate:
+    """A document date as it is said, often with no year («el del 3 de marzo»).
+
+    Not a ``datetime.date``: the spoken date has no year unless the owner says one.
+    """
+
+    day: int
+    month: int
+    year: int | None = None
+
+    def picks(self, document_date: date | None, title: str) -> bool:
+        """Whether a document with this stored date (or, with none, this title) is the one said.
+
+        Args:
+            document_date: The stored day the document is about, or ``None``.
+            title: The document's title; with no stored date it may hold the date said.
+        """
+        if document_date is not None:
+            return (document_date.day, document_date.month) == (self.day, self.month) and (
+                self.year is None or document_date.year == self.year
+            )
+        said = f"{self.day} de {_MONTH_NAMES[self.month - 1]}"
+        if self.year is not None:
+            said = f"{said} de {self.year}"
+        return f" {said} " in f" {normalize_spanish(title)} "
 
 
 @dataclass(frozen=True)
@@ -90,6 +171,10 @@ class DocumentCue:
             document's words left out.
         outline: ``True`` for «¿qué temas trae el {tipo} de {nombre}?»: the answer is the
             document's outline, not a quoted sentence.
+        listing: ``True`` for «¿qué documentos tienes?»: the answer is the count and the first
+            titles of the owner's documents (Plan 0093 D-26); no name, no query.
+        followup: ``True`` for «¿y qué dice el informe sobre …?»: no document is named, so the
+            route reads the one of its follow-up slot, or nothing (Plan 0093 D-27).
     """
 
     strength: CueStrength
@@ -97,6 +182,52 @@ class DocumentCue:
     query: str
     specific: frozenset[str] = frozenset()
     outline: bool = False
+    named_number: int | None = None
+    named_date: NamedDate | None = None
+    picked: frozenset[str] = frozenset()
+    listing: bool = False
+    followup: bool = False
+
+
+@dataclass(frozen=True)
+class _Name:
+    """A name split from its picker: the words that find the title, and the number or date."""
+
+    words: str
+    number: int | None = None
+    day: NamedDate | None = None
+    picked: frozenset[str] = frozenset()
+
+
+def _named_date(match: re.Match[str]) -> NamedDate | None:
+    """The date of a trailing «3 de marzo [de 2026]» or «3/3/2026»; ``None`` if it does not exist."""
+    day = 1 if match["day"] == "primero" else int(match["day"])
+    said = match["month"]
+    month = int(said) if said.isdigit() else _MONTH_NAMES.index(said) + 1
+    year = int(match["year"]) if match["year"] else None
+    if (
+        not 1 <= month <= len(_MONTH_NAMES)
+        or not 1 <= day <= monthrange(year or _BASE_YEAR, month)[1]
+    ):
+        return None
+    return NamedDate(day, month, year)
+
+
+def _split_picker(name: str) -> _Name:
+    """The name without a trailing date («del 3 de marzo») or number («2», «número dos»).
+
+    A number said as a word stays among the words (it is a word of the name as much as a number);
+    the search then reads it as a picker through ``number_tokens``.
+    """
+    match = _TRAILING_DATE.search(name) or _NUMERIC_DATE.search(name)
+    if match and (day := _named_date(match)):
+        return _Name(name[: match.start()].strip(), day=day, picked=frozenset(match[0].split()))
+    if match := _TRAILING_NUMBER.search(name):
+        number = match["number"]
+        value = int(number) if number.isdigit() else NUMBER_WORDS.index(number) + 1
+        kept = name[: match.start()] if number.isdigit() else f"{name[: match.start()]} {number}"
+        return _Name(kept.strip(), number=value, picked=frozenset(match[0].split()))
+    return _Name(name)
 
 
 def _split_about(rest: str) -> tuple[str, str] | None:
@@ -121,17 +252,35 @@ def _split_inside(message: str, rest: str) -> tuple[str, str] | None:
     return None
 
 
-def _cue(message: str, strength: CueStrength, named: str, query: str) -> DocumentCue | None:
-    named_words = content_words(named)
+def _cue(
+    message: str, strength: CueStrength, kind: str, name: str, query: str
+) -> DocumentCue | None:
     if not query.strip() or not content_words(query):
         return None
-    excluded = set(named_words) | set(named.split())
+    split = _split_picker(name)
+    named_words = content_words(f"{kind} {split.words}")
+    excluded = set(named_words) | set(f"{kind} {name}".split())
     return DocumentCue(
         strength=strength,
         named=named_words,
         query=query.strip(),
         specific=frozenset(specific_words(message) - excluded),
+        named_number=split.number,
+        named_date=split.day,
+        picked=split.picked,
     )
+
+
+def _says(text: str) -> tuple[str, str, str, str] | None:
+    """``(det, type, name, query)`` of «qué dice el {tipo} [de] {nombre} sobre …», or ``None``."""
+    if match := _WHAT_IT_SAYS.search(text):
+        parts = _split_about(match["rest"])
+        return None if parts is None else (match["det"], match["type"], *parts)
+    match = _WHAT_IT_SAYS_NAMED.search(text)
+    # «mi carta que llegó ayer sobre …» tells of a letter, it names none.
+    if match and not _NOT_A_NAME.search(f" {match['name']} "):
+        return match["det"], match["type"], match["name"], match["query"]
+    return None
 
 
 def _framed(message: str, query: str) -> DocumentCue | None:
@@ -141,12 +290,9 @@ def _framed(message: str, query: str) -> DocumentCue | None:
     the document by its title (ADR 0043 decision 5). A name with no listed type («el audio de
     WhatsApp») names nothing here: the search matches its specific words with the titles.
     """
-    if not (match := _WHAT_IT_SAYS.search(query)):
+    if (says := _says(query)) is None or not content_words(says[2]):
         return None
-    parts = _split_about(match.group("rest"))
-    if parts is None or not content_words(parts[0]):
-        return None
-    return _cue(message, CueStrength.STRONG, f"{match.group('type')} {parts[0]}", parts[1])
+    return _cue(message, CueStrength.STRONG, says[1], says[2], says[3])
 
 
 def _outline_cue(normalized: str) -> DocumentCue | None:
@@ -154,11 +300,70 @@ def _outline_cue(normalized: str) -> DocumentCue | None:
     if not (match := _OUTLINE.match(normalized)):
         return None
     name = match.group("name")
-    if _NOT_AN_OUTLINE_NAME.search(f" {name} ") or not content_words(name):
+    if _NOT_A_NAME.search(f" {name} ") or not content_words(name):
         return None
+    if match["of"] is None and not (_split_picker(name).number or _split_picker(name).day):
+        return None  # no «de» after the type: only «el informe canario 2» or «… del 3 de marzo»
     strength = CueStrength.STRONG if match.group("det") == "mi" else CueStrength.WEAK
-    named = content_words(f"{match.group('type')} {name}")
-    return DocumentCue(strength=strength, named=named, query="", outline=True)
+    split = _split_picker(name)
+    return DocumentCue(
+        strength=strength,
+        named=content_words(f"{match.group('type')} {split.words}"),
+        query="",
+        outline=True,
+        named_number=split.number,
+        named_date=split.day,
+        picked=split.picked,
+    )
+
+
+# «¿Qué documentos tienes?» (Plan 0093 D-26): the whole message, with the usual fillers around it
+# and an optional «míos» / «guardados» / «de mí» on either side of the verb.
+_LISTING_OWN: Final = r"(?: (?:mios|guardados|de mi))*"
+_LISTING: Final = re.compile(
+    r"^(?:(?:iroko|oye|a ver|por favor) )*"
+    rf"(?:dime )?(?:que|cuantos) (?:documentos|papeles){_LISTING_OWN} (?:tienes|tengo){_LISTING_OWN}"
+    r"(?: (?:iroko|por favor))*$"
+)
+
+
+def _listing_cue(normalized: str) -> DocumentCue | None:
+    """The cue of «¿qué documentos tienes?», or None."""
+    if not _LISTING.match(normalized):
+        return None
+    return DocumentCue(strength=CueStrength.STRONG, named=(), query="", listing=True)
+
+
+# The follow-up forms (Plan 0093 D-27), the whole message, the leading «y» required: «¿y qué dice
+# el informe sobre …?», «¿y qué dice ahí / eso sobre …?», «¿y qué más dice sobre …?».
+_FOLLOWUP: Final = re.compile(
+    r"^(?:(?:iroko|oye|a ver|por favor) )*y "
+    rf"(?:que dice (?:(?:el|la) (?:{_TYPES})|ahi|eso)|que mas dice) "
+    r"(?:sobre|acerca del|acerca de) (?P<query>.+?)(?: (?:iroko|por favor))*$"
+)
+
+
+def _followup_cue(normalized: str, message: str) -> DocumentCue | None:
+    """The cue of a follow-up question that names no document, or None."""
+    match = _FOLLOWUP.match(normalized)
+    if match is None or not content_words(match["query"]):
+        return None
+    return DocumentCue(
+        strength=CueStrength.WEAK,
+        named=(),
+        query=match["query"],
+        specific=specific_words(message),
+        followup=True,
+    )
+
+
+def asks_a_question(message: str) -> bool:
+    """Whether *message* has an interrogative form: a question mark, or an opening question word.
+
+    Args:
+        message: Raw transcript or chat text in Spanish.
+    """
+    return states_a_request(normalize_spanish(message), marked=has_question_mark(message))
 
 
 def classify_document_cue(message: str) -> DocumentCue | None:
@@ -171,25 +376,32 @@ def classify_document_cue(message: str) -> DocumentCue | None:
         The cue; ``None`` for no cue, or a cue with nothing to look for. «Según mis documentos,
         ¿qué dice el manual del horno sobre …?» still names its document («manual horno»).
         «¿Qué temas trae el manual de la lavadora?» (and «¿de qué trata …?», «¿qué contiene …?»)
-        is the outline cue: ``outline`` is set and there is no query.
+        is the outline cue: ``outline`` is set and there is no query. «¿Qué documentos tienes?»
+        (alone, with «míos» / «guardados» / «de mí») is the strong listing cue.
     """
     normalized = normalize_spanish(message)
-    if outline := _outline_cue(normalized):
-        return outline
+    closed = (
+        _listing_cue(normalized) or _outline_cue(normalized) or _followup_cue(normalized, message)
+    )
+    if closed:
+        return closed
     for pattern in _ALL_SOURCES:
         if match := pattern.search(normalized):
             query = match.group("query")
-            return _framed(message, query) or _cue(message, CueStrength.STRONG, "", query)
-    if match := _WHAT_IT_SAYS.search(normalized):
-        parts = _split_about(match.group("rest"))
+            return _framed(message, query) or _cue(message, CueStrength.STRONG, "", "", query)
+    if says := _says(normalized):
+        det, kind, name, query = says
     elif match := _INSIDE.match(normalized):
         parts = _split_inside(message, match.group("rest"))
+        if parts is None:
+            return None
+        det, kind, (name, query) = match.group("det"), match.group("type"), parts
     else:
         return None
-    if parts is None or not content_words(parts[0]):
+    if not content_words(name):
         return None
-    strength = CueStrength.STRONG if match.group("det") == "mi" else CueStrength.WEAK
-    return _cue(message, strength, f"{match.group('type')} {parts[0]}", parts[1])
+    strength = CueStrength.STRONG if det == "mi" else CueStrength.WEAK
+    return _cue(message, strength, kind, name, query)
 
 
 # «Iroko, lee esto» (Plan 0088 D-17): the closed shapes, folded, with the robot's name, a filler

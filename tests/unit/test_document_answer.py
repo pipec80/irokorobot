@@ -7,6 +7,7 @@ Canary text only.
 
 from __future__ import annotations
 
+from datetime import date
 import json
 import re
 
@@ -1184,3 +1185,121 @@ async def test_a_better_scoring_sentence_in_another_language_still_wins() -> Non
     text = await _answer_of("¿Qué dice sobre el filtro de pelusas?", [portuguese, spanish])
 
     assert text.startswith(f"Según {_TITLE}: Limpe o filtro de pelusas cada semana")
+
+
+# --- the date and the alike count (Plan 0093 Task 11, D-25, D-14) ---------------------------------
+
+_DAY = date(2026, 3, 3)
+
+
+def _dated(
+    title: str,
+    *bodies: str,
+    day: date | None = _DAY,
+    page: int | None = None,
+    alike: int = 0,
+    picked: frozenset[str] = frozenset(),
+) -> DocumentSearch:
+    sections = [
+        DocumentSection(
+            id=i,
+            source_id=1,
+            position=i,
+            title=title,
+            heading="",
+            body=body,
+            page_from=page,
+            page_to=page,
+            document_date=day,
+        )
+        for i, body in enumerate(bodies)
+    ]
+    return DocumentSearch(
+        scope_found=True,
+        hits=tuple(DocumentHit(s, 0.2) for s in sections),
+        alike=alike,
+        picked=picked,
+    )
+
+
+async def _word(question: str, search: DocumentSearch) -> str:
+    async with _no_model() as client:
+        return await word_document(client, question, search)
+
+
+async def test_a_dated_source_is_quoted_with_its_date_before_the_page() -> None:
+    text = await _word(
+        "¿Qué dice el informe sobre el filtro?", _dated("Informe canario", _FILTER, page=4)
+    )
+
+    assert text.startswith("Según Informe canario, del 3 de marzo de 2026, página 4: ")
+
+
+async def test_a_source_with_no_date_is_quoted_as_before() -> None:
+    text = await _word(
+        "¿Qué dice el informe sobre el filtro?", _dated("Informe canario", _FILTER, day=None)
+    )
+
+    assert text.startswith("Según Informe canario: ")
+
+
+async def test_a_title_that_already_holds_the_date_does_not_repeat_it() -> None:
+    title = "Epicrisis canaria, 3 de marzo de 2026"
+
+    text = await _word("¿Qué dice la epicrisis sobre el filtro?", _dated(title, _FILTER, page=2))
+
+    assert text.startswith(f"Según {title}, página 2: ")
+
+
+async def test_the_date_is_in_the_too_long_phrases_too() -> None:
+    lead = f"{_PLAIN_LEAD.removesuffix('.')}:"
+    long_lead = f"{lead}\n- Abrir la tapa.\n- Limpie el filtro cada semana."
+    text = await _word("¿Qué dice sobre el filtro?", _dated("Informe canario", long_lead, page=3))
+    filler = "Mantenga el equipo lejos de fuentes de calor y de lugares húmedos. "
+    body = f"PROHIBIDO\n{filler * 7}\nMezclar lejía con amoníaco."
+    pointer = await _word(
+        "¿Puedo mezclar lejía con amoníaco?", _dated("Informe canario", body, page=4)
+    )
+
+    assert text.startswith("Es largo; según Informe canario, del 3 de marzo de 2026, página 3, ")
+    assert pointer == (
+        "Es largo y tiene una excepción; revisa Informe canario, del 3 de marzo de 2026, página 4."
+    )
+
+
+async def test_alike_titles_are_counted_in_words_up_to_ten_then_in_digits() -> None:
+    three = await _word(
+        "¿Qué dice el informe canario sobre el filtro?",
+        _dated("Informe canario 2", _FILTER, page=5, alike=3),
+    )
+    twelve = await _word(
+        "¿Qué dice el informe canario sobre el filtro?",
+        _dated("Informe canario 2", _FILTER, day=None, alike=12),
+    )
+
+    assert three.startswith(
+        "Tengo tres con ese nombre; según Informe canario 2, del 3 de marzo de 2026, página 5: "
+    )
+    assert twelve.startswith("Tengo 12 con ese nombre; según Informe canario 2: ")
+
+
+async def test_no_alike_count_without_alike_titles() -> None:
+    text = await _word(
+        "¿Qué dice el informe canario sobre el filtro?", _dated("Informe canario", _FILTER)
+    )
+
+    assert "con ese nombre" not in text
+
+
+async def test_the_number_or_date_that_picked_the_title_is_not_a_question_word() -> None:
+    body = "El 3 de marzo llegó el paquete. El filtro está detrás de la tapa pequeña."
+    question = "¿Qué dice el informe canario del 3 de marzo sobre el filtro?"
+
+    picked = await _word(
+        question, _dated("Informe canario", body, picked=frozenset({"3", "de", "marzo"}))
+    )
+    plain = await _word(question, _dated("Informe canario", body))
+
+    assert "El filtro está detrás" in picked
+    assert "llegó el paquete" not in picked
+    assert "llegó el paquete" in plain

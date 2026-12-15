@@ -30,7 +30,7 @@ from server.memory.document_gate import (
     check_file,
     rule_for,
 )
-from server.memory.document_media import media_pages
+from server.memory.document_media import WINDOW_BYTES, media_pages, media_windows, wav_bytes
 
 from server import stt
 
@@ -529,3 +529,136 @@ def test_nothing_heard_is_no_speech(tmp_path: Path, whisper: _FakeWhisper) -> No
     whisper.texts = lambda index: "  " if index == 0 else _HALLUCINATION
 
     assert _refusal(_wav(tmp_path / "note.wav", 70)) == NO_SPEECH
+
+
+# --- the child's range: the windows of minutes ``first`` to ``first + count - 1`` (Plan 0093 Task 6)
+
+
+@dataclass
+class _Emitted:
+    """What ``media_windows`` handed over, in order: ``(minute, PCM)``."""
+
+    windows: list[tuple[int, bytes]] = field(default_factory=list)
+
+    def __call__(self, index: int, pcm: bytes) -> None:
+        self.windows.append((index, pcm))
+
+
+def _range(
+    path: Path, first: int, count: int, *, max_seconds: int = 3600
+) -> tuple[_Emitted, _Progress]:
+    emitted, progress = _Emitted(), _Progress()
+    media_windows(path, first, count, max_seconds=max_seconds, progress=progress, emit=emitted)
+    return emitted, progress
+
+
+def _boom(*_args: object, **_kwargs: object) -> object:
+    raise AssertionError("a queued recording's child never loads or runs Whisper")
+
+
+def test_the_range_hands_over_only_its_minutes_as_pcm_windows(tmp_path: Path) -> None:
+    emitted, _ = _range(_wav(tmp_path / "note.wav", 130, tone=True), 1, 2)
+
+    assert [index for index, _pcm in emitted.windows] == [1, 2]
+    assert [len(pcm) for _index, pcm in emitted.windows] == [WINDOW_BYTES, 10 * _RATE * 2]
+
+
+def test_the_range_never_loads_or_runs_whisper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(stt, "_get_model", _boom)
+    monkeypatch.setattr(stt, "run_whisper", _boom)
+
+    emitted, _ = _range(_wav(tmp_path / "note.wav", 70, tone=True), 0, 2)
+
+    assert len(emitted.windows) == 2
+
+
+def test_a_window_is_the_one_an_uninterrupted_docs_add_hands_to_whisper(
+    tmp_path: Path, whisper: _FakeWhisper
+) -> None:
+    """The range decodes from the start and discards, so its windows are sample for sample the
+    ones ``media_pages`` cuts from one continuous decode (an AAC track, resampled 44.1 to 16 kHz)."""
+    note = _mux(tmp_path / "note.m4a", audio_s=130, video_s=None)
+    media_pages(note, progress=_Progress())
+    emitted, _ = _range(note, 1, 2)
+
+    assert len(whisper.wavs) == 3
+    assert [wav_bytes(pcm) for _index, pcm in emitted.windows] == whisper.wavs[1:]
+
+
+def test_the_range_reports_every_minute_it_passes_so_the_parent_s_window_renews(
+    tmp_path: Path,
+) -> None:
+    _, progress = _range(_wav(tmp_path / "note.wav", 190, tone=True), 2, 1)
+
+    assert progress.calls == [(0, 4), (1, 4), (2, 4), (3, 4)]  # it stops after its last minute
+
+
+def test_a_range_past_the_end_hands_over_nothing(tmp_path: Path) -> None:
+    emitted, progress = _range(_wav(tmp_path / "note.wav", 70, tone=True), 5, 2)
+
+    assert emitted.windows == []
+    assert progress.calls[0] == (0, 2)
+
+
+def test_a_declared_length_that_is_short_never_reports_past_its_total(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The declared length is an estimate (a VBR MP3, an AAC tail): the windows are the truth."""
+    monkeypatch.setattr(document_media, "_declared_seconds", lambda _container, _stream: 100.0)
+
+    emitted, progress = _range(_wav(tmp_path / "note.wav", 130, tone=True), 0, 5)
+
+    assert [index for index, _pcm in emitted.windows] == [0, 1, 2]
+    assert progress.calls == [(0, 2), (1, 2), (2, 2), (2, 2)]
+
+
+def test_a_file_with_no_declared_length_reports_the_cap_as_its_total(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(document_media, "_declared_seconds", lambda _container, _stream: None)
+
+    _, progress = _range(_wav(tmp_path / "note.wav", 70, tone=True), 0, 1)
+
+    assert progress.calls[0] == (0, 60)
+
+
+def _text_named_as_mp3(folder: Path) -> Path:
+    fake = folder / "text.mp3"
+    fake.write_text("solo texto, no es audio\n" * 50, encoding="utf-8")
+    return fake
+
+
+@pytest.mark.parametrize(
+    "build, reason",
+    [
+        (lambda folder: _mux(folder / "mute.mp4", audio_s=None, video_s=2), NO_SOUND),
+        (lambda folder: _wav(folder / "long.wav", 5), TOO_LONG_RECORDING),
+        (_text_named_as_mp3, NOT_WHAT_IT_SAYS),
+    ],
+)
+def test_the_range_refuses_what_media_pages_refuses(
+    tmp_path: Path, build: Callable[[Path], Path], reason: str
+) -> None:
+    path = build(tmp_path)
+    with pytest.raises(DocumentRefusedError) as info:
+        _range(path, 0, 1, max_seconds=2 if reason == TOO_LONG_RECORDING else 3600)
+
+    assert info.value.reason == reason
+
+
+def test_the_range_opens_the_container_with_the_allowlisted_demuxer_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opens = _spy(monkeypatch)
+
+    _range(_wav(tmp_path / "note.wav", 2, tone=True), 0, 1)
+
+    assert opens.asked == [("wav", {"protocol_whitelist": "file", "enable_drefs": "0"})]
+
+
+def test_a_window_is_a_wav_in_the_audio_contract() -> None:
+    wav = wav_bytes(bytes(WINDOW_BYTES))
+
+    assert _header(wav) == (_RATE, 1, 2, _WINDOW_S * _RATE)

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from server.memory.data_export import SECTION_KEYS, export_counts, gather_export, holds_nothing
+from server.memory.document_store import NewSection, NewSource, insert_source
 from server.memory.export_model import ExportDocument, ExportScope, ExportScopeKind
 from server.memory.forget_scope import person_scope
 from server.settings import settings
@@ -265,3 +266,36 @@ async def test_the_counts_say_one_line_per_section(seeded: None) -> None:
     lines = export_counts(document)
     assert len(lines) == len(SECTION_KEYS)
     assert lines[0] == "Personas: 4 filas"
+
+
+async def test_the_export_holds_the_text_of_a_document_but_never_its_kept_original(
+    seeded: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Plan 0093 O8: the kept original is not an export file; only the database rows are."""
+    monkeypatch.setattr(settings, "documents_dir", tmp_path / "documentos")
+    folder = settings.documents_dir / "originals"
+    folder.mkdir(parents=True)
+    canary = b"bytes canarios del original zzoriginal"
+    (folder / f"{'c' * 64}.txt").write_bytes(canary)
+    source = NewSource(
+        owner_entity_id=_OWNER,
+        title="Informe canario",
+        file_sha256="c" * 64,
+        format="txt",
+        level="normal",
+        channel="admin_local",
+        loaded_at=_T,
+        loaded_by_entity_id=_OWNER,
+        pipeline_version="legacy",
+    )
+    async with db.transaction() as conn:
+        await insert_source(conn, source=source, sections=[NewSection(0, "", "texto canario")])
+
+    document = await _gather(ExportScopeKind.ALL)
+
+    shown = _text(document) + repr([(s.key, s.title) for s in document.sections])
+    assert "texto canario" in shown  # the stored text is the owner's data
+    assert "zzoriginal" not in shown  # the original's bytes are not
+    assert "originals" not in shown
+    assert str(settings.documents_dir) not in shown
+    assert not any("original" in section.key for section in document.sections)

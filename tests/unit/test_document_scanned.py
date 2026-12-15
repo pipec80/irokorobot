@@ -7,6 +7,7 @@ the rendering and the reading are replaced where a test needs a page with ink or
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -408,3 +409,219 @@ def test_a_page_with_real_text_or_no_big_picture_keeps_its_text_layer(
     )
 
     assert pages == [(layer, None)]
+
+
+# --- a range of pages (Plan 0093 Task 4, ADR 0043 decision 8) --------------------------------
+
+
+@pytest.mark.parametrize(
+    "first, count, total, expected",
+    [
+        (0, 10, 25, range(0, 10)),
+        (10, 10, 25, range(10, 20)),
+        (20, 10, 25, range(20, 25)),  # clipped at the last page
+        (24, 1, 25, range(24, 25)),
+        (25, 10, 25, range(0)),  # exactly past the end: nothing, no error
+        (90, 10, 25, range(0)),  # far past the end
+        (0, 5, 0, range(0)),
+    ],
+)
+def test_a_range_of_pages_is_clipped_at_the_last_page_and_empty_past_it(
+    first: int, count: int, total: int, expected: range
+) -> None:
+    assert document_scanned.page_range(first, count, total) == expected
+
+
+@pytest.mark.parametrize("first, count", [(-1, 10), (0, 0), (0, -3)])
+def test_a_range_that_starts_below_zero_or_counts_nothing_is_a_programming_error(
+    first: int, count: int
+) -> None:
+    with pytest.raises(ValueError, match="range"):
+        document_scanned.page_range(first, count, 10)
+
+
+def _read_range(
+    path: Path, first: int, count: int
+) -> tuple[list[tuple[int, tuple[str, float | None], bool]], list[tuple[int, int]]]:
+    """The units a range emits (index, page, went to the OCR) and the progress it tells."""
+    emitted: list[tuple[int, tuple[str, float | None], bool]] = []
+    told: list[tuple[int, int]] = []
+    document_extract._pdf_range(
+        path,
+        first,
+        count,
+        lambda done, total: told.append((done, total)),
+        lambda index, page, ocr: emitted.append((index, page, ocr)),
+    )
+    return emitted, told
+
+
+def test_a_range_reads_only_its_pages_from_their_text_layer_or_the_ocr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pages 3-5 of the mixed PDF: one typed page, then the two pictures."""
+    asked = _read_with(monkeypatch, [["zzcuatro", "linea"], ["zzcinco"]])
+    spoken: list[str] = []
+    monkeypatch.setattr(document_extract, "_tell_parent", spoken.append)
+
+    emitted, told = _read_range(_mixed_pdf(tmp_path), 2, 3)
+    heard = list(spoken)
+
+    assert [(index, ocr) for index, _page, ocr in emitted] == [(2, False), (3, True), (4, True)]
+    third_page = document_extract._pdf_pages(_GUIDE, lambda _d, _t: None)[2]
+    assert emitted[0][1] == third_page
+    assert emitted[0][1][1] is None  # a text layer has no OCR score
+    assert emitted[1][1] == ("zzcuatro\nlinea", 0.9)
+    assert emitted[2][1] == ("zzcinco", 0.8)
+    assert len(asked) == 2  # pages 1, 2 and 6 never reach the renderer nor the OCR
+    # The total first, then a report after each page of the range, by its absolute number.
+    assert told == [(0, 6), (3, 6), (4, 6), (5, 6)]
+    assert heard == ["layer", "layer", "scan", "layer", "scan"]
+
+
+def test_a_range_past_the_last_page_emits_nothing_and_still_tells_the_total(
+    tmp_path: Path,
+) -> None:
+    emitted, told = _read_range(_mixed_pdf(tmp_path), 6, 10)
+
+    assert emitted == []
+    assert told == [(0, 6)]
+
+
+def test_a_range_clipped_at_the_end_emits_the_pages_that_exist(tmp_path: Path) -> None:
+    emitted, told = _read_range(_GUIDE, 1, 50)
+
+    assert [index for index, _page, _ocr in emitted] == [1, 2]
+    assert told == [(0, 3), (2, 3), (3, 3)]
+
+
+def test_a_range_of_blank_pages_is_not_refused_as_having_no_text(tmp_path: Path) -> None:
+    """Whether the whole document has text is the worker's verdict, from every unit it staged."""
+    emitted, _told = _read_range(_blank_pdf(tmp_path / "blanco.pdf", 4), 0, 2)
+
+    assert [(index, page) for index, page, _ocr in emitted] == [
+        (0, ("", None)),
+        (1, ("", None)),
+    ]
+
+
+def test_a_range_keeps_every_check_the_whole_reading_has(tmp_path: Path) -> None:
+    told: list[tuple[int, int]] = []
+    too_many = _blank_pdf(tmp_path / "mil-uno.pdf", 1001)
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        document_extract._pdf_range(too_many, 0, 10, lambda d, t: told.append((d, t)), _never_emit)
+
+    assert raised.value.reason == TOO_MANY_PAGES
+    assert told == []
+
+
+def test_a_range_of_a_pdf_with_a_link_is_refused_before_any_page(tmp_path: Path) -> None:
+    from pypdf.annotations import Link  # noqa: PLC0415 - only this test builds a link
+
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    writer.add_annotation(0, Link(rect=(10, 10, 100, 40), url="http://zz.invalid/x"))
+    path = tmp_path / "enlace.pdf"
+    with path.open("wb") as handle:
+        writer.write(handle)
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        document_extract._pdf_range(path, 0, 10, lambda _d, _t: None, _never_emit)
+
+    assert raised.value.reason == ACTIVE
+
+
+def _never_emit(_index: int, _page: tuple[str, float | None], _ocr: bool) -> None:
+    raise AssertionError("no unit is emitted")
+
+
+# --- the child's arguments, with and without a range ----------------------------------------
+
+
+def test_the_child_reads_a_range_from_its_command_line() -> None:
+    arguments = document_extract._child_arguments(
+        ["--format", "pdf", "--token", "zz", "--first", "30", "--count", "10", "cuaderno.pdf"]
+    )
+
+    assert arguments is not None
+    assert (arguments.stored, arguments.token, arguments.file) == ("pdf", "zz", "cuaderno.pdf")
+    assert arguments.unit_range == (30, 10)
+    assert arguments.memory_mb == 0
+
+
+def test_the_child_reads_a_range_together_with_its_memory_cap() -> None:
+    arguments = document_extract._child_arguments(
+        [
+            "--format",
+            "pdf",
+            "--token",
+            "zz",
+            "--memory-mb",
+            "1500",
+            "--first",
+            "0",
+            "--count",
+            "10",
+            "cuaderno.pdf",
+        ]
+    )
+
+    assert arguments is not None
+    assert (arguments.memory_mb, arguments.unit_range) == (1500, (0, 10))
+
+
+def test_a_whole_file_command_line_has_no_range() -> None:
+    arguments = document_extract._child_arguments(
+        ["--format", "pdf", "--token", "zz", "--memory-mb", "1500", "cuaderno.pdf"]
+    )
+
+    assert arguments is not None
+    assert (arguments.memory_mb, arguments.unit_range) == (1500, None)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--first", "3", "cuaderno.pdf"],  # a start with no count
+        ["--count", "3", "cuaderno.pdf"],
+        ["--first", "x", "--count", "3", "cuaderno.pdf"],
+        ["--first", "-1", "--count", "3", "cuaderno.pdf"],
+        ["--first", "0", "--count", "0", "cuaderno.pdf"],
+        ["--first", "0", "--count", "²", "cuaderno.pdf"],  # a digit int() cannot read
+        ["--count", "3", "--first", "0", "cuaderno.pdf"],  # out of order
+        ["--first", "0", "--count", "3", "--memory-mb", "9", "cuaderno.pdf"],
+    ],
+)
+def test_a_malformed_range_on_the_command_line_ends_the_child(options: list[str]) -> None:
+    assert document_extract._child_arguments(["--format", "pdf", "--token", "zz", *options]) is None
+
+
+# --- below normal priority, off Windows by the child itself ---------------------------------
+
+
+def test_off_windows_the_child_lowers_its_own_priority(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os  # noqa: PLC0415 - only this test patches it
+
+    raised_by: list[int] = []
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os, "nice", raised_by.append, raising=False)  # absent on Windows
+
+    document_extract._lower_priority()
+
+    assert raised_by == [document_extract._NICE_INCREMENT]
+    assert raised_by[0] > 0
+
+
+def test_on_windows_the_parent_sets_the_priority_class_and_the_child_does_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os  # noqa: PLC0415 - only this test patches it
+
+    def never(_increment: int) -> int:
+        raise AssertionError("the child never calls nice on Windows")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(os, "nice", never, raising=False)
+
+    document_extract._lower_priority()

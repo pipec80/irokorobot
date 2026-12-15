@@ -33,7 +33,7 @@ from server.memory.document_secrets import flags_secret, flags_secret_joined
 from server.memory.document_sections import SECTION_MAX_CHARS, cut_sections
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from server.memory.document_clean import CleanedDocument
     from server.memory.document_extract import ExtractedText
@@ -42,9 +42,14 @@ if TYPE_CHECKING:
 __all__ = [
     "BOUNDARY_CHARS",
     "HOLDS_A_CODE",
+    "NEAR_DUPLICATE_AT",
     "IngestionReport",
+    "NearDuplicate",
+    "closest_source",
+    "near_duplicate_line",
     "prepare_document",
     "report_lines",
+    "shingles",
 ]
 
 #: The refusal of a document that holds a code and has no section left to keep, or whose kept
@@ -67,6 +72,16 @@ _NONE_DROPPED: Final = "No quité ninguna sección."
 _ONE_DROPPED: Final = "Quité 1 sección porque tenía una clave o un código."
 _MANY_DROPPED: Final = "Quité {count} secciones porque tenían una clave o un código."
 _TIME_LINE: Final = "Lectura: {seconds} s."
+#: Words in one shingle of the near-duplicate comparison, and the share of two texts' shingles they
+#: must have in common (the Jaccard index) to be called near-duplicates. A starting value, measured
+#: on invented canaries of 40 sentences (Plan 0093 Task 7): a sentence changed 0.97, five replaced
+#: 0.85, ten replaced 0.72; a template with half its text other 0.45; unrelated prose 0.18 (a tiny
+#: vocabulary). So 0.8 calls a text with up to about a sixth changed a version of the stored one.
+SHINGLE_WORDS: Final = 4
+NEAR_DUPLICATE_AT: Final = 0.8
+_WORD: Final = re.compile(r"\w+")
+_NO_NEAR_DUPLICATE: Final = "No se parece a ningún documento guardado."
+_NEAR_DUPLICATE: Final = "Texto casi igual al de [{source_id}]: {percent} % coincide."
 
 
 @dataclass(frozen=True)
@@ -275,11 +290,13 @@ def _dropped_line(count: int) -> str:
             return _MANY_DROPPED.format(count=count)
 
 
-def report_lines(report: IngestionReport) -> list[str]:
+def report_lines(report: IngestionReport, *, with_time: bool = True) -> list[str]:
     """The report as closed Spanish phrases (neutral tuteo), one per line.
 
     Args:
         report: What the reading found.
+        with_time: Whether to end with the seconds of the reading (the review of a queued job
+            leaves them out: its pages were read days ago, and the cut here takes none).
 
     Returns:
         The pages line (only for a format with pages), the repeated lines, the dropped sections
@@ -297,5 +314,58 @@ def report_lines(report: IngestionReport) -> list[str]:
         )
     lines.append(_REPEATED_LINE.format(count=report.repeated_lines))
     lines.append(_dropped_line(report.sections_dropped))
-    lines.append(_TIME_LINE.format(seconds=round(report.seconds)))
+    if with_time:
+        lines.append(_TIME_LINE.format(seconds=round(report.seconds)))
     return lines
+
+
+@dataclass(frozen=True)
+class NearDuplicate:
+    """The stored source a text is close to: its id and how much of the text they share."""
+
+    source_id: int
+    percent: int
+
+
+def shingles(pages: Sequence[str]) -> frozenset[int]:
+    """The fingerprint of a text: its runs of ``SHINGLE_WORDS`` words, case and punctuation aside.
+
+    The values are ``hash`` of the run, so they mean something only inside this process, which is
+    where they are compared. A text with fewer words than one run has none.
+
+    Args:
+        pages: The text, a page or more.
+    """
+    words = _WORD.findall(" ".join(pages).casefold())
+    return frozenset(
+        hash(tuple(words[start : start + SHINGLE_WORDS]))
+        for start in range(len(words) - SHINGLE_WORDS + 1)
+    )
+
+
+def closest_source(
+    job: frozenset[int], stored: Mapping[int, frozenset[int]]
+) -> NearDuplicate | None:
+    """The stored source whose text shares at least ``NEAR_DUPLICATE_AT`` of its shingles with *job*.
+
+    Args:
+        job: The fingerprint of the job's text (``shingles``).
+        stored: Each stored source's id and fingerprint.
+
+    Returns:
+        The closest one at or over the threshold, or ``None``; a text with no shingles has none.
+    """
+    best: NearDuplicate | None = None
+    for source_id, other in stored.items():
+        union = len(job | other)
+        score = len(job & other) / union if union else 0.0
+        if score >= NEAR_DUPLICATE_AT and (best is None or round(score * 100) > best.percent):
+            best = NearDuplicate(source_id=source_id, percent=round(score * 100))
+    return best
+
+
+def near_duplicate_line(found: NearDuplicate | None) -> str:
+    """The review's line about a near-duplicate: the source id and a percentage, never a text."""
+    if found is None:
+        return _NO_NEAR_DUPLICATE
+    return _NEAR_DUPLICATE.format(source_id=found.source_id, percent=found.percent)

@@ -8,6 +8,7 @@ files only.
 
 from __future__ import annotations
 
+import hashlib
 import sys
 from typing import TYPE_CHECKING
 
@@ -15,6 +16,7 @@ import pytest
 from server.memory import document_extract, document_store
 from server.memory.commissioning import close_commissioning, get_open_commissioning
 from server.memory.document_store import NewSection, NewSource
+from server.settings import settings
 
 from server import db
 from tests.integration.seed_household import NOW
@@ -345,3 +347,32 @@ async def test_the_report_counts_the_pages_of_a_scan(
     assert await _command(seed, terminal) == 0
 
     assert "Páginas: 1 con texto, 2 leídas por OCR, 1 vacía, 1 dudosa." in terminal.text
+
+
+def _brain_bytes() -> bytes:
+    path = settings.brain_db_path
+    return b"".join(p.read_bytes() for p in path.parent.glob(path.name + "*") if p.is_file())
+
+
+async def test_replace_takes_the_original_and_the_wal_bytes_of_the_documents_it_retracts(
+    prepared: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The alta's ``--replace`` deletes outside the register: its caller finishes the job."""
+    monkeypatch.setattr(settings, "documents_dir", tmp_path / "documentos")
+    first = _alta(tmp_path / "uno", _TWO, {"manual.md": _MANUAL, "receta.txt": _RECIPE})
+    assert await _command(first, _Terminal("SI"), apply=True, commissioning=_details()) == 0
+    kept = tmp_path / "documentos" / "originals"
+    kept.mkdir(parents=True)
+    manual_original = kept / f"{hashlib.sha256(_MANUAL.encode()).hexdigest()}.md"
+    manual_original.write_bytes(_MANUAL.encode())  # what a ``docs add`` of the same file kept
+    assert b"zzfiltro" in _brain_bytes()
+    second = _alta(
+        tmp_path / "dos",
+        '[[document]]\nfile = "receta.txt"\ntitle = "Receta nueva"\n',
+        {"receta.txt": _RECIPE + "\nzzotra linea.\n"},
+    )
+
+    assert await _command(second, _Terminal("SI"), apply=True, replace=True) == 0
+
+    assert not manual_original.exists()
+    assert b"zzfiltro" not in _brain_bytes()  # not in the database file, not in its log

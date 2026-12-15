@@ -81,6 +81,8 @@ _MIGRATIONS: tuple[Migration, ...] = (
     Migration(23, "migration_023_documents.sql", rebuild=True),
     Migration(24, "migration_024_document_formats.sql", rebuild=True),
     Migration(25, "migration_025_document_traceability.sql", rebuild=True),
+    Migration(26, "migration_026_document_queue.sql"),
+    Migration(27, "migration_027_document_job_pipeline_version.sql"),
 )
 _conn: aiosqlite.Connection | None = None
 
@@ -109,6 +111,8 @@ _CHECKPOINT_BUSY_MS = 500
 # its own loop. Owning the lock's lifecycle exactly like `_conn`'s keeps a
 # `transaction()` call correct for whatever loop is running now.
 _write_lock: asyncio.Lock | None = None
+#: Whether the open connection runs ``PRAGMA optimize`` when it closes (``open_db(optimize=...)``).
+_optimize_on_close = True
 
 
 @dataclass(frozen=True)
@@ -194,17 +198,22 @@ async def _optimize(conn: aiosqlite.Connection, pragma: str, when: str) -> None:
         await _restore_busy_timeout(conn)
 
 
-async def open_db() -> None:
+async def open_db(*, optimize: bool = True) -> None:
     """Open the global SQLite connection.
 
     Idempotent. Loads the sqlite-vec extension, checks the runtime, configures WAL mode. Any
     failure after the connection is made closes it and resets the module state, so the next
     call starts clean.
 
+    Args:
+        optimize: Run ``PRAGMA optimize`` on open and again on close (the default). The owner's
+            tool passes ``False`` while the server runs: it may write statistics, and a second
+            process must not write outside its one short transaction.
+
     Raises:
         BrainMemoryError: If the DB file cannot be opened or the runtime is not supported.
     """
-    global _conn, _write_lock  # noqa: PLW0603
+    global _conn, _write_lock, _optimize_on_close  # noqa: PLW0603
     if _conn is not None:
         return
 
@@ -236,7 +245,8 @@ async def open_db() -> None:
         # is a decision made here, not an implicit stdlib default.
         await _conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
         await _conn.commit()
-        await _optimize(_conn, _OPTIMIZE_ON_OPEN, "open")
+        if optimize:
+            await _optimize(_conn, _OPTIMIZE_ON_OPEN, "open")
     except BaseException as exc:
         # BaseException on purpose, like `transaction()`: a cancellation is not an `Exception`
         # and would otherwise leave a half-set connection that makes the next `open_db()` return
@@ -252,6 +262,7 @@ async def open_db() -> None:
         report.vec_version,
     )
     _write_lock = asyncio.Lock()
+    _optimize_on_close = optimize
 
 
 async def checkpoint_wal_until_done(attempts: int = 5, pause_s: float = 0.2) -> bool:
@@ -341,13 +352,15 @@ async def close_db() -> None:
     A failing optimize (a lock held by another connection, a connection no longer usable) is
     logged by class and never keeps the connection open (Plan 0078).
     """
-    global _conn, _write_lock  # noqa: PLW0603
+    global _conn, _write_lock, _optimize_on_close  # noqa: PLW0603
     if _conn is None:
         return
-    await _optimize(_conn, "PRAGMA optimize", "close")
+    if _optimize_on_close:
+        await _optimize(_conn, "PRAGMA optimize", "close")
     await _conn.close()
     _conn = None
     _write_lock = None
+    _optimize_on_close = True
 
 
 def get_conn() -> aiosqlite.Connection:

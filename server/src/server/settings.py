@@ -221,6 +221,10 @@ class Settings(BaseSettings):
     # finishing its next page or minute; silence past it kills the child (the page and minute
     # caps bound the whole). Pipec, 2026-11-30: one deadline per page, not a total time.
     document_unit_stall_s: float = Field(default=30.0, gt=0.0)
+    # Plan 0093 Task 14d: the extra seconds a per-unit child gets, on top of the window above, until
+    # it reports its first unit actually read: its interpreter start, imports, the PDF open and the
+    # OCR models' load (about 8 s idle, far more under memory pressure) fall before that unit.
+    document_child_start_s: float = Field(default=60.0, gt=0.0)
     # ADR 0043 decision 4 (Plan 0092 Task 15): the memory, in MB, the child that reads a PDF or a
     # photograph may commit; past it the child dies and the file is refused as too heavy, never
     # the server. Measured on Pipec's Windows laptop (2026-12-07): one A4 scan at 200 DPI peaks at
@@ -229,6 +233,48 @@ class Settings(BaseSettings):
     # Object limits its committed memory): no cap is set on Linux until a Linux host is measured
     # (Pipec, fix round 1); the per-unit deadline and the pixel caps remain there.
     document_child_memory_mb: int = Field(default=1500, gt=0, le=65_536)
+    # ADR 0043 decision 8 (Plan 0093 Task 3, D-29): the seconds after start-up, and after the end
+    # of every turn, during which no background piece (the diary, the recall vectors, the
+    # document queue) calls the model. A starting value; Task 14 measures it on Pipec's laptop.
+    document_queue_quiet_s: PositiveInt = 120
+    # ADR 0043 decision 8 (Plan 0093 Task 2): the folder the owner drops files into. It holds
+    # `inbox/normal/` and `inbox/sensitive/` (the level the folder suggests) and `queue/<job>/`
+    # (a taken file, under a fixed name). One volume, so taking a file is one atomic rename.
+    documents_dir: Path = Path("data/documents")
+    # ADR 0043 decision 8 (Plan 0093 Task 5): the worker that takes the inbox's files and reads the
+    # queued jobs in batches inside the running server. Kill-switch, off in the code: with it off the
+    # worker is never started and the intake never runs. It also needs MEMORY_ENABLED. Every number
+    # below is a starting value, measured in Task 14 on Pipec's laptop.
+    document_queue_enabled: bool = False
+    # Seconds between two ticks of the worker when it had no batch to run; the inbox's stability
+    # rule (the same size and time on two ticks) means a dropped file is taken two ticks later.
+    document_queue_poll_s: float = Field(default=10.0, gt=0.0)
+    # The heavy lane (a scan to OCR, a recording) reads only inside this window, in the household's
+    # local time, or for a job marked «now». `HH:MM-HH:MM`; a window may cross midnight; a window
+    # that ends where it starts is never open.
+    document_queue_window: str = Field(
+        default="01:00-06:00",
+        pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]-([01][0-9]|2[0-3]):[0-5][0-9]$",
+    )
+    # Pages one batch reads before the worker lets go of the child and the gate is looked at again.
+    document_queue_batch_pages: PositiveInt = 10
+    # Minutes of a recording one batch reads (decoded, then heard one window at a time by the
+    # server's own Whisper) before the gate is looked at again. A starting value, measured in Task
+    # 14. At most 20: a batch's windows (2.56 MB each in base64) travel on the child's stdout,
+    # which the reader bounds at 64 MB.
+    document_queue_batch_minutes: int = Field(default=5, gt=0, le=20)
+    # Seconds the worker waits after a batch before it looks for the next one.
+    document_queue_pause_s: float = Field(default=5.0, gt=0.0)
+    # A batch starts only above this much free memory, in MB: the child's own cap
+    # (DOCUMENT_CHILD_MEMORY_MB, 1500) plus about 1 GB, so the model of a turn that arrives
+    # mid-batch still finds room while the child is being killed. Unknown free memory starts none.
+    document_queue_min_free_mb: PositiveInt = 2500
+    # ADR 0043 decision 8 (Plan 0093 Task 7, D-8): days a job may wait read, unreviewed, before the
+    # worker cancels it (counted from when it reached `read`). A starting value.
+    document_queue_review_days: PositiveInt = 14
+    # Days `iroko-admin docs queue` keeps listing the closed reason of a refused or cancelled job.
+    # Its own setting: it only decides what the owner sees, never what the worker does.
+    document_queue_ended_days: PositiveInt = 14
     robot_character: str = "iroko"
     # Re-read character markdown profiles from disk on every request when
     # they change (prompt-engineering aid). OFF by default: production loads

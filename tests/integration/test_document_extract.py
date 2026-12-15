@@ -6,6 +6,7 @@ an invented canary written into a temporary folder; the bench's PDF is the track
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -136,6 +137,7 @@ def test_a_parser_that_hangs_is_killed_at_the_limit(
     monkeypatch.setattr(document_extract, "_child_command", hanging)
     monkeypatch.setattr(document_extract, "EXTRACT_TIMEOUT_S", 1.0)
     monkeypatch.setattr(settings, "document_unit_stall_s", 1.0)  # a PDF has no total limit
+    monkeypatch.setattr(settings, "document_child_start_s", 0.01)
 
     with pytest.raises(DocumentRefusedError) as raised:
         extract_text(_FIXTURES / "guia-cuidados-rodilla.pdf")
@@ -229,6 +231,38 @@ def test_a_pdf_is_not_bound_by_the_total_limit_once_the_child_reports_its_pages(
     assert extract_text(_FIXTURES / "guia-cuidados-rodilla.pdf").pages == ("zzcanaryzz",)
 
 
+def test_a_slow_start_is_not_a_stall_until_the_first_page_is_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Plan 0093 Task 14d: the child's start-up and load fall in the allowance, not the stall."""
+    _fake_child(
+        monkeypatch,
+        "time.sleep(2)\n"  # longer than the stall below: the interpreter and the OCR loading
+        "sys.stderr.write(f'{T} progress 0 1\\n'); sys.stderr.flush()\n"
+        "sys.stderr.write(f'{T} progress 1 1\\n'); sys.stderr.flush()\n"
+        "sys.stdout.write(P('zzcanaryzz'))\n",
+    )
+    monkeypatch.setattr(settings, "document_unit_stall_s", 1.0)
+    monkeypatch.setattr(settings, "document_child_start_s", 30.0)
+
+    assert extract_text(_FIXTURES / "guia-cuidados-rodilla.pdf").pages == ("zzcanaryzz",)
+
+
+def test_a_silence_after_the_first_page_is_a_stall_whatever_the_start_allowance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fake_child(
+        monkeypatch,
+        "sys.stderr.write(f'{T} progress 1 4\\n'); sys.stderr.flush()\ntime.sleep(8)\n",
+    )
+    monkeypatch.setattr(settings, "document_unit_stall_s", 1.0)
+    monkeypatch.setattr(settings, "document_child_start_s", 60.0)
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        extract_text(_FIXTURES / "guia-cuidados-rodilla.pdf")
+    assert "tardó demasiado" in raised.value.reason
+
+
 def test_a_progress_line_without_the_run_s_token_buys_no_time(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -242,6 +276,7 @@ def test_a_progress_line_without_the_run_s_token_buys_no_time(
     )
     monkeypatch.setattr(document_extract, "EXTRACT_TIMEOUT_S", 1.0)
     monkeypatch.setattr(settings, "document_unit_stall_s", 1.0)
+    monkeypatch.setattr(settings, "document_child_start_s", 0.01)
 
     with pytest.raises(DocumentRefusedError) as raised:
         extract_text(
@@ -604,6 +639,9 @@ def _fake_file(tmp_path: Path, suffix: str) -> Path:
 
 def _stall_at(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
     monkeypatch.setattr(settings, "document_unit_stall_s", seconds)
+    # The start allowance is its own rule (tests/unit/test_document_child_watch.py): here a child
+    # that says nothing is killed at the stall, so the first window is not lengthened.
+    monkeypatch.setattr(settings, "document_child_start_s", 0.01)
 
 
 # The deadline per unit of these tests leaves room for a child's start-up on a busy machine; a
@@ -1045,3 +1083,53 @@ def test_a_rendered_page_is_a_view_of_the_bitmap_that_outlives_the_document(
     assert frame.shape[2] == 3  # BGR, as the OCR reads it (the renderer rounds the size up)
     assert not frame.flags.owndata
     assert int(frame.min()) == 0  # still readable: the black text is in the buffer
+
+
+# --- the child's side of a range (Plan 0093 Task 4; its parent is ``document_range``) -------------
+
+_GUIDE_PDF = _FIXTURES / "guia-cuidados-rodilla.pdf"
+
+
+def test_the_child_is_asked_for_a_range_after_its_memory_cap_and_before_the_file() -> None:
+    command = document_extract._child_command(_GUIDE_PDF, "pdf", "zz", unit_range=(10, 5))
+
+    assert list(command[-5:-1]) == ["--first", "10", "--count", "5"]
+    assert command[-1].endswith(_GUIDE_PDF.name)
+    assert "--first" not in document_extract._child_command(_GUIDE_PDF, "pdf", "zz")
+
+
+def test_the_real_child_emits_exactly_the_pages_of_its_range_with_the_same_protocol_lines() -> None:
+    command = [
+        sys.executable, "-I", "-m", "server.memory.document_extract",
+        "--format", "pdf", "--token", "zz", "--first", "1", "--count", "1", str(_GUIDE_PDF),
+    ]  # fmt: skip
+
+    done = subprocess.run(command, capture_output=True, timeout=60, check=False)  # noqa: S603
+
+    assert done.returncode == 0
+    lines = done.stdout.splitlines()
+    assert len(lines) == 1  # one unit, nothing else on stdout
+    assert lines[0].startswith(b"zz unit ")
+    unit = json.loads(lines[0].removeprefix(b"zz unit "))
+    assert unit["index"] == 1
+    assert "cada ocho horas" in unit["text"]
+    assert (unit["confidence"], unit["ocr"]) == (None, False)
+    protocol = [line for line in done.stderr.splitlines() if line.startswith(b"zz progress")]
+    assert protocol == [b"zz progress 0 3", b"zz progress 2 3"]
+
+
+def test_extract_text_keeps_its_synchronous_whole_file_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``iroko-admin docs add`` reads the whole file with no range and no event loop."""
+    seen: list[tuple[object, ...]] = []
+
+    def command(*arguments: object, **options: object) -> Sequence[str]:
+        seen.append((*arguments, *options.items()))
+        return [sys.executable, "-c", _SAY + "sys.stdout.write(P('zzcanaryzz'))", str(arguments[2])]
+
+    monkeypatch.setattr(document_extract, "_child_command", command)
+
+    assert extract_text(_GUIDE_PDF).pages == ("zzcanaryzz",)
+    assert len(seen) == 1
+    assert len(seen[0]) == 3  # path, stored format, token: no range

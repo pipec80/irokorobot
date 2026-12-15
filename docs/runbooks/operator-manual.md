@@ -1260,6 +1260,17 @@ without the PIN; a dry run (`--dry-run`) stops after the counts and writes nothi
 `DOCUMENT_MAX_DISTANCE` (0.22) and `DOCUMENT_WORD_MAX_DISTANCE` (0.61) are the thresholds Pipec
 chose on the bench; leave them.
 
+**Drop a file into the running server (Plan 0093).** Copy a file into `data/documents/inbox/normal/`
+or `inbox/sensitive/`; the server's queue takes it only when nobody is talking to the robot: the open
+conversation segment must close first (180 s of silence) and the quiet period must pass, so expect
+about three minutes. Files with a text layer are read at once; scans, audio and video wait for the
+night window (`DOCUMENT_QUEUE_WINDOW`, `01:00-06:00`) unless you run `just admin docs queue --now <job>`.
+The queue waits while the free memory is under `DOCUMENT_QUEUE_MIN_FREE_MB`. Then
+`just admin docs pending` lists what waits for review and `just admin docs review <job>` (or `--all`,
+`--rereads`) records your approval under the PIN; the server stores it at its next idle moment. These
+three commands work **while the server runs**; `add`, `replace` and `remove` below keep it stopped.
+A PDF with links or actions is refused ([ADR 0042](../adr/0042-the-threat-model-of-a-loaded-file.md)).
+
 **Load, list and remove.** Run these with the server stopped. Each asks for the PIN first and
 writes one audit row, with no title or text:
 

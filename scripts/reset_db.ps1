@@ -8,7 +8,9 @@
 # Usage: just reset-db
 #        powershell.exe -File scripts/reset_db.ps1 -Port 9000
 # The database is the one the server would open: BRAIN_DB_PATH (environment, then
-# .env), else data/omnibot.db (Plan 0071). Its -wal and -shm go into the backup too.
+# .env), else data/omnibot.db (Plan 0071). Its -wal and -shm go into the backup too. The kept
+# originals and the queue folders (DOCUMENTS_DIR, else data/documents) are deleted with it and are
+# never in the backup; the inbox stays (Plan 0093 Task 8).
 param(
     # Server port to health-check. 0 means "not provided" (ports are never 0);
     # falls back to SERVER_PORT in .env, then to 8000. See Resolve-ServerPort.
@@ -71,6 +73,68 @@ function Resolve-DbPath {
     }
     $combined = [System.IO.Path]::Combine((Get-Location).Path, $configured)
     return [System.IO.Path]::GetFullPath($combined)
+}
+
+function Resolve-DocumentsDir {
+    <#
+    .SYNOPSIS
+        Resolves the documents folder the server would use (Plan 0093 Task 8).
+    .DESCRIPTION
+        Order: DOCUMENTS_DIR in the environment > DOCUMENTS_DIR read from a .env file
+        (if present) > data/documents. Holds inbox/, queue/ and originals/. Returns a full path.
+    #>
+    param(
+        [string]$EnvFilePath
+    )
+    $configured = $env:DOCUMENTS_DIR
+    if (-not $configured -and (Test-Path $EnvFilePath)) {
+        $match = Select-String -Path $EnvFilePath -Pattern '^\s*DOCUMENTS_DIR\s*=\s*(.+?)\s*$'
+        if ($match) {
+            $configured = $match[0].Matches[0].Groups[1].Value.Trim('"', "'")
+        }
+    }
+    if (-not $configured) {
+        $configured = "data/documents"
+    }
+    $combined = [System.IO.Path]::Combine((Get-Location).Path, $configured)
+    return [System.IO.Path]::GetFullPath($combined)
+}
+
+function Clear-DocumentFiles {
+    <#
+    .SYNOPSIS
+        Deletes the kept originals and the queue's folders; the inbox is left alone.
+    .DESCRIPTION
+        originals/ and queue/ hold the files of documents the owner loaded, medical ones
+        included, so a reset that wipes the database wipes them too. They are never part of
+        the backup. A link or junction in place of either folder is removed as an entry and
+        never followed. A DOCUMENTS_DIR that is not strictly inside the project's data folder
+        (-DataRoot) is refused with a message and nothing is deleted there, so a stray setting
+        can never point this delete at another part of the disk. Returns $true when the folders
+        were cleared (or were not there), $false when the delete was refused.
+    #>
+    param(
+        [string]$DocumentsDir,
+        [string]$DataRoot
+    )
+    $documentsFull = [System.IO.Path]::GetFullPath($DocumentsDir).TrimEnd('\', '/')
+    $dataFull = [System.IO.Path]::GetFullPath($DataRoot).TrimEnd('\', '/')
+    $prefix = $dataFull + [System.IO.Path]::DirectorySeparatorChar
+    if (-not $documentsFull.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Write-Host "REFUSED: the documents folder is not inside the project's data folder ($dataFull): originals/ and queue/ were NOT deleted."
+        return $false
+    }
+    foreach ($name in @("originals", "queue")) {
+        $path = Join-Path $documentsFull $name
+        $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        if (-not $item) { continue }
+        if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            $item.Delete()
+        } else {
+            Remove-Item -LiteralPath $path -Recurse -Force
+        }
+    }
+    return $true
 }
 
 function Copy-DbWithSidecars {
@@ -144,6 +208,14 @@ Remove-Item $dbPath -Force
 foreach ($suffix in @("-wal", "-shm")) {
     $sidecar = "$dbPath$suffix"
     if (Test-Path $sidecar) { Remove-Item $sidecar -Force }
+}
+
+# 4. The files of the documents the database described: kept originals and the queue (never in
+#    the backup above). The inbox is the owner's own drop folder and stays.
+$documentsDir = Resolve-DocumentsDir -EnvFilePath $envFilePath
+$dataRoot = Join-Path (Get-Location).Path "data"
+if (Clear-DocumentFiles -DocumentsDir $documentsDir -DataRoot $dataRoot) {
+    Write-Host "Documents cleared: originals/ and queue/ under $documentsDir (inbox/ untouched)."
 }
 
 Write-Host "DB reset OK. Backup: $backupPath"

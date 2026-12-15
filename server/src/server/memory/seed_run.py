@@ -24,6 +24,7 @@ from server.memory.commissioning import (
     record_import,
     set_section_status,
 )
+from server.memory.document_originals_sweep import sweep_owed_originals
 from server.memory.document_store import NewSource, insert_source, source_id_of
 from server.memory.seed_import import (
     OperationOutcome,
@@ -225,7 +226,8 @@ async def run_seed(
         approved: The interviewer answered ``SI`` to the owner's review question.
         commissioning: The interviewer's declaration; required only when no record is open.
         replace: First retract what earlier imports wrote (``seed_replace``), inside the same
-            transaction; refused once the robot learned anything by voice.
+            transaction (durable); refused once the robot learned anything by voice. Once it is
+            committed and checkpointed, the kept originals of the retracted documents are unlinked.
         now: UTC ISO 8601 with microseconds; every row and the record share it.
         documents: The manifest's documents (Plan 0088 D-16), stored in the same transaction;
             with ``replace`` they replace only the documents an earlier alta loaded.
@@ -258,9 +260,14 @@ async def run_seed(
         documents=documents,
     )
     try:
-        async with db.transaction():
+        # ``--replace`` deletes documents outside the deletion register: its commit is durable
+        # before any original is unlinked (the trigger of migration 026 owed them).
+        async with db.transaction(durable=request.replace):
             report = await _transaction_body(loaded, plan, opened, request)
     except _RollbackError as rollback:
         report = rollback.report
+    if report.applied and request.replace:
+        await db.checkpoint_wal_until_done()
+        await sweep_owed_originals()
     _announce(report, loaded)
     return report

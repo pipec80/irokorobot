@@ -5,8 +5,8 @@ it holds and how long it lives. It is checked by tests: `tests/unit/test_schema_
 when a table or a column of a clean, fully migrated database is missing here (or documented here
 and absent from the schema), when a table has no primary key, when a foreign key has no full index,
 when a table this plan touched leaves a foreign key on SQLite's default rule, or when a section
-lacks a field below. Schema version at the time of writing: **22** (Plan 0085, ADR 0038,
-ADR 0032 decision 1; Plan 0086 added `archived_at`; Plan 0087 the audit kind of an export). Counts about the data itself come from `iroko-admin health`, never from here.
+lacks a field below. Schema version at the time of writing: **26** (Plan 0085, ADR 0038,
+ADR 0032 decision 1; Plan 0086 added `archived_at`; Plan 0087 the audit kind of an export; Plan 0093 the document loading queue). Counts about the data itself come from `iroko-admin health`, never from here.
 
 How to read a table section:
 
@@ -273,6 +273,64 @@ The table is STRICT. `length` of a BLOB counts bytes on every supported SQLite (
 | `conversation_turns_record_idx` | `record_id, said_at, id` | the turns of a record in order; the CASCADE |
 | (automatic, from UNIQUE) | `correlation_id` | the turn of a request |
 
+### document_job_units
+
+- **Purpose:** The text of each unit (a page, a minute, a sheet) of a file being read, kept so a reading a restart interrupted goes on from the last unit (Plan 0093, ADR 0043 decision 8).
+- **Owner module:** `memory/document_jobs.py`
+- **Domain:** memory
+- **Classification:** document content (the text of a document not yet stored)
+- **Retention:** Deleted when its job ends (`finish`: the same durable transaction, then the write-ahead log is checkpointed until done, ADR 0038 decision 4) and with its job by CASCADE; never read once the job is final.
+
+| Column | Type | Rules |
+|---|---|---|
+| `job_id` | INTEGER | NOT NULL, FK `document_jobs`, CASCADE; part of the primary key |
+| `unit_index` | INTEGER | NOT NULL, from 0; part of the primary key, so a unit is staged once per index (`stage_unit` is an upsert) |
+| `text` | TEXT | NOT NULL, the unit's text |
+| `ocr_confidence` | REAL | the lowest OCR line confidence of its text, 0 to 1; NULL when no OCR read it |
+
+| Index | Columns | Query it serves |
+|---|---|---|
+| (automatic, from the primary key) | `job_id, unit_index` | the units of a job in order; the CASCADE from a deleted job |
+
+### document_jobs
+
+- **Purpose:** One file the owner asked to load: waiting, being read, read and waiting for approval, or ended (Plan 0093, ADR 0043 decisions 8 and 9). `state` walks `queued`, `reading`, `read`, `approved` and ends `stored`, `refused` or `cancelled`; the code holds the table of legal moves.
+- **Owner module:** `memory/document_jobs.py`
+- **Domain:** memory
+- **Classification:** document content while the job is live (the file name and the title may be sensitive; never logged); system state once it has ended
+- **Retention:** A live job holds its file name, and its title and date once approved. When the job ends (by `finish`, or by the trigger `document_sources_forgotten` when the source it would store, replace or re-read is deleted: it erases the same columns and the units, with the wall-clock instant in the form Python writes, a trigger taking no arguments; the same file hash is not scoped to an owner, a job having no owner column, which the `family` profile must revisit), `finish` sets `file_name`, `title` and `document_date` to NULL and deletes its units in the same durable transaction, then checkpoints the log until done: the row stays as a record of how the file ended (hash, counts, state, reason, lane, format, level, times) with no text about the document. A live job holds its file hash unique; an ended one frees it.
+
+| Column | Type | Rules |
+|---|---|---|
+| `id` | INTEGER | primary key, AUTOINCREMENT |
+| `file_sha256` | TEXT | NOT NULL, the file's SHA-256 (64 hex characters); unique among the live jobs (partial index) |
+| `file_name` | TEXT | 1 to 255 characters: the original name, kept only to suggest a title; NOT NULL while the job is live (a table CHECK), NULL once it has ended |
+| `format` | TEXT | NOT NULL, `md`, `txt`, `pdf`, `docx`, `xlsx`, `csv`, `image`, `audio` or `video` |
+| `lane` | TEXT | NOT NULL, `light` or `heavy`: which worker reads it |
+| `suggested_level` | TEXT | NOT NULL, `normal` or `sensitive`: the level the reading suggests |
+| `state` | TEXT | NOT NULL, `queued` (default), `reading`, `read`, `approved`, `stored`, `refused` or `cancelled`; the last three are final |
+| `units_total` | INTEGER | NOT NULL, default 0, at least 0: how many units the file has (0 when unknown) |
+| `units_done` | INTEGER | NOT NULL, default 0: how many units are staged (set by `stage_unit`) |
+| `unit_failures` | INTEGER | NOT NULL, default 0: how many times in a row the job has failed at the same unit, its next unread one (a batch that reads past it resets it to 0; the worker refuses the job at the third) |
+| `read_now` | INTEGER | NOT NULL, default 0, `0` or `1`: the owner's mark «read this one now» (`docs queue --now`, written while the server runs); the worker reads a heavy job outside the night window only when it is `1` |
+| `storing` | INTEGER | NOT NULL, default 0, `0` or `1`, only while the job is `approved`: the server's claim on a job it is about to store (set before anything irreversible is written, cleared when the job ends or at the next start); the owner's cancel refuses a claimed job |
+| `stored_source_id` | INTEGER | FK `document_sources`, SET NULL, only while `approved` or `stored`: the source the server wrote for this job, recorded in the transaction that writes it; after a crash it tells the job's own source from another source with the same bytes. The trigger `document_sources_forgotten` ends a live job whose stored source is deleted, so the SET NULL never leaves a live job that would store the document again |
+| `refusal_reason` | TEXT | 1 to 200 characters, one of the closed Spanish reasons (the code checks the set); required when the state is `refused`; a `cancelled` job may carry one |
+| `replaces_source_id` | INTEGER | FK `document_sources`, SET NULL: the source a re-read or an approved new version replaces. Deleting that source first ends, in the same transaction, the live jobs that replace it (trigger `document_sources_forgotten`), except a claimed job (`storing = 1`) that has stored nothing: it is the one doing the replacement |
+| `title` | TEXT | 1 to 120 characters; set by `approve`, required when the state is `approved`, NULL once the job has ended |
+| `level` | TEXT | `normal` or `sensitive`; set by `approve`, required when the state is `approved`; kept when the job ends (it names no document) |
+| `document_date` | TEXT | an ISO day (`YYYY-MM-DD`, a real calendar day) or NULL: the date the document is about, set by `approve`, NULL once the job has ended |
+| `created_at` | TEXT | exact instant, NOT NULL |
+| `updated_at` | TEXT | exact instant, NOT NULL: the last state change or staged unit |
+| `pipeline_version` | TEXT | 1 to 200 characters or NULL (migration 027, Plan 0093 Task 14f): the pipeline version a queued re-read was made for (`current_pipeline_version()` when `queue_rereads` queued it); NULL for any other job. An ended re-read blocks its source from being queued again only for that same version, never for a newer one; an ended job with no version never blocks |
+
+| Index | Columns | Query it serves |
+|---|---|---|
+| `document_jobs_live_file_idx` | `file_sha256` where `state` is live (`queued`, `reading`, `read`, `approved`) | unique: the same file once among the live jobs |
+| `document_jobs_claim_idx` | `state, lane, id` | the next job of a lane: the oldest reading, else the oldest queued; the live list |
+| `document_jobs_replaces_idx` | `replaces_source_id` | the SET NULL when the source a job replaces is deleted |
+| `document_jobs_stored_source_idx` | `stored_source_id` | the SET NULL when the source a job stored is deleted |
+
 ### document_sections
 
 - **Purpose:** One section of an owner's document: its text cut under the embedding model's window, with its heading path (Plan 0088, ADR 0034). Searched by words and by vector.
@@ -338,7 +396,7 @@ The table is STRICT. `length` of a BLOB counts bytes on every supported SQLite (
 - **Owner module:** `memory/document_store.py`
 - **Domain:** memory
 - **Classification:** document content (the title may be sensitive)
-- **Retention:** Kept until the owner removes it (`iroko-admin docs remove`: a `document` line in the deletion register, then a physical delete of the source, its sections, word rows and vectors); deleted with its owner (CASCADE).
+- **Retention:** Kept until the owner removes it (`iroko-admin docs remove`: a `document` line in the deletion register, then a physical delete of the source, its sections, word rows and vectors); deleted with its owner (CASCADE). Deleting a source by any path fires the trigger `document_sources_forgotten` (BEFORE DELETE, migration 026), in the same transaction: it lists the source's hash in the `meta` key `document_originals_owed` and ends the live jobs that would store it again. Once the deletion is durable the server unlinks the kept original (`originals/<sha256><suffix>`, outside the database) unless a stored source or a live job holds the same bytes (`document_originals_sweep`, after a `forget`, after the alta's `--replace`, and at every start). Only a hash a deleted source named is unlinked, never a file the database has not heard of; `docs add` and `docs replace` owe the hash before copying a file, and storing a source takes its hash off the list in its own transaction, so a copy a crash left without a source is found by the next sweep. A database restored from an older backup replays the owner's later deletions, their originals included.
 
 | Column | Type | Rules |
 |---|---|---|
@@ -353,6 +411,7 @@ The table is STRICT. `length` of a BLOB counts bytes on every supported SQLite (
 | `loaded_by_entity_id` | INTEGER | FK `entities`, SET NULL: who loaded it |
 | `sections` | INTEGER | NOT NULL, how many sections it has |
 | `characters` | INTEGER | NOT NULL, how many characters its sections hold |
+| `document_date` | TEXT | an ISO day (`YYYY-MM-DD`, a real calendar day) or NULL: the date the document is about, which the owner may give on approval (Plan 0093, migration 026); NULL for every row stored before it. Written by `insert_source` from `NewSource` |
 | `pipeline_version` | TEXT | NOT NULL, 1 to 200 characters, default `legacy`: the extractor, chunker, contextualizer and embedding model that read it (Plan 0092, migration 025). `legacy` marks every row stored before the migration and any caller that sets none; written by `insert_source` from `NewSource` |
 
 | Index | Columns | Query it serves |
@@ -604,7 +663,7 @@ The table is STRICT.
 - **Owner module:** `memory/meta.py`
 - **Domain:** administration
 - **Classification:** system state
-- **Retention:** Kept; a flag is overwritten in place.
+- **Retention:** Kept; a flag is overwritten in place. `deletion_register_seq` is the register's replay marker; `deletion_register_waiting` the lines a key refused; `document_originals_owed` the comma separated hashes of deleted document sources whose kept original is still to be unlinked (written by the trigger `document_sources_forgotten`, by `docs add` and `docs replace` before a copy, and settled by the sweep or by storing a source with that hash).
 
 | Column | Type | Rules |
 |---|---|---|

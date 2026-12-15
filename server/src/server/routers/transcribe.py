@@ -9,7 +9,7 @@ from datetime import UTC, date, datetime
 from functools import partial
 import logging
 import time
-from typing import Annotated
+from typing import Annotated, Final
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, UploadFile
@@ -25,6 +25,8 @@ from server.cognition.controller import (
     CognitiveController,
     ConsentResolver,
     DocumentAnswerer,
+    HeldTitleFinder,
+    HeldTitleHint,
     MemoryAnswerer,
     MemoryChanger,
     PaperAnswerer,
@@ -38,6 +40,7 @@ from server.cognition.generic_identity import (
     GenericIdentification,
     identify_generic_speaker,
 )
+from server.cognition.held_titles import held_title_cue
 from server.cognition.household_tools import HouseholdKnowledgeTools
 from server.cognition.identity import ActivePersonContext
 from server.cognition.identity_fusion import FusedIdentityResolver, build_fused_identity_resolver
@@ -90,9 +93,11 @@ from server.memory.candidate_proposal import propose_candidates
 from server.memory.candidate_types import CandidateChannel
 from server.memory.continuity import ContinuityTurn
 from server.memory.conversation_capture import capture_turn
-from server.memory.document_access import document_reply
+from server.memory.document_access import document_reply, readable_levels
+from server.memory.document_followup import FOLLOWUP_SLOT
 from server.memory.document_index import backfill_sections
 from server.memory.document_secrets import flags_secret
+from server.memory.document_store import DocumentLevel, readable_titles
 from server.memory.entity_labels import read_household_names
 from server.memory.household_authorization import record_authorization_decision
 from server.memory.household_time import household_day, household_today
@@ -101,6 +106,7 @@ from server.memory.memory_change_dialogue import (
     has_any_pending_change,
     propose_change,
 )
+from server.memory.owner_credentials import get_ready_owner
 from server.memory.pending_follow_up import (
     FollowUpPreparer,
     PendingFollowUp,
@@ -417,6 +423,8 @@ def _voice_controller(
         # Plan 0083: when a told event happened; inert without the recall answerer.
         occurred_time=occurred_time_on(),
         document_answerer=_document_answerer(client, request_identity),
+        held_title_finder=_held_title_finder(request_identity),
+        held_title_hint=_held_title_hint(),
         text_reader=_text_reader(client, request_identity, frame),
         reading_keeper=_reading_keeper(client, request_identity),
         paper_answerer=_paper_answerer(request_identity),
@@ -696,17 +704,101 @@ def _document_answerer(
     async def answer(
         actor: ActivePersonContext, cue: DocumentCue, event: CognitiveEvent[TextTurnPayload]
     ) -> DocumentReply:
-        return await document_reply(
+        now = utc_now()
+        source: int | None = None
+        if cue.followup:
+            # The slot only yields a source id: the read below is the whole ``document_reply``.
+            source = (
+                None if actor.person_id is None else FOLLOWUP_SLOT.source_for(actor.person_id, now)
+            )
+            if source is None:
+                return DocumentReply(text=None, scope_found=False)
+        reply = await document_reply(
             actor,
             cue,
             question=event.payload.message,
             faces=request_identity.fused.last_reason,
             correlation_id=event.correlation_id,
-            now=utc_now(),
+            now=now,
             client=client,
+            source_id=source,
         )
+        _follow_the_answer(actor, cue, reply, now)
+        return reply
 
     return answer
+
+
+def _follow_the_answer(
+    actor: ActivePersonContext, cue: DocumentCue, reply: DocumentReply, now: datetime
+) -> None:
+    """Keep the one document an answer named for its person; another kind of answer ends it.
+
+    A listing or an answer from several documents names none, so the old one is dropped; a
+    follow-up that found its source gone drops it too. A refusal changes nothing (D-27).
+    """
+    if actor.person_id is None or reply.denied:
+        return
+    if reply.source_id is not None:
+        FOLLOWUP_SLOT.remember(actor.person_id, reply.source_id, now)
+    elif reply.found or (cue.followup and not reply.scope_found):
+        FOLLOWUP_SLOT.reset()
+
+
+# A ``sensitive`` title never reaches the hint: the hint runs before anyone is identified, and a
+# question that names one would take longer than one that does not (a timing signal to a
+# stranger). A sensitive document is asked by its cue («mi informe …»), as before Task 13.
+_HINT_LEVELS: Final[frozenset[DocumentLevel]] = frozenset(("normal",))
+
+
+def _held_title_hint() -> HeldTitleHint | None:
+    """Return the text-only check of a held title, or ``None`` with a switch off (D-28).
+
+    It compares the ready owner's ``normal`` titles by the words alone, so the face and the
+    voice are judged only when one may match; it answers nothing and logs no title. The finder
+    then reads the titles again at the levels the identified speaker may hear.
+    """
+    if not (settings.memory_enabled and settings.documents_enabled):
+        return None
+
+    async def hint(message: str) -> bool:
+        try:
+            owner = await get_ready_owner()
+            if owner is None:
+                return False
+            held = await readable_titles(owner_entity_id=owner, levels=_HINT_LEVELS)
+        except Exception as exc:  # seam boundary: unreadable titles are no cue, the turn goes on
+            logger.warning("Held titles unreadable (%s)", type(exc).__name__)
+            return False
+        return held_title_cue(message, [title.title for title in held]) is not None
+
+    return hint
+
+
+def _held_title_finder(request_identity: _RequestIdentity) -> HeldTitleFinder | None:
+    """Return the finder of a held title said with no cue, or ``None`` with a switch off (D-28).
+
+    The controller calls it only for the identified speaker. It reads that speaker's titles at
+    this turn's levels (a second face leaves the ``sensitive`` ones out), compares them to the
+    question and gives the cue; the titles go nowhere else and are never logged.
+    """
+    if not (settings.memory_enabled and settings.documents_enabled):
+        return None
+
+    async def find(
+        actor: ActivePersonContext, event: CognitiveEvent[TextTurnPayload]
+    ) -> DocumentCue | None:
+        if actor.person_id is None or not may_read_own_memory(actor):
+            return None
+        levels = readable_levels(request_identity.fused.last_reason)
+        try:
+            held = await readable_titles(owner_entity_id=actor.person_id, levels=levels)
+        except Exception as exc:  # seam boundary: unreadable titles are no cue, the turn goes on
+            logger.warning("Held titles unreadable (%s)", type(exc).__name__)
+            return None
+        return held_title_cue(event.payload.message, [title.title for title in held])
+
+    return find
 
 
 def _reading_on() -> bool:
@@ -802,9 +894,13 @@ def _reading_keeper(
     async def _keep(event: CognitiveEvent[TextTurnPayload], wants: bool) -> KeepOutcome:
         now = utc_now()
         READING_SLOT.begin_turn()
-        if not READING_SLOT.is_open(now):
+        paper_waits = READING_SLOT.is_open(now)
+        if not (paper_waits or FOLLOWUP_SLOT.is_open(now)):
             return KeepOutcome.NO_SLOT
         actor = await request_identity.peek_actor(event)
+        FOLLOWUP_SLOT.observe(actor.person_id, now)  # another person speaking ends it (D-27)
+        if not paper_waits:
+            return KeepOutcome.NO_SLOT
         READING_SLOT.observe(actor.person_id, now)
         if not wants or actor.person_id is None or not may_read_own_memory(actor):
             return KeepOutcome.NOT_KEPT

@@ -9,9 +9,10 @@ Nothing here logs a title or a text.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date
 import hashlib
 import sqlite3
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final, Literal, cast
 
 import sqlite_vec
 
@@ -19,11 +20,13 @@ from server import db
 from server.exceptions import BrainMemoryError
 from server.memory.document_language import detect_language
 from server.memory.document_lexical import fold_lexical
+from server.memory.document_originals_owed import settle_in
 from server.memory.embeddings import EMBEDDING_DIM
 from server.memory.export_model import StoredRows, fetch_count, fetch_stored_rows
 from server.memory.recall_store import count_rows
 from server.memory.retrieval import match_expression
 from server.settings import settings
+from server.timestamps import day_text
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -39,6 +42,7 @@ __all__ = [
     "DocumentHit",
     "DocumentIndexHealth",
     "DocumentLevel",
+    "DocumentListing",
     "DocumentOutline",
     "DocumentSearch",
     "DocumentSection",
@@ -46,6 +50,8 @@ __all__ = [
     "NewSection",
     "NewSource",
     "OutlineEntry",
+    "PipelineSource",
+    "ReadableTitle",
     "SectionContext",
     "count_sections_of_another_model",
     "current_pipeline_version",
@@ -54,21 +60,29 @@ __all__ = [
     "document_index_health",
     "insert_source",
     "mark_section_refused",
+    "move_pipeline_version",
+    "other_pipeline_sources",
     "outline_entries",
     "projection_counts",
     "readable_titles",
+    "recent_titles",
+    "section_bodies_of",
     "section_contexts",
     "section_distances_of",
     "section_lexical_hits",
     "section_vector_hits",
     "sections_by_id",
     "sections_for_export",
+    "sections_to_embed_in",
     "sections_without_vector",
+    "source_by_hash",
     "source_id_of",
     "sources_for_export",
     "sources_of",
     "sources_with_other_pipeline",
     "store_section_vector",
+    "stored_hashes",
+    "stricter",
 ]
 
 type DocumentLevel = Literal["normal", "sensitive"]
@@ -86,7 +100,7 @@ LEGACY_PIPELINE_VERSION: Final = "legacy"
 # (ADR 0043 decision 2); the embedding model joins them from the settings. Raise a stage's number
 # when its output changes: the sources read by the old one are then listed to be read again.
 _PIPELINE_STAGES: Final = "extractor=pages-v2;chunker=sections-v2;contextualizer=header-v1"
-_SOURCE_COLUMNS: Final = "id, title, format, level, loaded_at, sections, characters"
+_SOURCE_COLUMNS: Final = "id, title, format, level, loaded_at, sections, characters, document_date"
 # The sections to (re-)embed, oldest first: no vector, or a vector of another model; a section the
 # configured model refused as too long (D-10) is not offered to it again.
 _SECTIONS_TO_EMBED_SQL: Final = (
@@ -96,6 +110,17 @@ _SECTIONS_TO_EMBED_SQL: Final = (
     "UNION ALL SELECT id FROM document_sections WHERE embedding_model > ?1) "
     "AND (vector_refused_by IS NULL OR vector_refused_by <> ?1) ORDER BY id LIMIT ?2"
 )
+
+
+def stricter(first: DocumentLevel, second: str) -> DocumentLevel:
+    """The stricter of two levels: ``sensitive`` wins over ``normal`` (SEC-I1).
+
+    *second* may be a stored level read from a row (a plain ``str`` the table's CHECK keeps in the set).
+
+    The one home of the rule: a review that approves a re-read or a version takes it, and the store
+    takes it again so that a replacement never weakens what it replaces.
+    """
+    return "sensitive" if "sensitive" in {first, second} else "normal"
 
 
 def current_pipeline_version() -> str:
@@ -116,7 +141,8 @@ class NewSource:
     """One source to insert; its ``repr`` never shows the title.
 
     ``pipeline_version`` is the current one unless the caller names another (a source read by an
-    older pipeline).
+    older pipeline). ``document_date`` is the day the document is about, or ``None`` when the owner
+    gave none (stored as ``YYYY-MM-DD``).
     """
 
     owner_entity_id: int
@@ -128,6 +154,7 @@ class NewSource:
     loaded_at: str
     loaded_by_entity_id: int | None
     pipeline_version: str = field(default_factory=current_pipeline_version)
+    document_date: date | None = None
 
 
 @dataclass(frozen=True)
@@ -175,6 +202,7 @@ class DocumentSource:
     loaded_at: str
     sections: int
     characters: int
+    document_date: date | None = None
 
 
 @dataclass(frozen=True)
@@ -191,6 +219,30 @@ class DocumentSection:
     page_to: int | None = None
     ocr_confidence: float | None = None
     language: str | None = None
+    #: The day the section's document is about, or ``None`` (the owner gave none).
+    document_date: date | None = None
+
+
+@dataclass(frozen=True)
+class ReadableTitle:
+    """A readable source's id, title and document date (the title step reads them together)."""
+
+    source_id: int
+    title: str = field(repr=False)
+    document_date: date | None = None
+
+
+@dataclass(frozen=True)
+class DocumentListing:
+    """What «¿qué documentos tienes?» reads: how many readable documents, the newest titles.
+
+    Attributes:
+        count: Every document the reader may hear (the titles below are only the newest).
+        titles: The newest titles first; hidden from ``repr``.
+    """
+
+    count: int
+    titles: tuple[str, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -209,11 +261,16 @@ class DocumentSearch:
         scope_found: ``False`` when the cue named a document none of the readable titles holds.
         hits: At most three sections, best first.
         rejected: How many candidates the relevance gate refused.
+        alike: How many readable titles hold the named words when the question picked none by a
+            number or a date and more than one does (Plan 0093 D-25); else 0.
+        picked: The folded words of the number or date that picked the title: not question words.
     """
 
     scope_found: bool
     hits: tuple[DocumentHit, ...]
     rejected: int = 0
+    alike: int = 0
+    picked: frozenset[str] = frozenset()
 
 
 #: Characters of a section's body that an outline entry keeps (its first line is cut from them).
@@ -279,8 +336,8 @@ async def insert_source(
     try:
         cursor = await conn.execute(
             "INSERT INTO document_sources (owner_entity_id, title, file_sha256, format, level, "
-            "channel, loaded_at, loaded_by_entity_id, sections, characters, pipeline_version) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "channel, loaded_at, loaded_by_entity_id, sections, characters, pipeline_version, "
+            "document_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 source.owner_entity_id,
                 source.title,
@@ -293,6 +350,7 @@ async def insert_source(
                 len(sections),
                 sum(len(section.body) for section in sections),
                 source.pipeline_version,
+                None if source.document_date is None else day_text(source.document_date),
             ),
         )
     except sqlite3.IntegrityError as exc:
@@ -301,6 +359,8 @@ async def insert_source(
         raise
     source_id = int(cursor.lastrowid or 0)
     await cursor.close()
+    # A stored source holds these bytes: whatever owed the original a deletion no longer does.
+    await settle_in(conn, [source.file_sha256])
     await conn.executemany(
         "INSERT INTO document_sections (source_id, position, heading, body, body_sha256, "
         "lexical_body, page_from, page_to, ocr_confidence, language) "
@@ -335,6 +395,35 @@ async def source_id_of(*, owner_entity_id: int, file_sha256: str) -> int | None:
     return None if row is None else int(row[0])
 
 
+async def stored_hashes() -> frozenset[str]:
+    """Every file hash a stored source holds, whoever owns it (who keeps an original on disk)."""
+    cursor = await db.get_conn().execute("SELECT DISTINCT file_sha256 FROM document_sources")
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return frozenset(str(row[0]) for row in rows)
+
+
+async def source_by_hash(
+    *, owner_entity_id: int, file_sha256: str
+) -> tuple[int, str, DocumentLevel] | None:
+    """The owner's source with this file hash, its pipeline version and level, or ``None``.
+
+    The intake of the loading queue compares the version with ``current_pipeline_version``: equal,
+    the file is a duplicate; another, it is a re-read of that source, which keeps its level.
+    """
+    cursor = await db.get_conn().execute(
+        "SELECT id, pipeline_version, level FROM document_sources "
+        "WHERE owner_entity_id = ? AND file_sha256 = ?",
+        (owner_entity_id, file_sha256),
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    if row is None:
+        return None
+    # The column's CHECK keeps the level in the set (migration 023); ``cast`` only tells the types.
+    return int(row[0]), str(row[1]), cast("DocumentLevel", str(row[2]))
+
+
 async def sources_of(*, owner_entity_id: int) -> list[DocumentSource]:
     """Return the owner's sources, oldest first (``iroko-admin docs list``)."""
     cursor = await db.get_conn().execute(
@@ -353,6 +442,7 @@ async def sources_of(*, owner_entity_id: int) -> list[DocumentSource]:
             loaded_at=str(r[4]),
             sections=int(r[5]),
             characters=int(r[6]),
+            document_date=None if r[7] is None else date.fromisoformat(str(r[7])),
         )
         for r in rows
     ]
@@ -360,19 +450,51 @@ async def sources_of(*, owner_entity_id: int) -> list[DocumentSource]:
 
 async def readable_titles(
     *, owner_entity_id: int, levels: frozenset[DocumentLevel]
-) -> list[tuple[int, str]]:
-    """Return ``(source id, title)`` of the owner's sources at *levels* (the title step, D-12)."""
+) -> list[ReadableTitle]:
+    """Return the owner's sources at *levels* with their titles and dates (the title step, D-12)."""
     if not levels:
         return []
     level_marks, level_params = _marks("level", sorted(levels))
     cursor = await db.get_conn().execute(
-        "SELECT id, title FROM document_sources "  # noqa: S608
+        "SELECT id, title, document_date FROM document_sources "  # noqa: S608
         f"WHERE owner_entity_id = :owner AND level IN ({level_marks}) ORDER BY id",
         {"owner": owner_entity_id, **level_params},
     )
     rows = await cursor.fetchall()
     await cursor.close()
-    return [(int(row[0]), str(row[1])) for row in rows]
+    return [
+        ReadableTitle(
+            int(row[0]), str(row[1]), None if row[2] is None else date.fromisoformat(str(row[2]))
+        )
+        for row in rows
+    ]
+
+
+async def recent_titles(
+    *, owner_entity_id: int, levels: frozenset[DocumentLevel], limit: int
+) -> DocumentListing:
+    """Return how many documents the owner holds at *levels* and the newest *limit* titles.
+
+    «¿Qué documentos tienes?» (Plan 0093 D-26): newest is the later ``loaded_at``, then the
+    higher id. A level not in *levels* is neither counted nor named.
+    """
+    if not levels:
+        return DocumentListing(count=0)
+    level_marks, level_params = _marks("level", sorted(levels))
+    where = f"owner_entity_id = :owner AND level IN ({level_marks})"
+    params = {"owner": owner_entity_id, **level_params}
+    conn = db.get_conn()
+    cursor = await conn.execute(f"SELECT COUNT(*) FROM document_sources WHERE {where}", params)  # noqa: S608
+    count = int((await cursor.fetchone() or (0,))[0])
+    await cursor.close()
+    cursor = await conn.execute(
+        f"SELECT title FROM document_sources WHERE {where} "  # noqa: S608
+        "ORDER BY loaded_at DESC, id DESC LIMIT :limit",
+        {**params, "limit": limit},
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return DocumentListing(count=count, titles=tuple(str(row[0]) for row in rows))
 
 
 def _scope(
@@ -492,7 +614,7 @@ async def sections_by_id(
     level_marks, level_params = _marks("level", sorted(levels))
     cursor = await db.get_conn().execute(
         "SELECT c.id, c.source_id, c.position, s.title, c.heading, c.body, "  # noqa: S608
-        "c.page_from, c.page_to, c.ocr_confidence, c.language "
+        "c.page_from, c.page_to, c.ocr_confidence, c.language, s.document_date "
         "FROM document_sections c JOIN document_sources s ON s.id = c.source_id "
         f"WHERE c.id IN ({id_marks}) AND s.owner_entity_id = :owner "
         f"AND s.level IN ({level_marks})",
@@ -512,6 +634,7 @@ async def sections_by_id(
             page_to=None if r[7] is None else int(r[7]),
             ocr_confidence=None if r[8] is None else float(r[8]),
             language=None if r[9] is None else str(r[9]),
+            document_date=None if r[10] is None else date.fromisoformat(str(r[10])),
         )
         for r in rows
     }
@@ -676,21 +799,102 @@ async def section_contexts(ids: Sequence[int]) -> dict[int, SectionContext]:
     }
 
 
-async def sources_with_other_pipeline() -> list[int]:
-    """Return the ids of the sources read by another pipeline version than the current one.
+@dataclass(frozen=True)
+class PipelineSource:
+    """A source read by another pipeline version than the current one (Plan 0093 Task 10).
+
+    ``file_sha256`` names its kept original; nothing here shows a title.
+    """
+
+    id: int
+    version: str
+    file_sha256: str
+    format: str
+    level: DocumentLevel
+
+
+async def other_pipeline_sources() -> list[PipelineSource]:
+    """Return the sources read by another pipeline version than the current one, by id.
 
     A change of any stage or of the embedding model lists them: they are the sources Plan 0093
-    re-reads. The backfill re-embeds only on a change of the embedding model (a section whose
-    vector another model computed); a change of the chunker or the header alone is not re-embedded
-    by it.
+    re-reads or re-embeds (``document_reread`` tells which). The backfill alone re-embeds only on a
+    change of the embedding model (a section whose vector another model computed).
     """
     cursor = await db.get_conn().execute(
-        "SELECT id FROM document_sources WHERE pipeline_version <> ? ORDER BY id",
+        "SELECT id, pipeline_version, file_sha256, format, level FROM document_sources "
+        "WHERE pipeline_version <> ? ORDER BY id",
         (current_pipeline_version(),),
     )
     rows = await cursor.fetchall()
     await cursor.close()
-    return [int(row[0]) for row in rows]
+    # The column's CHECK keeps the level in the set (migration 023); ``cast`` only tells the types.
+    return [
+        PipelineSource(int(r[0]), str(r[1]), str(r[2]), str(r[3]), cast("DocumentLevel", str(r[4])))
+        for r in rows
+    ]
+
+
+async def sources_with_other_pipeline() -> list[int]:
+    """Return the ids of the sources read by another pipeline version than the current one."""
+    return [source.id for source in await other_pipeline_sources()]
+
+
+async def move_pipeline_version(
+    source_id: int,
+    *,
+    expected: str,
+    new: str,
+    clear_models: bool = False,
+    unnamed_model: str | None = None,
+) -> bool:
+    """Set a source's pipeline version if it still holds *expected* (a compare-and-set).
+
+    Args:
+        source_id: The source.
+        expected: The version it must hold now.
+        new: The version to set.
+        clear_models: Also forget which model embedded each of its sections (set it NULL), so the
+            backfill embeds them again; their old vectors stay searchable until replaced (the
+            same model, so the same space).
+        unnamed_model: The model to name on its sections that name none: the one that computed the
+            vectors they still hold, so the search's guard counts them as another model's.
+
+    Returns:
+        ``False`` when the source is gone or holds another version: nothing changed.
+    """
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            "UPDATE document_sources SET pipeline_version = ? WHERE id = ? AND pipeline_version = ?",
+            (new, source_id, expected),
+        )
+        changed = cursor.rowcount > 0
+        await cursor.close()
+        if changed and clear_models:
+            await conn.execute(
+                "UPDATE document_sections SET embedding_model = NULL WHERE source_id = ?",
+                (source_id,),
+            )
+        if changed and unnamed_model is not None:
+            await conn.execute(
+                "UPDATE document_sections SET embedding_model = ? "
+                "WHERE source_id = ? AND embedding_model IS NULL",
+                (unnamed_model, source_id),
+            )
+    return changed
+
+
+async def sections_to_embed_in(source_id: int) -> int:
+    """Count the source's sections the backfill would still embed (the same rule as its query).
+
+    A section is done when the configured model embedded it or refused it as too long (D-10).
+    """
+    return await count_rows(
+        db.get_conn(),
+        "SELECT COUNT(*) FROM document_sections WHERE source_id = ?1 "
+        "AND (embedding_model IS NULL OR embedding_model <> ?2) "
+        "AND (vector_refused_by IS NULL OR vector_refused_by <> ?2)",
+        (source_id, settings.embedding_model),
+    )
 
 
 async def count_sections_of_another_model(owner_entity_id: int) -> int:
@@ -728,6 +932,26 @@ async def sources_for_export() -> StoredRows:
         _SOURCE_EXPORT_COLUMNS,
         f"SELECT {', '.join(_SOURCE_EXPORT_COLUMNS)} FROM document_sources ORDER BY id",  # noqa: S608
     )
+
+
+async def section_bodies_of(*, owner_entity_id: int) -> dict[int, list[str]]:
+    """Return the section bodies of the owner's sources, by source id, in reading order.
+
+    The query filters by owner: another person's rows are never fetched (the near-duplicate check
+    of ``iroko-admin docs review`` compares the owner's own text only).
+    """
+    cursor = await db.get_conn().execute(
+        "SELECT c.source_id, c.body FROM document_sections c "
+        "JOIN document_sources s ON s.id = c.source_id WHERE s.owner_entity_id = ? "
+        "ORDER BY c.source_id, c.position",
+        (owner_entity_id,),
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    bodies: dict[int, list[str]] = {}
+    for source_id, body in rows:
+        bodies.setdefault(int(source_id), []).append(str(body))
+    return bodies
 
 
 async def sections_for_export() -> StoredRows:

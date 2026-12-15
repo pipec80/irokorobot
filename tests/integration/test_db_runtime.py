@@ -192,3 +192,49 @@ async def test_a_failed_optimize_on_open_waits_briefly_and_restores_the_busy_tim
     optimize = statements.index(db._OPTIMIZE_ON_OPEN)
     assert statements[optimize - 1] == "PRAGMA busy_timeout = 500"
     assert statements[optimize + 1] == "PRAGMA busy_timeout = 5000"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("optimize", [True, False])
+async def test_open_db_can_skip_the_optimize_on_open_and_on_close(
+    clean_conn_state: Path, monkeypatch: pytest.MonkeyPatch, optimize: bool
+) -> None:
+    """A second process beside the server (the owner's tool) must not run ``PRAGMA optimize``."""
+    statements: list[str] = []
+    real_execute = aiosqlite.Connection.execute
+
+    async def spy(self: aiosqlite.Connection, sql: str, *args: object) -> aiosqlite.Cursor:
+        statements.append(sql)
+        return await real_execute(self, sql, *args)
+
+    monkeypatch.setattr(aiosqlite.Connection, "execute", spy)
+
+    await db.open_db(optimize=optimize)
+    await db.close_db()
+
+    optimized = [sql for sql in statements if sql.startswith("PRAGMA optimize")]
+    assert optimized == ([db._OPTIMIZE_ON_OPEN, "PRAGMA optimize"] if optimize else [])
+
+
+@pytest.mark.integration
+async def test_the_next_open_optimizes_again_after_a_skipped_one(
+    clean_conn_state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await db.open_db(optimize=False)
+    await db.close_db()
+    statements: list[str] = []
+    real_execute = aiosqlite.Connection.execute
+
+    async def spy(self: aiosqlite.Connection, sql: str, *args: object) -> aiosqlite.Cursor:
+        statements.append(sql)
+        return await real_execute(self, sql, *args)
+
+    monkeypatch.setattr(aiosqlite.Connection, "execute", spy)
+
+    await db.open_db()
+    await db.close_db()
+
+    assert [s for s in statements if s.startswith("PRAGMA optimize")] == [
+        db._OPTIMIZE_ON_OPEN,
+        "PRAGMA optimize",
+    ]

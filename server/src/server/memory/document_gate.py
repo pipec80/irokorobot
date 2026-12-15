@@ -23,6 +23,8 @@ from server.exceptions import BrainMemoryError
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from server.memory.document_jobs import Lane
+
 __all__ = [
     "ACTIVE",
     "CLOSED_REASONS",
@@ -51,6 +53,7 @@ __all__ = [
     "FormatRule",
     "Progress",
     "check_file",
+    "lane_of",
     "rule_for",
     "too_big",
 ]
@@ -161,6 +164,8 @@ _RULES: Final[Mapping[str, FormatRule]] = {
     ".mp4": _VIDEO,
     ".mov": _VIDEO,
 }
+#: The stored formats whose reading needs the heavy models (a transcription).
+_HEAVY_FORMATS: Final[frozenset[DocumentFileFormat]] = frozenset({"audio", "video"})
 _OWN_REASON: Final[Mapping[str, str]] = {
     ".heic": HEIC,
     **dict.fromkeys((".doc", ".xls", ".docm", ".xlsm"), OLD_OR_MACRO_OFFICE),
@@ -257,6 +262,24 @@ def rule_for(path: Path) -> FormatRule:
     return rule
 
 
+def lane_of(rule: FormatRule) -> Lane:
+    """The lane that reads a file of *rule*: the heavy one for audio and video, else the light one.
+
+    Decided from the rule alone: the parent never parses a file. A PDF is light here; one that
+    turns out to need OCR is moved to the heavy lane by the worker, when the child reports it.
+
+    Args:
+        rule: The file's rule (``rule_for``).
+
+    Returns:
+        ``Lane.HEAVY`` for a recording, ``Lane.LIGHT`` for every other format.
+    """
+    # The queue's own module imports this one for the closed reasons, so the enum is read here.
+    from server.memory.document_jobs import Lane  # noqa: PLC0415 - import cycle with document_jobs
+
+    return Lane.HEAVY if rule.stored in _HEAVY_FORMATS else Lane.LIGHT
+
+
 def _head(path: Path, size: int) -> bytes:
     try:
         with path.open("rb") as handle:
@@ -340,6 +363,9 @@ def _check_office(path: Path, check: _Check) -> None:
         zlib.error,
     ) as exc:
         raise DocumentRefusedError(NOT_WHAT_IT_SAYS) from exc
+    except ValueError as exc:
+        # A member name that claims UTF-8 and is not (``UnicodeDecodeError``): a crafted archive.
+        raise DocumentRefusedError(OFFICE_NOT_SAFE) from exc
     except OSError as exc:
         raise DocumentRefusedError(UNREADABLE) from exc
     if b"macroenabled" in declared.lower():

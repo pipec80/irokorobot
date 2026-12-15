@@ -18,6 +18,7 @@ from server.cognition.calendar_tools import calculate_age, get_current_date
 from server.cognition.document_cues import (
     DocumentCue,
     PaperAsk,
+    asks_a_question,
     classify_document_cue,
     classify_paper_question,
     is_keep_phrase,
@@ -139,6 +140,15 @@ type RecallAnswerer = Callable[
 type DocumentAnswerer = Callable[
     [ActivePersonContext, DocumentCue, CognitiveEvent[TextTurnPayload]], Awaitable[DocumentReply]
 ]
+#: Finds the held title a question names with no cue (Plan 0093 D-28): called only for the identified
+#: speaker, it compares the titles that speaker may hear at this turn's levels and answers the cue,
+#: or ``None``. The titles go nowhere else. Only the voice routes inject one, with the answerer.
+type HeldTitleFinder = Callable[
+    [ActivePersonContext, CognitiveEvent[TextTurnPayload]], Awaitable[DocumentCue | None]
+]
+#: Tells by the words alone whether a question may name a held title (Plan 0093 D-28), before the
+#: face and the voice are judged: one read of the store, as the household names are compared.
+type HeldTitleHint = Callable[[str], Awaitable[bool]]
 #: Reads the text in the turn's camera frame (Plan 0088 D-17); the route binds the frame, the VLM
 #: and the slot, and it never raises.
 type TextReader = Callable[[CognitiveEvent[TextTurnPayload]], Awaitable[ReadingReply]]
@@ -233,6 +243,8 @@ class CognitiveController:
         alta_read: bool = False,
         occurred_time: bool = False,
         document_answerer: DocumentAnswerer | None = None,
+        held_title_finder: HeldTitleFinder | None = None,
+        held_title_hint: HeldTitleHint | None = None,
         text_reader: TextReader | None = None,
         reading_keeper: ReadingKeeper | None = None,
         paper_answerer: PaperAnswerer | None = None,
@@ -281,6 +293,12 @@ class CognitiveController:
             document_answerer: Answers «¿qué dice el manual de la lavadora sobre el filtro?» from
                 the owner's documents (Plan 0088); injected only by the voice routes with the
                 documents switch on. When absent the document rule never runs, byte for byte.
+            held_title_finder: Recognises a question that names a held document title with no cue
+                (Plan 0093 D-28); injected with ``document_answerer``. When absent no title is
+                ever compared.
+            held_title_hint: Compares the titles by text before the face and the voice are
+                judged, so a question that names none costs no identity; when absent the finder
+                alone decides.
             text_reader: Reads aloud the text in the turn's frame for «lee esto» (Plan 0088
                 D-17); injected only with the documents, vision and face-authentication switches
                 on. When absent the reading phrases are ordinary conversation.
@@ -309,6 +327,8 @@ class CognitiveController:
         self._alta_read = alta_read
         self._occurred_time = occurred_time
         self._document_answerer = document_answerer
+        self._held_title_finder = held_title_finder
+        self._held_title_hint = held_title_hint
         self._text_reader = text_reader
         self._reading_keeper = reading_keeper
         self._paper_answerer = paper_answerer
@@ -318,6 +338,8 @@ class CognitiveController:
         self._keeps: dict[UUID, KeepOutcome] = {}
         # One document search and one audit row per event (the classic route decides twice).
         self._documents: dict[UUID, ResponsePlan | None] = {}
+        # The held-title cue of an event (``None`` when it names none): titles are read once.
+        self._held_cues: dict[UUID, DocumentCue | None] = {}
         # The same cache for a sensitive read: one read and one audit row per event.
         self._sensitive_reads: dict[UUID, ResponsePlan | None] = {}
         # The classic route's two calls again: one search and one audit row per event.
@@ -370,13 +392,20 @@ class CognitiveController:
             return _reading_plan(READING_KEPT)
         if (paper := await self._paper_plan(event)) is not None:
             return paper
+        documents = True
         need = await self._resolved_need(event)
         decision = await self._decision_for(event, need)
+        if decision is None and need is InformationNeed.DOCUMENT and _is_followup(event):
+            # A follow-up with no document to read (no slot, another person, an unknown speaker, a
+            # deleted or unreadable source) is no cue: resolve it again as today (Plan 0093 D-27).
+            documents = False
+            need = await self._resolved_need(event, documents=False)
+            decision = await self._decision_for(event, need)
         if decision is None and need is InformationNeed.SENSITIVE_READ:
             # The reader said the question is no sensitive one (a birthday of someone who is no
             # child of the house): resolve it again as today, so «el cumpleaños de mi tía» keeps
             # its protected path and «¿cuándo nació Mozart?» stays conversation (Plan 0079 D-5).
-            need = await self._resolved_need(event, sensitive=False)
+            need = await self._resolved_need(event, sensitive=False, documents=documents)
             decision = await self._decision_for(event, need)
         return decision
 
@@ -471,7 +500,7 @@ class CognitiveController:
     async def _document_decision(
         self, event: CognitiveEvent[TextTurnPayload]
     ) -> ResponsePlan | None:
-        cue = classify_document_cue(event.payload.message)
+        cue = self._held_cues.get(event.event_id) or classify_document_cue(event.payload.message)
         if cue is None or self._document_answerer is None:
             return None
         actor = await self._observed_person_resolver(event)
@@ -547,13 +576,17 @@ class CognitiveController:
         return decision
 
     async def _resolved_need(
-        self, event: CognitiveEvent[TextTurnPayload], *, sensitive: bool = True
+        self,
+        event: CognitiveEvent[TextTurnPayload],
+        *,
+        sensitive: bool = True,
+        documents: bool = True,
     ) -> InformationNeed:
         """Resolve the closed need, then let a stored name turn a question into a protected one.
 
         Each resolver flag is passed only when its collaborator is wired, so the bare call of
         today stays exactly as it was. ``sensitive=False`` resolves a question as if the sensitive
-        reader were not wired.
+        reader were not wired, and ``documents=False`` as if the document answerer were not.
         """
         message = event.payload.message
         flags: dict[str, bool] = {}
@@ -569,16 +602,48 @@ class CognitiveController:
             flags["secrets"] = True
         if self._memory_changer is not None:
             flags["changes"] = True
-        if self._document_answerer is not None:
+        if self._document_answerer is not None and documents:
             flags["documents"] = True
         if self._text_reader is not None:
             flags["reading"] = True
         need = self._intent_resolver(message, **flags).need
+        if (
+            need is InformationNeed.GENERIC_CONVERSATION
+            and documents
+            and await self._holds_title(event)
+        ):
+            return InformationNeed.DOCUMENT
         if need is InformationNeed.GENERIC_CONVERSATION and await self._asks_about_known_name(
             event
         ):
             return InformationNeed.PROTECTED_HOUSEHOLD
         return need
+
+    async def _holds_title(self, event: CognitiveEvent[TextTurnPayload]) -> bool:
+        """Tell whether a question names a title the identified speaker holds (Plan 0093 D-28).
+
+        Only a question, only with the answerer and the finder wired, and only for the identified
+        speaker: nobody else has their titles compared, so a stranger's turn is today's, byte for
+        byte. The finder reads the titles at this turn's levels; one read per event.
+        """
+        if (
+            self._held_title_finder is None
+            or self._document_answerer is None
+            or not asks_a_question(event.payload.message)
+        ):
+            return False
+        if event.event_id not in self._held_cues and (
+            self._held_title_hint is not None
+            and not await self._held_title_hint(event.payload.message)
+        ):
+            self._held_cues[event.event_id] = None
+        if event.event_id not in self._held_cues:
+            actor = await self._observed_person_resolver(event)
+            identified = actor.status is ActivePersonStatus.IDENTIFIED
+            self._held_cues[event.event_id] = (
+                await self._held_title_finder(actor, event) if identified else None
+            )
+        return self._held_cues[event.event_id] is not None
 
     async def _sensitive_plan(self, event: CognitiveEvent[TextTurnPayload]) -> ResponsePlan | None:
         """Answer a sensitive question through the reader, or fall through (``None``).
@@ -1005,6 +1070,12 @@ def _reading_plan(spoken: str) -> ResponsePlan:
         source=ResponseSource.DETERMINISTIC,
         response=spoken,
     )
+
+
+def _is_followup(event: CognitiveEvent[TextTurnPayload]) -> bool:
+    """Whether the message is one of the follow-up forms that name no document (D-27)."""
+    cue = classify_document_cue(event.payload.message)
+    return cue is not None and cue.followup
 
 
 def _unknown_plan(

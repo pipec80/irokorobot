@@ -7,7 +7,10 @@ Through ``run_admin_command``: the PIN first, then the extraction, the level, wh
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
+import errno
+import hashlib
 import json
 from typing import TYPE_CHECKING
 
@@ -20,8 +23,11 @@ from server.memory import (
     conversation_jobs,
     deletion_register,
     document_extract,
+    document_originals,
+    document_originals_owed,
     document_sections,
     document_store,
+    document_titles,
 )
 from server.memory.admin_audit import list_admin_operations
 from server.memory.declarative import upsert_entity
@@ -76,6 +82,7 @@ async def owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterato
     """An owner with a PIN; the database closed, Ollama down."""
     monkeypatch.setattr(settings, "brain_db_path", tmp_path / "data" / "docs.db")
     monkeypatch.setattr(settings, "embedding_model", "canary-embed")
+    monkeypatch.setattr(settings, "documents_dir", tmp_path / "documentos")
     (tmp_path / "data").mkdir()
     _ollama(monkeypatch, _down)
     db._conn = None
@@ -649,3 +656,542 @@ async def test_each_new_refusal_prints_its_reason_and_one_audit_row_without_cont
     assert reason in lines
     assert await _audit() == [("add", "document", None, "refused", code)]
     assert await _sources(owner) == []
+
+
+# --- Plan 0093 Task 8: ``docs add`` keeps the original (O1, O4, O9) -------------------------------
+
+
+def _kept_files() -> list[Path]:
+    folder = settings.documents_dir / "originals"
+    return sorted(folder.iterdir()) if folder.is_dir() else []
+
+
+async def test_add_keeps_a_copy_of_the_original_and_leaves_the_owners_file_alone(
+    owner: int, manual: Path
+) -> None:
+    code, _ = await _run(_add(manual), "SI")
+
+    assert code == 0
+    digest = hashlib.sha256(_BODY.encode()).hexdigest()
+    (kept,) = _kept_files()
+    assert kept.name == f"{digest}.md"  # the hash and the suffix, never the file's name
+    assert kept.read_bytes() == _BODY.encode()
+    assert manual.read_bytes() == _BODY.encode()  # the owner's file stays where it was
+    assert not [p for p in kept.parent.iterdir() if p.name.endswith(".tmp")]
+
+
+async def test_a_copy_that_fails_refuses_the_add_before_anything_is_stored(
+    owner: int, manual: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def full(*_args: object) -> None:
+        raise OSError(errno.ENOSPC, "disco lleno")
+
+    monkeypatch.setattr(admin_docs, "copy_original", full)
+
+    code, lines = await _run(_add(manual), "SI")
+
+    assert code == 1
+    assert any("copia" in line for line in lines)
+    assert await _sources(owner) == []
+    assert await _audit() == [("add", "document", None, "refused", "original")]
+    assert _kept_files() == []
+    assert str(settings.documents_dir) not in " ".join(lines)
+
+
+async def test_an_originals_folder_that_is_a_file_refuses_the_add(owner: int, manual: Path) -> None:
+    settings.documents_dir.mkdir(parents=True)
+    (settings.documents_dir / "originals").write_bytes(b"not a folder")
+
+    code, _ = await _run(_add(manual), "SI")
+
+    assert code == 1
+    assert await _sources(owner) == []
+    assert await _audit() == [("add", "document", None, "refused", "original")]
+
+
+async def test_a_store_that_fails_takes_back_the_copy_this_run_made(
+    owner: int, manual: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kept_when_stored: list[int] = []
+
+    async def broken(*_args: object, **_kwargs: object) -> int:
+        kept_when_stored.append(len(_kept_files()))  # the copy exists before the store runs
+        raise document_store.DocumentExistsError
+
+    monkeypatch.setattr(admin_docs, "_store", broken)
+
+    code, _ = await _run(_add(manual), "SI")
+
+    assert code == 1
+    assert kept_when_stored == [1]
+    assert _kept_files() == []  # and the failed store took back what this run made
+
+
+async def test_a_copy_already_kept_by_another_document_is_never_taken_back(
+    owner: int, manual: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = settings.documents_dir / "originals"
+    folder.mkdir(parents=True)
+    digest = hashlib.sha256(_BODY.encode()).hexdigest()
+    (folder / f"{digest}.md").write_bytes(_BODY.encode())  # kept earlier
+    created: list[bool] = []
+    real = admin_docs.copy_original
+
+    def spy(root: Path, source: Path, sha256: str) -> admin_docs.CopiedOriginal:
+        copied = real(root, source, sha256)
+        created.append(copied.created)
+        return copied
+
+    async def broken(*_args: object, **_kwargs: object) -> int:
+        raise document_store.DocumentExistsError
+
+    monkeypatch.setattr(admin_docs, "copy_original", spy)
+    monkeypatch.setattr(admin_docs, "_store", broken)
+
+    await _run(_add(manual), "SI")
+
+    assert created == [False]  # this run made no copy, so it has none to take back
+    assert [p.name for p in _kept_files()] == [f"{digest}.md"]
+
+
+async def test_the_title_comes_from_the_queues_rules_when_none_is_typed(
+    owner: int, tmp_path: Path
+) -> None:
+    path = tmp_path / "Copia de informe_anual (2).md"
+    path.write_bytes(_BODY.encode())
+    request = AdminRequest(command="docs", action="add", file=path, title=None, level="normal")
+
+    code, _ = await _run(request, "SI")
+
+    assert code == 0
+    (source,) = await _sources(owner)
+    assert source.title == document_titles.suggest_title(path.name)
+    assert "Copia" not in source.title
+
+
+# --- `docs replace <id> <file>` (Plan 0093 Task 9, D-14): a new version, the old one forgotten ----
+
+_OLD_BODY = "# Manual\n\nzzviejoz: el filtro antiguo.\n\n## Tambor\n\nzztamborviejoz sucio.\n"
+_NEW_BODY = "# Manual\n\nzznuevoz: el filtro nuevo.\n\n## Tambor\n\nzztamboruevoz limpio.\n"
+_DATED_BODY = "# Manual\n\nFecha del informe: 03/03/2026.\n\nzznuevoz: el filtro nuevo.\n"
+
+
+def _replace(row_id: int, path: Path) -> AdminRequest:
+    return AdminRequest(command="docs", action="replace", file=path, row_id=row_id)
+
+
+def _file(tmp_path: Path, name: str, body: str) -> Path:
+    path = tmp_path / name
+    path.write_bytes(body.encode())
+    return path
+
+
+async def _stored_old(
+    owner: int, tmp_path: Path, *, level: str = "sensitive", body: str = _OLD_BODY
+) -> document_store.DocumentSource:
+    """The document a test replaces: added through ``docs add`` under the title ``_TITLE``."""
+    assert (await _run(_add(_file(tmp_path, "viejo.md", body), level=level), "SI"))[0] == 0
+    return (await _sources(owner))[0]
+
+
+async def _document_dates() -> list[object]:
+    await db.open_db()
+    try:
+        cursor = await db.get_conn().execute("SELECT document_date FROM document_sources")
+        rows = await cursor.fetchall()
+        await cursor.close()
+    finally:
+        await db.close_db()
+    return [row[0] for row in rows]
+
+
+def _database_bytes() -> bytes:
+    path = settings.brain_db_path
+    return b"".join(
+        candidate.read_bytes()
+        for candidate in path.parent.glob(path.name + "*")
+        if candidate.is_file()
+    )
+
+
+async def test_replace_stores_the_new_text_keeps_title_and_level_and_forgets_the_old_one(
+    owner: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ollama(monkeypatch, _up)
+    old = await _stored_old(owner, tmp_path)
+    new_file = _file(tmp_path, "nuevo.md", _NEW_BODY)
+
+    code, lines = await _run(_replace(old.id, new_file), "sin fecha", "SI")
+
+    assert code == 0
+    (new,) = await _sources(owner)
+    assert new.id != old.id
+    assert (new.title, new.level) == (_TITLE, "sensitive")  # D-14: nothing asked about either
+    assert any("Documento reemplazado" in line for line in lines)
+    await db.open_db()
+    try:
+        bodies = [
+            row[0]
+            for row in await (
+                await db.get_conn().execute("SELECT body FROM document_sections")
+            ).fetchall()
+        ]
+        counts = await (
+            await db.get_conn().execute(
+                "SELECT (SELECT COUNT(*) FROM document_sections_fts_docsize), "
+                "(SELECT COUNT(*) FROM document_sections_vec), "
+                "(SELECT COUNT(*) FROM document_sections)"
+            )
+        ).fetchone()
+    finally:
+        await db.close_db()
+    assert all("zznuevoz" in body or "zztamboruevoz" in body for body in bodies)
+    assert counts == (2, 2, 2)  # the old sections left no word row and no vector
+
+
+async def test_replace_leaves_no_byte_of_the_old_text_in_the_file_or_the_log(
+    owner: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ollama(monkeypatch, _up)
+    old = await _stored_old(owner, tmp_path)
+    assert b"zzviejoz" in _database_bytes()  # the canary is there before
+
+    code, _ = await _run(
+        _replace(old.id, _file(tmp_path, "nuevo.md", _NEW_BODY)), "sin fecha", "SI"
+    )
+
+    assert code == 0
+    raw = _database_bytes()
+    assert b"zzviejoz" not in raw
+    assert b"zztamborviejoz" not in raw
+    assert b"zznuevoz" in raw
+
+
+async def test_replace_keeps_the_new_original_and_deletes_the_old_one(
+    owner: int, tmp_path: Path
+) -> None:
+    old = await _stored_old(owner, tmp_path)
+    new_file = _file(tmp_path, "nuevo.md", _NEW_BODY)
+    assert [p.name for p in _kept_files()] == [
+        f"{hashlib.sha256(_OLD_BODY.encode()).hexdigest()}.md"
+    ]
+
+    code, _ = await _run(_replace(old.id, new_file), "sin fecha", "SI")
+
+    assert code == 0
+    assert [p.name for p in _kept_files()] == [
+        f"{hashlib.sha256(_NEW_BODY.encode()).hexdigest()}.md"
+    ]
+    assert new_file.read_bytes() == _NEW_BODY.encode()  # the owner's file stays where it was
+
+
+async def test_replace_asks_the_date_and_suggests_the_one_the_document_shows(
+    owner: int, tmp_path: Path
+) -> None:
+    old = await _stored_old(owner, tmp_path)
+    prompts: list[str] = []
+    answers = iter(["", "SI"])
+
+    def read_text(prompt: str) -> str:
+        prompts.append(prompt)
+        return next(answers)
+
+    code = await run_admin_command(
+        _replace(old.id, _file(tmp_path, "nuevo.md", _DATED_BODY)),
+        read_text=read_text,
+        read_secret=_Script(_PIN, _PIN, _PIN),
+        write_text=lambda _line: None,
+        now=_NOW,
+    )
+
+    assert code == 0
+    assert any("Fecha del documento [3 de marzo de 2026]" in prompt for prompt in prompts)
+    assert await _document_dates() == ["2026-03-03"]
+
+
+async def test_replace_takes_a_typed_date_and_never_stores_a_wrong_one(
+    owner: int, tmp_path: Path
+) -> None:
+    old = await _stored_old(owner, tmp_path)
+
+    code, lines = await _run(
+        _replace(old.id, _file(tmp_path, "nuevo.md", _NEW_BODY)),
+        "ayer a la tarde",
+        "5 de abril de 2026",
+        "SI",
+    )
+
+    assert code == 0
+    assert any("No entendí la fecha" in line for line in lines)
+    assert await _document_dates() == ["2026-04-05"]
+
+
+async def test_replace_gives_up_after_three_dates_nobody_understands_and_changes_nothing(
+    owner: int, tmp_path: Path
+) -> None:
+    old = await _stored_old(owner, tmp_path)
+
+    code, _ = await _run(
+        _replace(old.id, _file(tmp_path, "nuevo.md", _NEW_BODY)), "x", "y", "z", "SI"
+    )
+
+    assert code == 1
+    assert [s.id for s in await _sources(owner)] == [old.id]
+    assert len(_kept_files()) == 1  # the new file was never copied
+
+
+async def test_replace_without_si_changes_nothing_and_keeps_no_copy(
+    owner: int, tmp_path: Path
+) -> None:
+    old = await _stored_old(owner, tmp_path)
+
+    code, _ = await _run(
+        _replace(old.id, _file(tmp_path, "nuevo.md", _NEW_BODY)), "sin fecha", "no"
+    )
+
+    assert code == 1
+    assert [s.id for s in await _sources(owner)] == [old.id]
+    assert [p.name for p in _kept_files()] == [
+        f"{hashlib.sha256(_OLD_BODY.encode()).hexdigest()}.md"
+    ]
+
+
+async def test_replace_without_the_pin_changes_nothing_and_audits_the_refusal(
+    owner: int, tmp_path: Path
+) -> None:
+    old = await _stored_old(owner, tmp_path)
+
+    code, lines = await _run(
+        _replace(old.id, _file(tmp_path, "nuevo.md", _NEW_BODY)), "sin fecha", "SI", pin="000000"
+    )
+
+    assert code == 1
+    assert [s.id for s in await _sources(owner)] == [old.id]
+    assert ("change", "document", None, "refused", "pin") in await _audit()
+    assert not any("zznuevoz" in line for line in lines)
+
+
+async def test_replace_of_an_unknown_document_changes_nothing(owner: int, tmp_path: Path) -> None:
+    code, lines = await _run(
+        _replace(999, _file(tmp_path, "nuevo.md", _NEW_BODY)), "sin fecha", "SI"
+    )
+
+    assert code == 1
+    assert "No hay un documento con ese id." in lines
+    assert await _sources(owner) == []
+    assert _kept_files() == []
+
+
+async def test_replace_with_a_file_already_stored_is_refused_as_the_duplicate_it_is(
+    owner: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = await _stored_old(owner, tmp_path)
+    same = _file(tmp_path, "igual.md", _OLD_BODY)  # the very bytes of the old document
+
+    def never(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("read again")
+
+    monkeypatch.setattr(admin_docs, "extract_text", never)
+    code, lines = await _run(_replace(old.id, same), "sin fecha", "SI")
+
+    assert code == 1
+    assert "Ese archivo ya está guardado como documento." in lines
+    assert [s.id for s in await _sources(owner)] == [old.id]
+    assert ("change", "document", None, "refused", "exists") in await _audit()
+    assert [p.name for p in _kept_files()] == [
+        f"{hashlib.sha256(_OLD_BODY.encode()).hexdigest()}.md"
+    ]
+
+
+async def test_replace_audits_the_ids_of_both_documents_and_never_a_title_or_a_text(
+    owner: int, tmp_path: Path
+) -> None:
+    old = await _stored_old(owner, tmp_path)
+
+    code, _ = await _run(
+        _replace(old.id, _file(tmp_path, "nuevo.md", _NEW_BODY)), "sin fecha", "SI"
+    )
+
+    assert code == 0
+    (new,) = await _sources(owner)
+    audit = await _audit()
+    assert audit[:2] == [  # newest first
+        ("delete", "document", str(old.id), "applied", f"replaced_by:{new.id}"),
+        ("add", "document", str(new.id), "applied", f"replaces:{old.id}"),
+    ]
+    assert _TITLE not in json.dumps(audit)
+    assert "zznuevoz" not in json.dumps(audit)
+
+
+async def test_replace_registers_the_old_source_and_its_line_replays_idempotently(
+    owner: int, tmp_path: Path
+) -> None:
+    old = await _stored_old(owner, tmp_path)
+
+    assert (
+        await _run(_replace(old.id, _file(tmp_path, "nuevo.md", _NEW_BODY)), "sin fecha", "SI")
+    )[0] == 0
+
+    register = deletion_register.register_path().read_text(encoding="utf-8").splitlines()
+    assert [(json.loads(line)["kind"], json.loads(line)["id"]) for line in register] == [
+        ("document", old.id)
+    ]
+    await db.open_db()
+    try:
+        assert await deletion_register.replay_register() == 0
+    finally:
+        await db.close_db()
+
+
+async def test_remove_deletes_the_original_of_the_document_too(owner: int, manual: Path) -> None:
+    await _run(_add(manual), "SI")
+    (source,) = await _sources(owner)
+    assert len(_kept_files()) == 1
+
+    code, _ = await _run(AdminRequest(command="docs", action="remove", row_id=source.id), "SI")
+
+    assert code == 0
+    assert _kept_files() == []
+    assert manual.read_bytes() == _BODY.encode()  # the owner's own file is never the original
+
+
+def test_the_parser_reads_docs_replace_with_its_id_and_its_file() -> None:
+    args = admin_cli._parser().parse_args(["docs", "replace", "7", "nuevo.md", "--dry-run"])
+    request = admin_cli._request(args)
+
+    assert (request.command, request.action, request.row_id, request.dry_run) == (
+        "docs",
+        "replace",
+        7,
+        True,
+    )
+    assert request.file is not None
+    assert request.file.name == "nuevo.md"
+    assert not admin_cli._runs_with_server(request)  # the server must be stopped
+
+
+# --- the fix round of Task 9: stale claims at the CLI, the copy owed before it exists -----------
+
+
+async def _insert_claimed_job(replaces: int) -> int:
+    """An approved job a crash left claimed, replacing *replaces* (other bytes, other file)."""
+    sha = hashlib.sha256(b"bytes canarios de un job con claim").hexdigest()
+    await db.open_db()
+    try:
+        async with db.transaction() as conn:
+            cursor = await conn.execute(
+                "INSERT INTO document_jobs (file_sha256, file_name, format, lane, suggested_level, "
+                "state, storing, replaces_source_id, title, level, created_at, updated_at) "
+                "VALUES (?, 'canario.txt', 'txt', 'light', 'normal', 'approved', 1, ?, "
+                "'Informe canario', 'normal', ?, ?)",
+                (sha, replaces, _NOW, _NOW),
+            )
+            job_id = int(cursor.lastrowid or 0)
+            await cursor.close()
+        return job_id
+    finally:
+        await db.close_db()
+
+
+async def _job_state(job_id: int) -> tuple[object, ...]:
+    await db.open_db()
+    try:
+        cursor = await db.get_conn().execute(
+            "SELECT state, storing FROM document_jobs WHERE id = ?", (job_id,)
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+    finally:
+        await db.close_db()
+    assert row is not None
+    return tuple(row)
+
+
+async def test_a_claim_a_crash_left_does_not_shield_its_job_from_the_owners_remove(
+    owner: int, manual: Path
+) -> None:
+    """The server is off, so no claim is alive: the CLI clears it after the replay."""
+    await _run(_add(manual), "SI")
+    (source,) = await _sources(owner)
+    job = await _insert_claimed_job(source.id)
+
+    code, _ = await _run(AdminRequest(command="docs", action="remove", row_id=source.id), "SI")
+
+    assert code == 0
+    assert await _sources(owner) == []
+    assert await _job_state(job) == ("cancelled", 0)  # not left to store the forgotten document
+
+
+async def test_an_unrelated_waiting_line_does_not_keep_a_stale_claim_alive(
+    owner: int, manual: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A line a role key holds back is no reason to keep a crash's claim: the remove still wins."""
+    await _run(_add(manual), "SI")
+    (source,) = await _sources(owner)
+    job = await _insert_claimed_job(source.id)
+
+    async def one_waits() -> int:
+        return 1
+
+    monkeypatch.setattr(admin_cli, "waiting_deletions", one_waits)
+    code, lines = await _run(AdminRequest(command="docs", action="remove", row_id=source.id), "SI")
+
+    assert code == 0
+    assert any("esperan" in line for line in lines)  # the warning is kept
+    assert await _sources(owner) == []
+    assert await _job_state(job) == ("cancelled", 0)  # not left to store the forgotten document
+
+
+async def test_docs_add_owes_the_hash_before_the_copy_and_the_store_settles_it(
+    owner: int, manual: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sha = hashlib.sha256(_BODY.encode()).hexdigest()
+    seen: list[list[str]] = []
+    real = admin_docs._keep_copy
+
+    async def spy(
+        path: Path,
+        file_sha256: str,
+        request: admin_docs.DocsRequest,
+        now: str,
+        write_text: Callable[[str], None],
+    ) -> object:
+        seen.append(await document_originals_owed.owed_hashes())
+        return await real(path, file_sha256, request, now, write_text)
+
+    monkeypatch.setattr(admin_docs, "_keep_copy", spy)
+
+    code, _ = await _run(_add(manual), "SI")
+
+    assert code == 0
+    assert seen == [[sha]]  # owed while the copy is made
+    await db.open_db()
+    try:
+        assert await document_originals_owed.owed_hashes() == []  # stored: no longer owed
+    finally:
+        await db.close_db()
+
+
+async def test_a_copy_a_crash_left_without_a_source_is_swept_at_the_next_start(
+    owner: int,
+) -> None:
+    """A cut between the copy and the store: the hash was owed first, so the copy is found."""
+    data = b"copia huerfana canaria"
+    sha = hashlib.sha256(data).hexdigest()
+    source_file = settings.documents_dir.parent / "huerfano.txt"
+    source_file.write_bytes(data)
+    await db.open_db()
+    try:
+        await document_originals_owed.owe(sha)
+        await asyncio.to_thread(
+            document_originals.copy_original, settings.documents_dir, source_file, sha
+        )
+        orphan = settings.documents_dir / "originals" / f"{sha}.txt"
+        assert orphan.is_file()
+
+        await deletion_register.replay_register()  # the next start
+
+        assert not orphan.exists()
+        assert await document_originals_owed.owed_hashes() == []
+    finally:
+        await db.close_db()

@@ -30,6 +30,7 @@ __all__ = [
     "MAX_SCANNED_PAGES",
     "RENDER_DPI",
     "ScannedPages",
+    "page_range",
 ]
 
 #: The most pages any PDF may have, typed or scanned (the gate's cap, which the parent enforces).
@@ -42,6 +43,30 @@ _POINTS_PER_INCH: Final = 72
 # The renderer rounds a page's size up to whole pixels; a page that had to be shrunk to fit is
 # shrunk a little more so the rounding never takes it past the bound.
 _FIT_MARGIN: Final = 0.999
+
+
+def page_range(first: int, count: int, total: int) -> range:
+    """The pages (from zero) a batch reads: *count* of them from *first*, clipped at the last page.
+
+    A batch that starts at or past the last page is empty, not an error: the queue's worker asks
+    for the next batch until it gets none (Plan 0093, ADR 0043 decision 8).
+
+    Args:
+        first: The first page of the batch, from zero.
+        count: How many pages the batch holds.
+        total: The pages of the document.
+
+    Returns:
+        The page indices to read, possibly none.
+
+    Raises:
+        ValueError: *first* is below zero or *count* is not above zero (a bad range, not an end).
+    """
+    if first < 0 or count <= 0:
+        raise ValueError(
+            f"a page range starts at 0 or more and counts at least 1: {first}, {count}"
+        )
+    return range(min(first, total), min(first + count, total))
 
 
 def _scale_for(width_pt: float, height_pt: float, dpi: int) -> float:
