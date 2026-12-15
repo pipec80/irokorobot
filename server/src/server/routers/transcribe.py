@@ -745,13 +745,16 @@ def _follow_the_answer(
         FOLLOWUP_SLOT.reset()
 
 
-_EVERY_LEVEL: Final[frozenset[DocumentLevel]] = frozenset(("normal", "sensitive"))
+# A ``sensitive`` title never reaches the hint: the hint runs before anyone is identified, and a
+# question that names one would take longer than one that does not (a timing signal to a
+# stranger). A sensitive document is asked by its cue («mi informe …»), as before Task 13.
+_HINT_LEVELS: Final[frozenset[DocumentLevel]] = frozenset(("normal",))
 
 
 def _held_title_hint() -> HeldTitleHint | None:
     """Return the text-only check of a held title, or ``None`` with a switch off (D-28).
 
-    It compares the ready owner's titles at every level by the words alone, so the face and the
+    It compares the ready owner's ``normal`` titles by the words alone, so the face and the
     voice are judged only when one may match; it answers nothing and logs no title. The finder
     then reads the titles again at the levels the identified speaker may hear.
     """
@@ -763,7 +766,7 @@ def _held_title_hint() -> HeldTitleHint | None:
             owner = await get_ready_owner()
             if owner is None:
                 return False
-            held = await readable_titles(owner_entity_id=owner, levels=_EVERY_LEVEL)
+            held = await readable_titles(owner_entity_id=owner, levels=_HINT_LEVELS)
         except Exception as exc:  # seam boundary: unreadable titles are no cue, the turn goes on
             logger.warning("Held titles unreadable (%s)", type(exc).__name__)
             return False

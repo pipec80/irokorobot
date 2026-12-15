@@ -455,3 +455,16 @@ async def test_no_face_has_no_title_compared(
     assert "zzcanaryzz" not in response.text
     assert len(prompts) == 1
     assert await _count(_DOCUMENT_AUDIT) == 0
+
+
+async def test_the_text_only_hint_never_compares_a_sensitive_title(
+    household: tuple[PersonalSetupResult, int],
+) -> None:
+    """The hint runs before anyone is identified: a sensitive title would be a timing signal."""
+    result, _ = household
+    await _sensitive_guide(result.owner_entity_id)
+    hint = transcribe_module._held_title_hint()
+    assert hint is not None
+
+    assert await hint("¿Qué dice el manual de la lavadora?")
+    assert not await hint("¿Qué dice la guía de cuidados?")
