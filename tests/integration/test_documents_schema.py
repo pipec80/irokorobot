@@ -54,7 +54,7 @@ async def _built_at(
 
 @pytest.fixture
 async def owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[int]:
-    async with _built_at(26, tmp_path / "docs.db", monkeypatch):
+    async with _built_at(27, tmp_path / "docs.db", monkeypatch):
         yield await upsert_entity(name="Canary Owner", type="person")
 
 
@@ -144,9 +144,9 @@ async def _vector(section: int, owner: int, level: str, source: int) -> None:
     )
 
 
-async def test_the_schema_is_at_version_26(owner: int) -> None:
-    assert await _scalar("PRAGMA user_version") == 26
-    assert db.latest_schema_version() == 26
+async def test_the_schema_is_at_version_27(owner: int) -> None:
+    assert await _scalar("PRAGMA user_version") == 27
+    assert db.latest_schema_version() == 27
 
 
 @pytest.mark.parametrize("stored", ["docx", "xlsx", "csv", "image", "audio", "video"])
@@ -551,15 +551,14 @@ async def test_migration_026_creates_the_job_and_unit_tables(owner: int) -> None
         "stored_source_id",
         "refusal_reason",
         "replaces_source_id",
-        "pipeline_version",
         "title",
         "level",
         "document_date",
         "created_at",
         "updated_at",
+        "pipeline_version",
     }
     assert set(units) == {"job_id", "unit_index", "text", "ocr_confidence"}
-    assert jobs["pipeline_version"] == ("TEXT", 0, None)
     assert jobs["state"] == ("TEXT", 1, "'queued'")
     assert jobs["units_total"] == ("INTEGER", 1, "0")
     assert jobs["read_now"] == ("INTEGER", 1, "0")
@@ -812,7 +811,7 @@ async def test_migration_026_keeps_every_source_section_and_word(
         monkeypatch.setattr(db, "_MIGRATIONS", every_migration)
         await db.run_migrations()
 
-        assert await _scalar("PRAGMA user_version") == 26
+        assert await _scalar("PRAGMA user_version") == db.latest_schema_version()
         assert await _scalar("PRAGMA foreign_key_check") is None
         assert (
             await _scalar("SELECT document_date FROM document_sources WHERE id = ?", kept) is None
@@ -878,3 +877,44 @@ async def test_a_live_job_cannot_lose_its_name_but_an_ended_one_may(owner: int) 
         "UPDATE document_jobs SET state = 'cancelled', file_name = NULL WHERE id = ?", (job,)
     )
     assert await _scalar("SELECT file_name FROM document_jobs WHERE id = ?", job) is None
+
+
+# --- migration 027: the pipeline version of a queued re-read (Plan 0093 Task 14f) ---------------------
+
+
+async def test_migration_027_adds_the_pipeline_version_to_a_database_that_ran_026(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A database at version 26 (as the real one is: 026 has no such column) gains it at 27."""
+    async with _built_at(26, tmp_path / "v26.db", monkeypatch) as every_migration:
+        assert await _scalar("PRAGMA user_version") == 26
+        assert "pipeline_version" not in await _columns("document_jobs")
+        old = await _job()
+        await db.get_conn().commit()
+        monkeypatch.setattr(db, "_MIGRATIONS", every_migration)
+        await db.run_migrations()
+
+        assert await _scalar("PRAGMA user_version") == 27
+        assert await _scalar("PRAGMA foreign_key_check") is None
+        assert (await _columns("document_jobs"))["pipeline_version"] == ("TEXT", 0, None)
+        assert await _scalar("SELECT pipeline_version FROM document_jobs WHERE id = ?", old) is None
+        assert await _scalar("SELECT state FROM document_jobs WHERE id = ?", old) == "queued"
+        kept = await _job(file_sha256="b" * 64, pipeline_version="canary-pipeline-1")
+        assert (
+            await _scalar("SELECT pipeline_version FROM document_jobs WHERE id = ?", kept)
+            == "canary-pipeline-1"
+        )
+        for value in ("", "x" * 201):
+            with pytest.raises(sqlite3.IntegrityError):
+                await _job(file_sha256="c" * 64, pipeline_version=value)
+
+
+async def test_a_fresh_database_and_a_migrated_one_have_the_same_job_columns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _built_at(27, tmp_path / "fresh.db", monkeypatch):
+        fresh = await _columns("document_jobs")
+    async with _built_at(26, tmp_path / "old.db", monkeypatch) as every_migration:
+        monkeypatch.setattr(db, "_MIGRATIONS", every_migration)
+        await db.run_migrations()
+        assert await _columns("document_jobs") == fresh
