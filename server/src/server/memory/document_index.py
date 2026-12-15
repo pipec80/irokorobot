@@ -37,13 +37,19 @@ from server.memory.document_store import (
 from server.settings import settings
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from server.memory.document_store import DocumentFormat, NewSection, SectionContext
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["EMBEDDING_WINDOW_TOKENS", "backfill_sections", "embed_section", "fit_sections"]
+__all__ = [
+    "EMBEDDING_WINDOW_TOKENS",
+    "FitPreemptedError",
+    "backfill_sections",
+    "embed_section",
+    "fit_sections",
+]
 
 #: The window of ``granite-embedding:278m`` (``bert.context_length``, Plan 0088 audit item 6).
 EMBEDDING_WINDOW_TOKENS: Final = 512
@@ -53,6 +59,10 @@ _HEADER_BODY_GLUE: Final = "\n"
 _PAGE_LABEL: Final = "página"
 # A row of fewer cells has none to cut at: its first cell, then one more.
 _MIN_CELLS_TO_CUT: Final = 3
+
+
+class FitPreemptedError(Exception):
+    """The idle gate closed between two embeddings: the fitting stopped and nothing was written."""
 
 
 def _header(title: str, heading: str, page_from: int | None) -> str:
@@ -105,9 +115,20 @@ def _halves(body: str, *, table: bool) -> list[str]:
 
 
 async def _fitted_bodies(
-    client: httpx.AsyncClient, body: str, header: str, *, table: bool
+    client: httpx.AsyncClient,
+    body: str,
+    header: str,
+    *,
+    table: bool,
+    idle: Callable[[], bool] | None,
 ) -> list[str]:
-    """*body*, or its halves cut again until each one fits the window with its *header*."""
+    """*body*, or its halves cut again until each one fits the window with its *header*.
+
+    Raises:
+        FitPreemptedError: If *idle* says a turn began before this embedding.
+    """
+    if idle is not None and not idle():
+        raise FitPreemptedError
     if await _fits(client, _contextual(header, body)):
         return [body]
     pieces = _halves(body, table=table)
@@ -115,7 +136,7 @@ async def _fitted_bodies(
         return [body]
     bodies: list[str] = []
     for piece in pieces:
-        bodies += await _fitted_bodies(client, piece, header, table=table)
+        bodies += await _fitted_bodies(client, piece, header, table=table, idle=idle)
     return bodies
 
 
@@ -125,6 +146,7 @@ async def fit_sections(
     *,
     title: str = "",
     stored_format: DocumentFormat | None = None,
+    idle: Callable[[], bool] | None = None,
 ) -> list[NewSection]:
     """Cut again every section the model counts at its window, before it is inserted.
 
@@ -138,6 +160,8 @@ async def fit_sections(
         title: The source's title, which opens every section's header (never logged).
         stored_format: The source's stored format, which tells a table and checks the section
             count again; ``None`` skips both.
+        idle: Asked before every embedding (the background worker passes the idle gate); ``None``
+            never stops (``docs add``, which the owner waits for).
 
     Returns:
         The sections, renumbered from 0 and keeping their pages, OCR confidence and language; as
@@ -145,6 +169,7 @@ async def fit_sections(
 
     Raises:
         DocumentRefusedError: If fitting leaves more sections than the format allows.
+        FitPreemptedError: If *idle* said a turn began; nothing was written.
     """
     table = stored_format in TABLE_FORMATS
     fitted: list[NewSection] = []
@@ -153,7 +178,9 @@ async def fit_sections(
             header = _header(title, section.heading, section.page_from)
             fitted += [
                 replace(section, body=body)
-                for body in await _fitted_bodies(client, section.body, header, table=table)
+                for body in await _fitted_bodies(
+                    client, section.body, header, table=table, idle=idle
+                )
             ]
     except (httpx.HTTPError, LLMError) as exc:
         logger.info(

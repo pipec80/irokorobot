@@ -245,7 +245,7 @@ class _State:
     parked_until: dict[int, datetime] = field(default_factory=dict)
     memory: _Outcome | None = None
     stuck_folders: set[int] = field(default_factory=set)
-    ended_seen: str = ""  # the newest end the log was last checkpointed after
+    ended_seen: str = ""  # the newest end a completed checkpoint was made after
     owner_missing: bool = False  # «no owner is ready» was said already
     rereads_planned: datetime | None = None  # when the re-reads were last planned
 
@@ -723,11 +723,11 @@ async def _checkpoint_after_ends() -> None:
     The owner's tool erases a cancelled job's text in its transaction and leaves the checkpoint to
     this process, whether or not a folder is left to delete; an expiry or a refusal checkpoints in
     ``finish`` already, and this one is then a second, cheap pass. The newest end is read before the
-    checkpoint, so an end that lands during it is seen again next tick.
+    checkpoint, so an end that lands during it is seen again next tick. An end counts as seen only
+    when the checkpoint completed: one a reader postponed stays owed to the next tick.
     """
     newest = await latest_ended_at()
-    if newest is not None and newest > _state.ended_seen:
-        await db.checkpoint_wal_until_done()
+    if newest is not None and newest > _state.ended_seen and await db.checkpoint_wal_until_done():
         _state.ended_seen = newest
 
 

@@ -15,6 +15,7 @@ import asyncio
 from datetime import date, timedelta
 import errno
 import hashlib
+import json
 import logging
 import os
 from pathlib import Path
@@ -902,6 +903,36 @@ async def test_a_turn_during_the_originals_check_leaves_the_job_approved(
     assert await _sources() == []
     assert await _state(job_id) == "approved"
     assert _original(world, job_id).exists()
+
+
+async def test_a_turn_during_the_fitting_stops_the_embeddings_and_the_next_tick_stores_the_job(
+    world: _World, owner: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fitting asks the gate between its embeddings; nothing is claimed or written meanwhile."""
+    job_id = await _approved(world, monkeypatch)
+    embeds: list[str] = []
+
+    def a_turn_begins_at_the_first_embed(request: httpx.Request) -> httpx.Response:
+        embeds.append(str(json.loads(request.content)["input"]))
+        if len(embeds) == 1:
+            world.gate.request_started()
+        return httpx.Response(200, json={"embeddings": [[0.0]], "prompt_eval_count": 10})
+
+    transport = httpx.MockTransport(a_turn_begins_at_the_first_embed)
+    async with httpx.AsyncClient(transport=transport) as client:
+        await document_queue.run_tick(_DAY, world.transcribe, client)
+
+        assert len(embeds) == 1  # the second section was never asked about
+        assert await _sources() == []
+        assert await _state(job_id) == "approved"
+        assert document_queue._state.retries[job_id] == 0  # no strike: it is not a failure
+        assert job_id not in document_queue._state.parked_until
+
+        world.gate.request_finished()
+        await document_queue.run_tick(_DAY + timedelta(hours=1), world.transcribe, client)
+
+    assert len(await _sources()) == 1
+    assert await _state(job_id) == "stored"
 
 
 async def test_the_minutes_of_a_recording_are_stored_as_one_page(world: _World, owner: int) -> None:

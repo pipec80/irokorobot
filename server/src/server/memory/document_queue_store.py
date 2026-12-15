@@ -72,7 +72,7 @@ from server.memory.admin_audit import (
 )
 from server.memory.deletion_register import Deletion, DeletionKind, forget
 from server.memory.document_gate import DocumentRefusedError
-from server.memory.document_index import fit_sections
+from server.memory.document_index import FitPreemptedError, fit_sections
 from server.memory.document_jobs import (
     DUPLICATE,
     SOURCE_GONE,
@@ -182,18 +182,22 @@ class _Prepared:
     dropped: int
 
 
-async def _prepare(job: DocumentJob, title: str, client: httpx.AsyncClient) -> _Prepared:
+async def _prepare(
+    job: DocumentJob, title: str, client: httpx.AsyncClient, idle: Callable[[], bool]
+) -> _Prepared:
     """Cut the job's staged units into the sections to store, the way ``docs add`` cuts a file.
 
     Ollama may be down: ``fit_sections`` then leaves the sections as cut and the conversation job
-    gives them their vectors later, as it does for ``docs add``.
+    gives them their vectors later, as it does for ``docs add``. *idle* is asked before every
+    embedding, so a turn that begins stops the fitting (nothing is written yet).
 
     Raises:
         DocumentRefusedError: With the closed reason of ``prepare_document`` or of the fit.
+        FitPreemptedError: If a turn began while the sections were being fitted.
     """
     text = extracted_from_units(job.format, await staged_units(job.id))
     sections, report = await asyncio.to_thread(prepare_document, text, started_at=time.monotonic())
-    fitted = await fit_sections(client, sections, title=title, stored_format=job.format)
+    fitted = await fit_sections(client, sections, title=title, stored_format=job.format, idle=idle)
     return _Prepared(fitted, report.sections_dropped)
 
 
@@ -401,7 +405,12 @@ async def _replaced_by(job: DocumentJob, owner: int) -> DocumentSource | None:
 
 
 async def _write(
-    job: DocumentJob, owner: int, now: datetime, client: httpx.AsyncClient, existing: int | None
+    job: DocumentJob,
+    owner: int,
+    now: datetime,
+    client: httpx.AsyncClient,
+    existing: int | None,
+    idle: Callable[[], bool],
 ) -> int:
     """Cut the text, claim the job and write the source; release the claim if nothing was decided.
 
@@ -412,11 +421,12 @@ async def _write(
     Raises:
         DocumentRefusedError: With the closed reason of the text or of the replaced source.
         DocumentExistsError: If the owner already holds a source with these bytes.
+        FitPreemptedError: If a turn began before the claim (nothing was claimed or written).
         ReplacementPendingError: If the line was on disk and the write then failed with a refusal.
         Exception: A failure of ours; the claim is released first unless the line was on disk.
     """
     source = _new_source(job, owner, await _replaced_by(job, owner), now)
-    prepared = await _prepare(job, source.title, client)
+    prepared = await _prepare(job, source.title, client, idle)
     await claim_for_store(job.id)
     promised = False
 
@@ -477,12 +487,12 @@ async def store_checked(
     if not host.is_idle(now):  # a turn began while a big file was hashed
         return
     try:
-        source_id = await _write(job, owner, now, client, existing)
-    except DocumentRefusedError as refused:
-        await host.refuse(job, refused.reason, started)
+        source_id = await _write(job, owner, now, client, existing, lambda: host.is_idle(now))
+    except FitPreemptedError:  # a turn began while the sections were fitted: the next idle tick
         return
-    except DocumentExistsError:
-        await host.refuse(job, DUPLICATE, started)
+    except (DocumentRefusedError, DocumentExistsError) as refused:
+        reason = refused.reason if isinstance(refused, DocumentRefusedError) else DUPLICATE
+        await host.refuse(job, reason, started)
         return
     await _complete(host, job, owner, source_id, now, checked)
     host.stored(job, started)

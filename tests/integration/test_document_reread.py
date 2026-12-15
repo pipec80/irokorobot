@@ -10,6 +10,8 @@ from collections import namedtuple
 from datetime import date
 import hashlib
 import json
+import subprocess
+import sys
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
@@ -542,7 +544,7 @@ async def test_a_copy_that_cannot_be_made_leaves_no_job_and_no_half_file(
         raise OSError(28, "No space left on device")
 
     with monkeypatch.context() as broken:
-        broken.setattr("shutil.copyfile", full_disk)
+        broken.setattr("shutil.copyfileobj", full_disk)
         assert await queue_rereads() == 0
     assert await document_jobs.live_jobs() == []
     assert list((world.root / "queue").iterdir()) == []
@@ -565,6 +567,64 @@ async def test_a_copy_that_cannot_be_placed_leaves_no_job_and_is_planned_again(
     assert await _fetch("SELECT id FROM document_jobs") == []
     assert (await plan_rereads()).reread == [source]
     assert await queue_rereads() == 1
+
+
+def _link_folder(link: Path, target: Path) -> None:
+    """Make *link* a folder link (a junction on Windows, a symbolic link elsewhere); skip if not."""
+    if sys.platform == "win32":
+        made = subprocess.run(  # noqa: S603 - fixed arguments, canary paths of a temporary folder
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],  # noqa: S607
+            capture_output=True,
+            check=False,
+        )
+        if made.returncode != 0:
+            pytest.skip("this system does not let the test create a junction")
+        return
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError:
+        pytest.skip("this machine may not make symbolic links")
+
+
+async def test_the_temporary_copy_is_made_with_an_exclusive_open(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What took the temporary's name between the discard and the copy is never written through."""
+    data = _data("exclusivo")
+    kept = _keep(world, data)
+    planted = world.root / "queue" / f".reread-{_sha(data)}"
+    planted.write_bytes(b"canario ajeno")
+    monkeypatch.setattr(document_reread.files, "discard_staged", lambda *_args: True)  # the gap
+
+    with pytest.raises(FileExistsError):
+        document_reread._copy_beside_the_queue(kept, _sha(data))
+
+    assert planted.read_bytes() == b"canario ajeno"
+
+
+async def test_a_job_folder_that_becomes_a_link_after_the_check_is_never_written_into(
+    world: _World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The folder is looked at again after its ``mkdir``, as the intake does (H-3)."""
+    outside = tmp_path / "ajeno"
+    outside.mkdir()
+    folder = world.root / "queue" / "7"
+    temporary = world.root / "queue" / ".reread-canario"
+    temporary.write_bytes(b"canario")
+    checked = document_reread.files.plain_dir_or_absent
+
+    def check_then_swap(path: Path) -> bool:
+        found = checked(path)
+        if path == folder:  # the swap in the gap between the check and the mkdir
+            _link_folder(folder, outside)
+        return found
+
+    monkeypatch.setattr(document_reread.files, "plain_dir_or_absent", check_then_swap)
+
+    with pytest.raises(OSError, match=r"."):
+        document_reread._place_copy(temporary, 7, ".txt")
+
+    assert list(outside.iterdir()) == []
 
 
 async def test_the_copies_a_crash_left_are_swept_and_the_owners_files_are_not(

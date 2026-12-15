@@ -542,8 +542,10 @@ async def read_in_child(
             stderr=asyncio.subprocess.PIPE,
             creationflags=_CREATION_FLAGS,
         )
-    except OSError:
-        logger.warning("The document child could not be started", exc_info=True)
+    except OSError as exc:  # the type and errno only: its message and traceback may name a path
+        logger.warning(
+            "The document child could not be started (%s, errno %s)", type(exc).__name__, exc.errno
+        )
         return RangeOutcome(unavailable=True)
     watch = ChildWatch(rule, token, None)
     recording = window_bytes is not None

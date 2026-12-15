@@ -18,6 +18,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 import wave
@@ -1758,6 +1759,28 @@ async def test_a_job_the_owner_cancelled_leaves_no_text_in_the_file_or_the_log_a
     assert canary in _file_bytes(settings.brain_db_path)  # the test means something
 
     await _tick(world, _DAY)
+
+    assert canary not in _file_bytes(settings.brain_db_path)
+
+
+async def test_a_checkpoint_a_reader_postponed_is_tried_again_at_the_next_tick(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second reader (the CLI's listing, a backup) pins the log: the debt is not marked paid."""
+    job_id = await _read_job_aged(world, monkeypatch, 1)
+    canary = _pages(2)[0].encode()
+    await document_jobs.finish(job_id, JobState.CANCELLED, checkpoint=False)
+    reader = sqlite3.connect(settings.brain_db_path)
+    reader.execute("BEGIN")
+    reader.execute("SELECT count(*) FROM document_jobs").fetchone()
+    try:
+        await _tick(world, _DAY)  # the checkpoint is postponed: the reader holds a snapshot
+    finally:
+        reader.rollback()
+        reader.close()
+    assert canary in _file_bytes(settings.brain_db_path)  # the test means something
+
+    await _tick(world, _DAY)  # the reader has left: the checkpoint owed is made now
 
     assert canary not in _file_bytes(settings.brain_db_path)
 

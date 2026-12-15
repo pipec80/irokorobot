@@ -306,11 +306,14 @@ def _room_for(size: int) -> bool:
 def _copy_beside_the_queue(kept: Path, sha256: str) -> Path:
     """Copy a kept original to a temporary name in ``queue/`` and check it holds the hash.
 
-    Never touches the original. A leftover of a crash under the same name is replaced.
+    Never touches the original. A leftover of a crash under the same name is replaced; the
+    temporary is created with an exclusive open, so what takes its name after that is never written
+    through (the intake's H-3).
 
     Raises:
         OriginalChangedError: If the copy does not hold the hash (the kept file changed).
-        OSError: If the copy fails (a full disk, a link where the folder should be).
+        OSError: If the copy fails (a full disk, a link where the folder should be, an entry that
+            took the temporary's name).
     """
     queue = settings.documents_dir / QUEUE_DIR
     files.plain_dir_or_absent(queue)
@@ -320,7 +323,8 @@ def _copy_beside_the_queue(kept: Path, sha256: str) -> Path:
         raise OSError("a stale temporary copy could not be removed")
     holds = False
     try:
-        shutil.copyfile(kept, temporary)
+        with kept.open("rb") as reading, temporary.open("xb") as writing:
+            shutil.copyfileobj(reading, writing)
         holds = files.sha256_of(temporary) == sha256
     finally:
         if not holds:  # a failed, cut-short or changed copy leaves no half file
@@ -331,11 +335,19 @@ def _copy_beside_the_queue(kept: Path, sha256: str) -> Path:
 
 
 def _place_copy(temporary: Path, job_id: int, suffix: str) -> None:
-    """Move the checked copy to ``queue/<job_id>/original<suffix>``, the name the worker looks for."""
+    """Move the checked copy to ``queue/<job_id>/original<suffix>``, the name the worker looks for.
+
+    Raises:
+        NotPlainFolderError: If the job's folder is, or became after the check, a link, a junction
+            or a file (``mkdir`` accepts a link to a folder, so it is looked at again).
+        OSError: If the folder or the move fails.
+    """
     queue = settings.documents_dir / QUEUE_DIR
     folder = queue / str(job_id)
     files.plain_dir_or_absent(folder)
     folder.mkdir(exist_ok=True)
+    if not files.is_plain_dir(folder):
+        raise files.NotPlainFolderError("the job folder is not a real folder")
     temporary.replace(folder / f"{_COPY_STEM}{suffix}")
 
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from itertools import pairwise
+import logging
 import os
 from pathlib import Path
 import subprocess
@@ -364,6 +365,27 @@ async def test_a_child_that_cannot_be_started_is_the_machines_failure_not_the_fi
 
     assert outcome == RangeOutcome(unavailable=True)  # no refusal: the file may be fine
     assert handed == []
+
+
+async def test_a_child_that_cannot_be_started_logs_its_error_type_and_errno_never_a_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The traceback and the message of the error may name the file's path: only the type is logged."""
+
+    async def no_room(*_args: object, **_kwargs: object) -> None:
+        raise OSError(1455, "paging file too small", "zzcanary-informe.pdf")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", no_room)
+
+    with caplog.at_level(logging.WARNING, logger=document_range.logger.name):
+        await _range(_fake_file(tmp_path, "pdf"), 0, 1)
+
+    (record,) = [r for r in caplog.records if r.name == document_range.logger.name]
+    assert record.exc_info is None
+    assert "OSError" in record.getMessage()
+    assert "1455" in record.getMessage()
+    assert "zzcanary" not in record.getMessage()
+    assert "paging file" not in record.getMessage()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="the priority class is a Windows one")
