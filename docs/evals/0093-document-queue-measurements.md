@@ -270,9 +270,9 @@ cancel (section 7) would do.
    an idle laptop). With Whisper and Ollama resident and under 2 GB free, that first unit took
    longer, and the worker counted `unit_failed` at the same unit three times and refused a file
    that is fine (measurement 3, run 2; a first attempt of measurement 8). The free-memory floor
-   hides it only while it holds. A fix is not part of this task: counting the child's start apart
-   from the unit, or not counting a start that the machine made slow, would be the question for the
-   plan's owner.
+   hides it only while it holds. **Fixed after these runs (Pipec's ruling, 2026-12-15):** until the
+   child reports its first unit read, each window is longer by `DOCUMENT_CHILD_START_S` (60 s);
+   from then on the unit window is the 30 s of before. The figures above were taken before the fix.
 2. **The D-29 cancel is warranted** by sections 7 and 9 (Task 3's own rule: adopt it only if Ollama
    stops generating on a hang-up, and it does); the gate alone leaves a turn that meets a running
    diary call waiting for it (85 s here).

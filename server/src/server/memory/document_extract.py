@@ -8,12 +8,15 @@ at its deadline, so a file built to hang, crash or bloat a parser stores nothing
 touches the server's process. A text, Office, CSV or image file has a total time limit; a PDF
 (read page by page, a page from its text layer or else by the OCR) and a recording have a
 deadline per page or minute instead, bounded as a whole by their page or minute cap (ADR 0043
-decision 4). A PDF's or a photograph's child also limits its own memory before it parses
-anything (a Windows Job Object; ``settings.document_child_memory_mb``): a page too heavy for it
-ends the child and the file is refused as ``TOO_HEAVY``, the server never touched. The cap is
-Windows-only until a Linux host is measured (Pipec, Plan 0092 fix round 1): there the per-unit
-deadline and the pixel caps remain. Every refusal carries a closed Spanish reason for the person
-at the terminal; nothing here logs a text.
+decision 4). Until such a child reports its first page or minute actually read, each window is
+longer by ``settings.document_child_start_s``: the interpreter, the imports, the file's opening
+and the OCR models' load come before that unit and are not a stall (Plan 0093 Task 14d). A PDF's
+or a photograph's child also limits its own memory before it parses anything (a Windows Job
+Object; ``settings.document_child_memory_mb``): a page too heavy for it ends the child and the
+file is refused as ``TOO_HEAVY``, the server never touched. The cap is Windows-only until a
+Linux host is measured (Pipec, Plan 0092 fix round 1): there the per-unit deadline and the pixel
+caps remain. Every refusal carries a closed Spanish reason for the person at the terminal; nothing
+here logs a text.
 
 The child's protocol: the pages as JSON on stdout, a list of exactly ``{"text": <str>,
 "confidence": <null or a number from 0 to 1>}`` objects (the confidence is the lowest OCR line
@@ -131,7 +134,8 @@ STUB_LAYER_CHARS: Final = 40
 #: The share of a page's area a picture must cover for the page to count as an image.
 PICTURE_SHARE: Final = 0.5
 #: Seconds a text, Office, CSV or image child may run in all (a PDF and a recording have a
-#: deadline per unit, ``settings.document_unit_stall_s``). Not ``Final``: a test shortens it.
+#: deadline per unit, ``settings.document_unit_stall_s``, plus ``settings.document_child_start_s``
+#: until their first unit is read). Not ``Final``: a test shortens it.
 EXTRACT_TIMEOUT_S: float = 30.0
 # pypdf's limit on one decompressed stream, set in the child below its own default (75 MB). The
 # memory the child takes is bounded by this and the time limit only (Plan 0088 D-9, accepted).
@@ -333,6 +337,13 @@ def _window_s(rule: FormatRule) -> float:
     return settings.document_unit_stall_s if rule.per_unit else EXTRACT_TIMEOUT_S
 
 
+def _start_allowance_s(rule: FormatRule) -> float:
+    """Seconds a per-unit child gets on top of each window until its first unit is read; else 0."""
+    from server.settings import settings  # noqa: PLC0415 - the child never needs the settings
+
+    return settings.document_child_start_s if rule.per_unit else 0.0
+
+
 def _credible(rule: FormatRule, run: ChildRun, done: int, total: int) -> bool:
     """Whether a child's report can be true: the parent does not trust it.
 
@@ -415,7 +426,11 @@ class ChildWatch:
     """The parent's reading of a child's stderr: its deadline, its reports and its refusal.
 
     One window for the whole run, or one per unit the child reports (``_window_s``), with a PDF's
-    text layers sharing one budget (``_LayerClock``). Both followers, the synchronous one of
+    text layers sharing one budget (``_LayerClock``). A per-unit child's windows are longer by
+    ``_start_allowance_s`` until it reports its first unit read (a report with ``done`` of 1 or
+    more, whatever unit a range starts at; the ``(0, total)`` report of the pages counted is not
+    one): its start-up, the file's opening and the OCR's load are not a stall. The allowance ends
+    with that first report, so a child never gets it twice. Both followers, the synchronous one of
     ``extract_text`` and the async one of ``read_range``, feed it the child's lines and read the
     time that remains from it. Only a line that starts with the run's token is the protocol.
     """
@@ -434,7 +449,12 @@ class ChildWatch:
         self._progress = progress
         self._layers = _LayerClock(watching=rule.per_unit)
         self._window_s = _window_s(rule)
-        self._deadline = time.monotonic() + self._window_s
+        self._start_s = _start_allowance_s(rule)
+        self._deadline = time.monotonic() + self._window()
+
+    def _window(self) -> float:
+        """The next window: one unit's, longer until the first unit has been read."""
+        return self._window_s + (self._start_s if self.run.done < 1 else 0.0)
 
     def remaining(self) -> float:
         """Seconds left to the child, the text-layer budget counting while a layer is read."""
@@ -456,10 +476,11 @@ class ChildWatch:
         line = line.removeprefix(self._prefix)
         if (reported := _parse_progress(line)) is not None:
             done, total = reported
-            if _renews_window(self._rule, self.run, self._layers, done, total):
-                self._deadline = time.monotonic() + self._window_s
-            self.run.done = max(self.run.done, done)
+            renews = _renews_window(self._rule, self.run, self._layers, done, total)
+            self.run.done = max(self.run.done, done)  # the first unit read ends the allowance
             self.run.total = total
+            if renews:
+                self._deadline = time.monotonic() + self._window()
             if self._progress is not None:
                 self._progress(*reported)
         elif line in {_LAYER, _SCAN}:

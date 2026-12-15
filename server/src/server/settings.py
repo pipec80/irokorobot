@@ -221,6 +221,10 @@ class Settings(BaseSettings):
     # finishing its next page or minute; silence past it kills the child (the page and minute
     # caps bound the whole). Pipec, 2026-11-30: one deadline per page, not a total time.
     document_unit_stall_s: float = Field(default=30.0, gt=0.0)
+    # Plan 0093 Task 14d: the extra seconds a per-unit child gets, on top of the window above, until
+    # it reports its first unit actually read: its interpreter start, imports, the PDF open and the
+    # OCR models' load (about 8 s idle, far more under memory pressure) fall before that unit.
+    document_child_start_s: float = Field(default=60.0, gt=0.0)
     # ADR 0043 decision 4 (Plan 0092 Task 15): the memory, in MB, the child that reads a PDF or a
     # photograph may commit; past it the child dies and the file is refused as too heavy, never
     # the server. Measured on Pipec's Windows laptop (2026-12-07): one A4 scan at 200 DPI peaks at

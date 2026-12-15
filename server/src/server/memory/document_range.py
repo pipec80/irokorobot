@@ -6,8 +6,10 @@ reader: the same isolated child as ``document_extract`` (its ``--first K --count
 writes each unit to stdout as soon as it is read), started with ``asyncio.create_subprocess_exec``
 below normal priority and followed without ever holding the loop: both pipes are read in bounded
 chunks, filtered at the byte level, with the decoding of a unit done in a thread. The deadline per
-unit and the memory cap are the whole-file reader's (``ChildWatch``, ``document_extract._child_command``); the child's
-side of the protocol, and its entry point, stay in ``document_extract``, which this module imports
+unit (longer by ``settings.document_child_start_s`` until the child reports its first unit read,
+which a batch starting at unit N reaches at its first page just as a whole file does) and the
+memory cap are the whole-file reader's (``ChildWatch``, ``document_extract._child_command``); the
+child's side of the protocol, and its entry point, stay in ``document_extract``, which this module imports
 and which never imports it. Nothing here logs a text, a title or a path.
 
 This module reads pages. A recording's minute windows are read through the same child by
@@ -86,7 +88,8 @@ MIN_UNITS_PROJECTED: Final = 30
 # the batch is refused. Stderr's own noise has no cap: a parser logs a warning for each object it
 # repairs, tens of thousands for a damaged scan, and a readable document is never refused for
 # them. Nothing of it is kept (only the token's lines are taken out of the stream as they pass,
-# so memory stays bounded), and the stall deadline and the kill bound a child that never stops. A
+# so memory stays bounded), and the stall deadline (its first window with the child's start
+# allowance) and the kill bound a child that never stops. A
 # protocol line over ``_MAX_PROTOCOL_LINE`` is not one (``refused <reason>`` is the longest).
 _MAX_SIDE_BYTES: Final = 1_000_000
 _MAX_PROTOCOL_LINE: Final = 4096

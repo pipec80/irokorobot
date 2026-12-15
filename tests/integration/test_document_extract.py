@@ -137,6 +137,7 @@ def test_a_parser_that_hangs_is_killed_at_the_limit(
     monkeypatch.setattr(document_extract, "_child_command", hanging)
     monkeypatch.setattr(document_extract, "EXTRACT_TIMEOUT_S", 1.0)
     monkeypatch.setattr(settings, "document_unit_stall_s", 1.0)  # a PDF has no total limit
+    monkeypatch.setattr(settings, "document_child_start_s", 0.01)
 
     with pytest.raises(DocumentRefusedError) as raised:
         extract_text(_FIXTURES / "guia-cuidados-rodilla.pdf")
@@ -230,6 +231,38 @@ def test_a_pdf_is_not_bound_by_the_total_limit_once_the_child_reports_its_pages(
     assert extract_text(_FIXTURES / "guia-cuidados-rodilla.pdf").pages == ("zzcanaryzz",)
 
 
+def test_a_slow_start_is_not_a_stall_until_the_first_page_is_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Plan 0093 Task 14d: the child's start-up and load fall in the allowance, not the stall."""
+    _fake_child(
+        monkeypatch,
+        "time.sleep(2)\n"  # longer than the stall below: the interpreter and the OCR loading
+        "sys.stderr.write(f'{T} progress 0 1\\n'); sys.stderr.flush()\n"
+        "sys.stderr.write(f'{T} progress 1 1\\n'); sys.stderr.flush()\n"
+        "sys.stdout.write(P('zzcanaryzz'))\n",
+    )
+    monkeypatch.setattr(settings, "document_unit_stall_s", 1.0)
+    monkeypatch.setattr(settings, "document_child_start_s", 30.0)
+
+    assert extract_text(_FIXTURES / "guia-cuidados-rodilla.pdf").pages == ("zzcanaryzz",)
+
+
+def test_a_silence_after_the_first_page_is_a_stall_whatever_the_start_allowance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fake_child(
+        monkeypatch,
+        "sys.stderr.write(f'{T} progress 1 4\\n'); sys.stderr.flush()\ntime.sleep(8)\n",
+    )
+    monkeypatch.setattr(settings, "document_unit_stall_s", 1.0)
+    monkeypatch.setattr(settings, "document_child_start_s", 60.0)
+
+    with pytest.raises(DocumentRefusedError) as raised:
+        extract_text(_FIXTURES / "guia-cuidados-rodilla.pdf")
+    assert "tardó demasiado" in raised.value.reason
+
+
 def test_a_progress_line_without_the_run_s_token_buys_no_time(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -243,6 +276,7 @@ def test_a_progress_line_without_the_run_s_token_buys_no_time(
     )
     monkeypatch.setattr(document_extract, "EXTRACT_TIMEOUT_S", 1.0)
     monkeypatch.setattr(settings, "document_unit_stall_s", 1.0)
+    monkeypatch.setattr(settings, "document_child_start_s", 0.01)
 
     with pytest.raises(DocumentRefusedError) as raised:
         extract_text(
@@ -605,6 +639,9 @@ def _fake_file(tmp_path: Path, suffix: str) -> Path:
 
 def _stall_at(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
     monkeypatch.setattr(settings, "document_unit_stall_s", seconds)
+    # The start allowance is its own rule (tests/unit/test_document_child_watch.py): here a child
+    # that says nothing is killed at the stall, so the first window is not lengthened.
+    monkeypatch.setattr(settings, "document_child_start_s", 0.01)
 
 
 # The deadline per unit of these tests leaves room for a child's start-up on a busy machine; a
