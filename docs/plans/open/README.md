@@ -28,3 +28,4 @@ Existing components named under **Reuse** must not be rebuilt by a later plan.
 The former body of this index (per-plan closing paragraphs, the Step 0 status of 2026-10-28, the
 0049 audit note and the server-capsule notes) is archived in
 [`docs/history/plans-open-readme-archive.md`](../../history/plans-open-readme-archive.md).
+| [0094](0094-document-adjustments-before-9c.md) | `Ready` 2026-12-15, not started; the `NOW` item | `pdf_inspect`, the cue grammar, `claim_guard`, the document search and sections, the re-read rule, the idle conversation job | All of it: Tasks 0 to 8 and the hardware checks |
