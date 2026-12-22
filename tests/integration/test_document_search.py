@@ -28,7 +28,7 @@ from server.settings import settings
 from server import db
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Callable, Sequence
     from pathlib import Path
 
 pytestmark = pytest.mark.integration
@@ -75,7 +75,7 @@ async def owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterato
 async def _document(
     owner: int,
     title: str,
-    bodies: list[tuple[str, float | None]],
+    bodies: Sequence[tuple[str, float | None]],
     *,
     level: DocumentLevel = "normal",
     pages: list[int | None] | None = None,

@@ -46,10 +46,12 @@ def _blank_pdf(path: Path, pages: int) -> Path:
 def _launch_link() -> Link:
     """A link that starts a program: active content, unlike one that only points."""
     from pypdf.annotations import Link  # noqa: PLC0415 - only two tests build a link
-    from pypdf.generic import NameObject  # noqa: PLC0415
+    from pypdf.generic import DictionaryObject, NameObject  # noqa: PLC0415
 
     link = Link(rect=(10, 10, 100, 40), url="http://zz.invalid/x")
-    link["/A"][NameObject("/S")] = NameObject("/Launch")
+    action = link["/A"]
+    assert isinstance(action, DictionaryObject)
+    action[NameObject("/S")] = NameObject("/Launch")
     return link
 
 
