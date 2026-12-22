@@ -20,10 +20,12 @@ the continuity of ADR 0020 keeps what was said.
 Documents: «según», «de acuerdo con» or «conforme a» a document of the listener, or that document
 saying something. «notas» is left out: a recall answer may say «según tus notas».
 
-Actions (mantener, borrar, eliminar, olvidar, cargar, subir, enviar, cambiar, activar,
-desactivar): a past or future first-person form after a clitic («lo borraré») or before a
-determiner («eliminaré ese»), a present form only after a clitic («te lo cambio»), and «solo
-mantendré» as it is. The past forms are said as done; the present and future ones are promises.
+Actions (borrar, eliminar, olvidar, cargar, subir, enviar, cambiar, activar, desactivar): a past
+or future first-person form after a clitic («lo borraré») or before a determiner («eliminaré
+ese»), and a present form only after a clitic («te lo cambio»). The past forms are said as done;
+the present and future ones are promises. Two narrower cases keep ordinary replies: «olvidé»
+counts only after a clitic («olvidé tu nombre» is an honest admission), and «mantener» only as
+«solo mantendré» («lo mantengo» is standing by a word).
 
 Apply it to **model-generated** text only. The deterministic results of Plan 0063 and the
 fallback phrases must reach the wire byte for byte.
@@ -80,24 +82,24 @@ _DOCUMENT_PATTERNS = tuple(
     for pattern in (
         r"\b(?:según|de\s+acuerdo\s+con|conforme\s+a)\s+(?:tu|tus)\s+"
         r"(?:documentación|documentos?|papeles?|archivos?|manual(?:es)?)\b",
-        r"\b(?:tu|tus)\s+(?:documentos?|papeles?|archivos?|manual)\s+"
+        r"\b(?:tu|tus)\s+(?:documentación|documentos?|papeles?|archivos?|manual)\s+"
         r"(?:dice|dicen|indica|indican|aparece|aparecen|menciona)\b",
-        r"\ben\s+tu\s+(?:documento|papel|archivo|manual)\s+(?:aparece|dice|sale|figura)\b",
+        r"\ben\s+tu\s+(?:documentación|documento|papel|archivo|manual)\s+"
+        r"(?:aparece|dice|sale|figura)\b",
     )
 )
 # 5. An action the robot cannot do, with the same split: said as done, or promised.
 _CLITIC = r"(?:(?:te|se)\s+)?(?:lo|la|los|las)"
 _DETERMINER = r"(?:el|la|los|las|ese|esa|eso|esto|tu|tus)"
-_ACTION_PAST = r"(?:borré|eliminé|olvidé|cargué|subí|envié|cambié|activé|desactivé)"
+_ACTION_PAST = r"(?:borré|eliminé|cargué|subí|envié|cambié|activé|desactivé)"
 _ACTION_FUTURE = (
-    r"(?:mantendré|borraré|eliminaré|olvidaré|cargaré"
-    r"|subiré|enviaré|cambiaré|activaré|desactivaré)"
+    r"(?:borraré|eliminaré|olvidaré|cargaré|subiré|enviaré|cambiaré|activaré|desactivaré)"
 )
-_ACTION_PRESENT = r"(?:mantengo|borro|elimino|olvido|cargo|subo|envío|cambio|activo|desactivo)"
+_ACTION_PRESENT = r"(?:borro|elimino|olvido|cargo|subo|envío|cambio|activo|desactivo)"
 _ACTION_PATTERNS = tuple(
     re.compile(pattern)
     for pattern in (
-        rf"\b{_CLITIC}\s+{_ACTION_PAST}\b",
+        rf"\b{_CLITIC}\s+(?:{_ACTION_PAST}|olvidé)\b",  # «olvidé» needs the clitic
         rf"\b{_ACTION_PAST}\s+{_DETERMINER}\b",
     )
 )

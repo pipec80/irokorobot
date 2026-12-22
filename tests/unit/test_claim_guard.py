@@ -144,6 +144,8 @@ def test_a_reply_without_a_claim_is_returned_unchanged(text: str) -> None:
         "De acuerdo con tu manual, se limpia con vinagre.",
         "Tu documento dice que son tres dosis.",
         "En tu documento aparece la fecha.",
+        "Tu documentación dice que son 30 pines.",
+        "En tu documentación aparece eso.",
     ],
 )
 def test_a_document_source_the_model_cannot_have_read_is_replaced(sentence: str) -> None:
@@ -159,6 +161,7 @@ def test_a_document_source_the_model_cannot_have_read_is_replaced(sentence: str)
         "Eliminaré ese archivo.",
         "Ya lo envié.",
         "Te lo cambio enseguida.",
+        "Ya lo olvidé.",
     ],
 )
 def test_an_action_the_robot_cannot_do_is_replaced(sentence: str) -> None:
@@ -180,6 +183,10 @@ def test_an_action_the_robot_cannot_do_is_replaced(sentence: str) -> None:
         "No lo borraré.",
         "Entendido.",
         "Mantén la calma.",
+        "Es verdad, lo mantengo.",
+        "Mantendré la calma.",
+        "No te preocupes, lo mantendré en secreto.",
+        "Perdona, olvidé tu nombre.",
     ],
 )
 def test_what_is_not_a_document_source_or_an_action_stays(sentence: str) -> None:

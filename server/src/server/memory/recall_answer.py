@@ -16,7 +16,11 @@ from typing import TYPE_CHECKING, Final
 
 import httpx
 
-from server.claim_guard import neutralize_memory_claims
+from server.claim_guard import (
+    ACTION_REPLACEMENT,
+    DOCUMENT_REPLACEMENT,
+    neutralize_memory_claims,
+)
 from server.cognition.recall_cues import WhenKind
 from server.cognition.response_plan import NO_MEMORY, NOT_REGISTERED
 from server.cognition.spoken_dates import date_label, occurred_label
@@ -58,6 +62,9 @@ _SYSTEM: Final = (
 _DATE_NOT_RECORDED: Final = "No tengo registrado cuándo fue."
 _OWNER_FIRST_PERSON: Final = frozenset({"fui", "yo", "mi", "mis"})
 _TODAY: Final = "hoy"
+#: Guard replacements that answer nothing in a recall: the model is retelling a memory, so the
+#: template quotes it instead (Plan 0094). The saving claim keeps its own replacement.
+_TEMPLATE_INSTEAD: Final = (DOCUMENT_REPLACEMENT, ACTION_REPLACEMENT)
 #: Characters of memory bodies at most in one prompt.
 _MAX_BODY_CHARS: Final = 1200
 _MAX_SENTENCES: Final = 2
@@ -250,7 +257,8 @@ async def word_recall(
     Returns:
         At most two sentences; the template with the first memory when the model fails, says
         nothing, still writes «No me acuerdo de eso.» (memories were found, so the robot
-        answers from them), speaks as the owner, or says «hoy» of an older memory.
+        answers from them), speaks as the owner, says «hoy» of an older memory, or the claim
+        guard refuses it as a document source or an action.
     """
     try:
         raw = await ollama_chat(
@@ -264,11 +272,12 @@ async def word_recall(
         logger.warning("Recall answer from the template (%s)", type(exc).__name__)
         return _template(hits[0], today=today, tz=tz)
     # The claim guard runs first: «lo guardé en mi memoria» is Iroko's «mi», and its fixed
-    # replacement is the right answer there, not the template.
+    # replacement is the right answer there, not the template. Its other two are not.
     answer = neutralize_memory_claims(_first_sentences(raw.strip()))
     if (
         not answer
         or _is_no_memory(raw)
+        or any(refusal in answer for refusal in _TEMPLATE_INSTEAD)
         or _misplaces_speaker_or_day(answer, hits, today=today, tz=tz)
     ):
         return _template(hits[0], today=today, tz=tz)

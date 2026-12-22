@@ -191,6 +191,22 @@ async def test_a_claim_to_have_saved_is_neutralized(chat: AsyncMock) -> None:
 @pytest.mark.parametrize(
     "said",
     [
+        "Cambié el aceite de mi auto.",
+        "Me contaste que tu manual dice que se limpia con vinagre.",
+    ],
+)
+async def test_an_answer_the_guard_refuses_as_action_or_source_gets_the_template(
+    chat: AsyncMock, said: str
+) -> None:
+    """Plan 0094: here the model is retelling a memory, so a refusal would answer nothing."""
+    chat.return_value = said
+
+    assert await _word(chat) == "Ayer me contaste esto: Fuimos al cerro con Zeta y llevamos mate."
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
         "Me contaste que fui al cerro con Zeta.",
         "Ayer me contaste que fuiste al cerro con mi amiga Zeta.",
         "Me contaste que yo llevé mate.",
