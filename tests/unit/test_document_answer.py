@@ -7,6 +7,7 @@ Canary text only.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date
 import json
 import re
@@ -1303,3 +1304,18 @@ async def test_the_number_or_date_that_picked_the_title_is_not_a_question_word()
     assert "El filtro está detrás" in picked
     assert "llegó el paquete" not in picked
     assert "llegó el paquete" in plain
+
+
+async def test_documentacion_frames_the_question_and_is_not_its_content() -> None:
+    """Plan 0094 Task 2: «según mi documentación» must not prefer a sentence about documentation."""
+    body = (
+        "La placa trae 34 pines GPIO. El encendido es por USB. "
+        "Consulte la documentación de los pines antes de conectar la placa."
+    )
+    sections = [replace(section, title="Placa canario") for section in _sections(body)]
+
+    framed = await _answer_of("Según mi documentación, ¿cuántos pines tiene la placa?", sections)
+    plain = await _answer_of("Según mis documentos, ¿cuántos pines tiene la placa?", sections)
+
+    assert framed == plain
+    assert "34 pines" in framed

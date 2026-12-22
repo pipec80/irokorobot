@@ -185,7 +185,9 @@ _NEXT_TO_TARGET: Final = re.compile(
 #: The document's name when its own title gives an order or holds a code.
 _UNNAMED: Final = "tu documento"
 # Words of a question that say nothing about what it asks.
-_FRAMING: Final = frozenset({"dice", "dicen", "segun", "documento", "documentos", "papeles"})
+_FRAMING: Final = frozenset(
+    {"dice", "dicen", "segun", "documento", "documentos", "documentacion", "papeles"}
+)
 _MIN_PLURAL: Final = 4
 # «reposa» finds «reposo» and «reposar»: long words also match by their first five letters.
 _STEM: Final = 5
