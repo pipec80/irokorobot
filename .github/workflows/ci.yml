@@ -91,9 +91,11 @@ jobs:
 
       - name: 🔐 Security Audit (Ruff S & pip-audit)
         # Mirrors `just audit`: Ruff's flake8-bandit (S) rules + dependency CVE scan.
+        # CVE-2026-137940 (Pillow, ImageMath) has no fixed version and the project never uses
+        # ImageMath: remove --ignore-vuln, here and in the justfile, once a fix ships.
         run: |
           uv run ruff check --select S server/src robot/src
-          uv run pip-audit --local
+          uv run pip-audit --local --ignore-vuln CVE-2026-137940
 
       - name: 🏗️ Build both workspace packages
         # Confirms server and robot both build from the committed lock — cheap

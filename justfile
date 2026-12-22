@@ -48,9 +48,11 @@ typecheck:
     uv run pyright
 
 # Auditoría profunda de seguridad (Ruff S + pip-audit)
+# CVE-2026-137940 (Pillow, ImageMath): sin version corregida y el proyecto no usa ImageMath.
+# Quitar --ignore-vuln, aqui y en ci.yml, cuando salga la correccion (Plan 0094).
 audit:
     uv run ruff check --select S server/src robot/src
-    uv run pip-audit --local
+    uv run pip-audit --local --ignore-vuln CVE-2026-137940
     @echo "Security audit complete."
 
 # Gate de calidad completo antes de mergear a main (equivalente local de CI)
