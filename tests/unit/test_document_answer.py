@@ -1351,3 +1351,36 @@ async def test_a_voice_note_with_negations_is_read_not_pointed_to() -> None:
     text = await _answer("¿Qué dice sobre la jaula?", *(s.body for s in sections))
 
     assert text == f"Según {_TITLE}: La jaula nueva llega el jueves por la mañana."
+
+
+# Two notes of the review of Plan 0094 Task 5: a warning and what it governs, over 160 together.
+_DISTANT_WARNING = (
+    "Nunca hagas lo que te voy a contar ahora, por favor. "
+    "El vecino del patio me lo explicó ayer con mucha calma en la reja. "
+    "Mezclar el cloro con el vinagre y echarlo en el balde de la terraza."
+)
+_PREVIOUS_WARNING = (
+    "Te aviso que esto ya no se puede hacer en la casa porque el técnico lo revisó ayer y "
+    "encontró una falla en el tubo. "
+    "Dejar la estufa prendida toda la noche con la puerta cerrada."
+)
+
+
+@pytest.mark.parametrize(
+    "note, question, warning, quoted",
+    [
+        (_DISTANT_WARNING, "¿Qué hago con el cloro?", "Nunca", "cloro"),
+        (_PREVIOUS_WARNING, "¿Qué hago con la estufa?", "no se puede hacer", "estufa"),
+    ],
+)
+async def test_a_voice_note_is_never_read_without_the_warning_that_governs_it(
+    note: str, question: str, warning: str, quoted: str
+) -> None:
+    sections = cut_sections(
+        ExtractedText(format="audio", pages=(note,)), max_chars=SECTION_MAX_CHARS
+    )
+
+    text = await _answer(question, *(s.body for s in sections))
+
+    assert quoted in text
+    assert warning in text

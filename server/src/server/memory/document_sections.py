@@ -5,7 +5,8 @@ of a PDF (which then names its page number; a section never spans two pages). A 
 paragraph still too long at its sentence ends, a sentence still too long at its spaces, and the
 pieces are packed in order up to the cap. Whitespace inside a paragraph is collapsed; no word is
 lost. A recording's transcript is cut shorter, at its sentence ends alone, so that it can be read
-aloud (``AUDIO_SECTION_MAX_CHARS``). Pure: no I/O.
+aloud (``AUDIO_SECTION_MAX_CHARS``); a section passes that cap to keep a warning with what it
+governs, by the markers the answer reads (``LEAD_MARKERS``, ``RUN_MARKERS``). Pure: no I/O.
 """
 
 from __future__ import annotations
@@ -15,27 +16,31 @@ import re
 from typing import TYPE_CHECKING, Final
 
 from server.memory.document_clean import clean_document
-from server.memory.document_extract import DocumentRefusedError
+from server.memory.document_extract import MINUTES, DocumentRefusedError
 from server.memory.document_office import CELL_SEPARATOR
 from server.memory.document_store import NewSection
+from server.text_keys import normalize_spanish
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
 
     from server.memory.document_extract import ExtractedText
 
 __all__ = [
     "AUDIO_SECTION_MAX_CHARS",
+    "LEAD_MARKERS",
     "MAX_PDF_SECTIONS",
     "MAX_SECTIONS",
     "PATH_JOIN",
     "ROW_SEPARATOR",
+    "RUN_MARKERS",
     "SECTION_MAX_CHARS",
     "TABLE_FORMATS",
     "TABLE_ROW_MAX_CHARS",
     "TABLE_SECTION_MAX_CHARS",
     "TOO_LONG",
     "cut_sections",
+    "holds_a_marker",
     "max_sections",
     "split_body",
 ]
@@ -51,7 +56,8 @@ TABLE_SECTION_MAX_CHARS: Final = 800
 TABLE_ROW_MAX_CHARS: Final = SECTION_MAX_CHARS
 #: A recording's section cap (Plan 0094 F-17): a voice note kept as one long section was never
 #: read aloud. Equal to the answer's lead-in cap (``document_answer._LEAD_IN_MAX_CHARS``, not
-#: imported: that module imports this one; a test pins the two).
+#: imported: that module imports this one; a test pins the two). A section passes it only to keep
+#: a warning with what it governs, or to hold one longer sentence.
 AUDIO_SECTION_MAX_CHARS: Final = 160
 #: The most sections one document may have. Not ``Final``: a test lowers it.
 MAX_SECTIONS: int = 2000
@@ -82,8 +88,43 @@ ROW_SEPARATOR: Final = "\n\n"
 _LINE_UNITS: Final = frozenset({"csv", "xlsx", "docx"})
 #: Formats cut at ``TABLE_SECTION_MAX_CHARS``.
 TABLE_FORMATS: Final = frozenset({"csv", "xlsx"})
-#: Formats heard from a recording, cut at ``AUDIO_SECTION_MAX_CHARS``.
-_SPOKEN_FORMATS: Final = frozenset({"audio", "video"})
+
+# The sentence that governs the one quoted (ADR 0043 decision 5): these closed markers (folded,
+# whole words) make the previous sentence a lead-in; so does a line ending in «:» or a short
+# heading line.
+LEAD_MARKERS: Final = (
+    "no",
+    "nunca",
+    "jamas",
+    "prohibido",
+    "evite",
+    "no debe",
+    "advertencia",
+    "precaucion",
+    "peligro",
+    "contraindicado",
+    "excepto",
+    "salvo",
+)
+# The markers that govern from a distance in the same paragraph (a whole run is then quoted): a
+# prohibition over what follows. A bare «no», «excepto» or «salvo» acts inside its own sentence.
+RUN_MARKERS: Final = (
+    "nunca",
+    "jamas",
+    "prohibido",
+    "evite",
+    "no debe",
+    "advertencia",
+    "precaucion",
+    "peligro",
+    "contraindicado",
+)
+
+
+def holds_a_marker(text: str, markers: Sequence[str]) -> bool:
+    """Whether *text* holds one of *markers* as whole words (case and accents folded)."""
+    padded = f" {normalize_spanish(text)} "
+    return any(f" {marker} " in padded for marker in markers)
 
 
 def _paragraphs(block: str, *, by_line: bool = False) -> list[str]:
@@ -175,11 +216,28 @@ def _spoken_bodies(block: str, max_chars: int) -> list[str]:
     """A block of a transcript as bodies of whole sentences.
 
     Sentences are packed up to ``AUDIO_SECTION_MAX_CHARS``; a longer one is a body of its own,
-    cut only past *max_chars*, so an exception inside it never leaves what it excepts.
+    cut only past *max_chars*, so an exception inside one sentence never leaves what it excepts.
+    A body passes the short cap, up to *max_chars*, where the answer would read a warning with
+    what follows it: once it holds a ``RUN_MARKERS`` word, to the end of the block; and for the
+    sentence after a short one that ends in «:» or holds a ``LEAD_MARKERS`` word.
     """
     sentences = _SENTENCE_END.split(" ".join(block.split()))
-    pieces = (piece for sentence in sentences for piece in split_body(sentence, max_chars))
-    return _pack(pieces, min(max_chars, AUDIO_SECTION_MAX_CHARS), " ")
+    short = min(max_chars, AUDIO_SECTION_MAX_CHARS)
+    bodies: list[str] = []
+    running = False  # the open body holds a marker that governs the rest of the block
+    leading = False  # the last piece governs the next one
+    for piece in (p for sentence in sentences for p in split_body(sentence, max_chars)):
+        cap = max_chars if running or leading else short
+        if bodies and len(bodies[-1]) + 1 + len(piece) <= cap:
+            bodies[-1] = f"{bodies[-1]} {piece}"
+        else:
+            bodies.append(piece)
+            running = False
+        running = running or holds_a_marker(piece, RUN_MARKERS)
+        leading = len(piece) <= AUDIO_SECTION_MAX_CHARS and (
+            piece.endswith(":") or holds_a_marker(piece, LEAD_MARKERS)
+        )
+    return bodies
 
 
 def _markdown_blocks(text: str) -> Iterator[tuple[str, str]]:
@@ -248,7 +306,8 @@ def cut_sections(text: ExtractedText, *, max_chars: int) -> list[NewSection]:
     ``page_from`` and ``page_to``. A section read by the OCR (a scanned PDF page, a photograph)
     carries the lowest line score of its page as ``ocr_confidence``; every other section has no
     page and no confidence. A recording's (``audio``, ``video``) sections hold whole sentences
-    up to ``AUDIO_SECTION_MAX_CHARS``; a longer sentence is alone, up to *max_chars*.
+    up to ``AUDIO_SECTION_MAX_CHARS``; a longer sentence is alone, and a warning stays with what
+    it governs, both up to *max_chars*.
 
     Args:
         text: The extracted text.
@@ -262,7 +321,7 @@ def cut_sections(text: ExtractedText, *, max_chars: int) -> list[NewSection]:
     """
     by_line = text.format in _LINE_UNITS
     is_table = text.format in TABLE_FORMATS
-    is_spoken = text.format in _SPOKEN_FORMATS
+    is_spoken = text.format in MINUTES
     if is_table:
         max_chars = min(max_chars, TABLE_SECTION_MAX_CHARS)
     sections = [

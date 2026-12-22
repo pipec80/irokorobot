@@ -437,3 +437,28 @@ def test_the_reading_cap_and_the_note_title() -> None:
         "Nota del 23 de noviembre: Comprar pan y leche hoy"
     )
     assert transcribe._note_title("Pagar 3 cuentas", now) == "Nota del 23 de noviembre"
+
+
+def test_a_warning_grows_its_recording_section_only_up_to_the_section_cap() -> None:
+    """The answer lets «nunca» govern the rest of the paragraph, so they are kept together."""
+    warning = "Nunca toques la llave del canario."
+    note = " ".join([warning, *(f"Sigue el paso {n} del patio." for n in range(20))])
+
+    sections = cut_sections(ExtractedText(format="audio", pages=(note,)), max_chars=400)
+
+    assert sections[0].body.startswith(warning)
+    assert AUDIO_SECTION_MAX_CHARS < len(sections[0].body) <= 400
+    assert all(len(s.body) <= AUDIO_SECTION_MAX_CHARS for s in sections[1:])
+    assert " ".join(s.body for s in sections) == note
+
+
+def test_a_closing_lead_in_keeps_the_next_sentence_in_a_recording() -> None:
+    lead = "El frasco azul no va en la cocina."
+    following = f"Va en el estante {'alto ' * 30}del patio."
+
+    (section,) = cut_sections(
+        ExtractedText(format="audio", pages=(f"{lead} {following}",)),
+        max_chars=SECTION_MAX_CHARS,
+    )
+
+    assert section.body == f"{lead} {following}"

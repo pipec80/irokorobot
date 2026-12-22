@@ -57,7 +57,12 @@ from server.cognition.response_plan import (
 from server.memory.document_extract import DOUBTFUL_OCR_BELOW
 from server.memory.document_language import detect_language
 from server.memory.document_secrets import PIECE_JOINS, flags_secret, flags_secret_joined
-from server.memory.document_sections import PATH_JOIN
+from server.memory.document_sections import (
+    LEAD_MARKERS,
+    PATH_JOIN,
+    RUN_MARKERS,
+    holds_a_marker,
+)
 from server.memory.document_titles import spanish_date
 from server.text_keys import normalize_spanish
 
@@ -104,36 +109,6 @@ _HEADING_LINE_END: Final = re.compile(r"(?<![.!?…:;,])[ \t]*\n(?=[ \t]*[A-ZÁ�
 _BLANK_LINE: Final = re.compile(r"\n[ \t]*\n")
 _MARKDOWN: Final = re.compile(r"[*_`#>|]+")
 _BULLET: Final = re.compile(r"^\s*(?:[-+]|\d+[.)])\s+")
-# The sentence that governs the one quoted (ADR 0043 decision 5): these closed markers (folded,
-# whole words) make the previous sentence a lead-in; so does a line ending in «:» or a short
-# heading line.
-_LEAD_MARKERS: Final = (
-    "no",
-    "nunca",
-    "jamas",
-    "prohibido",
-    "evite",
-    "no debe",
-    "advertencia",
-    "precaucion",
-    "peligro",
-    "contraindicado",
-    "excepto",
-    "salvo",
-)
-# The markers that govern from a distance in the same paragraph (a whole run is then quoted): a
-# prohibition over what follows. A bare «no», «excepto» or «salvo» acts inside its own sentence.
-_RUN_MARKERS: Final = (
-    "nunca",
-    "jamas",
-    "prohibido",
-    "evite",
-    "no debe",
-    "advertencia",
-    "precaucion",
-    "peligro",
-    "contraindicado",
-)
 _HEADING_MAX_CHARS: Final = 60
 _LEAD_IN_MAX_CHARS: Final = 160
 # An exception or a negation that must never be cut (as written, whole words).
@@ -328,11 +303,10 @@ def _cut_hides_caution(quoted: str) -> bool:
     return any(match.end() > clause_start for match in _CAUTION.finditer(quoted))
 
 
-def _holds_a_marker(unit: _Unit, markers: Sequence[str] = _LEAD_MARKERS) -> bool:
+def _holds_a_marker(unit: _Unit, markers: Sequence[str] = LEAD_MARKERS) -> bool:
     """Whether the sentence holds one of the closed *markers* («prohibido», «nunca», «no»…). An
     order or a code never does."""
-    padded = f" {normalize_spanish(unit.text)} "
-    return unit.kept and any(f" {marker} " in padded for marker in markers)
+    return unit.kept and holds_a_marker(unit.text, markers)
 
 
 def _governs(unit: _Unit, *, across_paragraphs: bool = False) -> bool:
@@ -362,7 +336,7 @@ def _governing(units: Sequence[_Unit], index: int) -> int | None:
         unit = units[candidate]
         if unit.paragraph != units[index].paragraph or not unit.kept:
             return None
-        if _holds_a_marker(unit, _RUN_MARKERS):
+        if _holds_a_marker(unit, RUN_MARKERS):
             return candidate
     return None
 
