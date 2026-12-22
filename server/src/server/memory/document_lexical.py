@@ -28,7 +28,7 @@ import unicodedata
 
 from server.spoken_units import HUNDREDS, TENS, UNDER_THIRTY, UNITS
 
-__all__ = ["fold_lexical", "unit_keys"]
+__all__ = ["fold_lexical", "unit_keys", "unit_phrases"]
 
 
 def _plain(word: str) -> str:
@@ -174,6 +174,30 @@ def fold_lexical(text: str) -> str:
     return _QUANTITY.sub(lambda m: f"{m.group(1)} {_UNITS[_squash(m.group(2))]}", every)
 
 
+def unit_phrases(text: str) -> tuple[tuple[str, str], ...]:
+    """Return each unit of *text* that is spelled long, as ``(its words, its short form)``.
+
+    The words are the unit's alone, lower-cased without accents («grados celsius», «°C»). A word
+    that already is its key («mg», «min») is not listed.
+
+    Args:
+        text: A question.
+
+    Returns:
+        The pairs in order of appearance; empty when the text has no long unit.
+    """
+    found: list[tuple[str, str]] = []
+    words = [_plain(match.group()) for match in _WORD.finditer(text)]
+    index = 0
+    while index < len(words):
+        length = _unit_length(words, index)
+        phrase = " ".join(words[index : index + length])
+        if length and _UNITS[phrase] != phrase:
+            found.append((phrase, _UNITS[phrase]))
+        index += max(length, 1)
+    return tuple(found)
+
+
 def unit_keys(text: str) -> tuple[str, ...]:
     """Return the short form of each unit word of *text* that is spelled long, in order.
 
@@ -187,13 +211,4 @@ def unit_keys(text: str) -> tuple[str, ...]:
     Returns:
         The distinct keys, in order of first appearance; empty when the text has no long unit.
     """
-    keys: dict[str, None] = {}
-    words = [_plain(match.group()) for match in _WORD.finditer(text)]
-    index = 0
-    while index < len(words):
-        length = _unit_length(words, index)
-        phrase = " ".join(words[index : index + length])
-        if length and _UNITS[phrase] != phrase:
-            keys.setdefault(_UNITS[phrase], None)
-        index += max(length, 1)
-    return tuple(keys)
+    return tuple(dict.fromkeys(key for _, key in unit_phrases(text)))

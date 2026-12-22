@@ -69,7 +69,9 @@ COUNT_ONLY_FRAMING_WORDS: Final = frozenset(
     {
         "cuanto", "cuanta", "cuantos", "cuantas", "busca", "buscar", "buscame", "dura", "duran",
         "dime", "diga", "digan", "dijo", "dijeron", "decia", "decian", "decir",
-        "the", "of", "a", "an", "in", "on", "to", "is", "and",
+        "tengo", "tiene", "tienes", "hay", "debo", "necesito", "quiero", "saber", "significa",
+        "cuesta", "vence", "esta",
+        "the", "of", "an", "in", "on", "to", "is", "and",
     }
 )  # fmt: skip
 _COLLECTION: Final = r"(?:mis? (?:documentos?|documentacion)|mis papeles)"

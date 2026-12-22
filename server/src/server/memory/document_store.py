@@ -29,7 +29,7 @@ from server.settings import settings
 from server.timestamps import day_text
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     import aiosqlite
 
@@ -71,6 +71,7 @@ __all__ = [
     "section_distances_of",
     "section_lexical_hits",
     "section_vector_hits",
+    "sections_around",
     "sections_by_id",
     "sections_for_export",
     "sections_to_embed_in",
@@ -222,6 +223,8 @@ class DocumentSection:
     language: str | None = None
     #: The day the section's document is about, or ``None`` (the owner gave none).
     document_date: date | None = None
+    #: The stored format of its source («audio», «pdf», «md» …).
+    format: str = ""
 
 
 @dataclass(frozen=True)
@@ -612,19 +615,77 @@ async def sections_by_id(
     if not ids or not levels:
         return []
     id_marks, id_params = _marks("id", list(ids))
+    read = await _readable_sections(
+        f"c.id IN ({id_marks})", id_params, owner_entity_id=owner_entity_id, levels=levels
+    )
+    found = {section.id: section for section in read}
+    return [found[section_id] for section_id in ids if section_id in found]
+
+
+async def sections_around(
+    spots: Sequence[tuple[int, int]],
+    reach: int,
+    *,
+    known: Sequence[int],
+    owner_entity_id: int,
+    levels: frozenset[DocumentLevel],
+) -> list[DocumentSection]:
+    """Return the readable sections within *reach* positions of each spot, *known* left out.
+
+    One read, through the same owner and level filters as ``sections_by_id``; a spot only ever
+    reaches the sections of its own source.
+
+    Args:
+        spots: ``(source id, position)`` pairs.
+        reach: How many positions before and after each spot.
+        known: Section ids already read, not read again.
+        owner_entity_id: The owner whose sections are read.
+        levels: The levels the reader may hear.
+
+    Returns:
+        The sections, in no particular order.
+    """
+    if not spots or not levels:
+        return []
+    ranges: list[str] = []
+    params: dict[str, object] = {}
+    for index, (source_id, position) in enumerate(spots):
+        ranges.append(
+            f"(c.source_id = :at{index} AND c.position BETWEEN :from{index} AND :to{index})"
+        )
+        params |= {
+            f"at{index}": source_id,
+            f"from{index}": position - reach,
+            f"to{index}": position + reach,
+        }
+    known_marks, known_params = _marks("known", list(known))
+    where = f"c.id NOT IN ({known_marks}) AND ({' OR '.join(ranges)})"
+    return await _readable_sections(
+        where, params | known_params, owner_entity_id=owner_entity_id, levels=levels
+    )
+
+
+async def _readable_sections(
+    where: str,
+    params: Mapping[str, object],
+    *,
+    owner_entity_id: int,
+    levels: frozenset[DocumentLevel],
+) -> list[DocumentSection]:
+    """The sections *where* picks among the owner's at *levels*: the one statement that returns
+    a section's text, so the delivery filter is written once."""
     level_marks, level_params = _marks("level", sorted(levels))
     cursor = await db.get_conn().execute(
         "SELECT c.id, c.source_id, c.position, s.title, c.heading, c.body, "  # noqa: S608
-        "c.page_from, c.page_to, c.ocr_confidence, c.language, s.document_date "
+        "c.page_from, c.page_to, c.ocr_confidence, c.language, s.document_date, s.format "
         "FROM document_sections c JOIN document_sources s ON s.id = c.source_id "
-        f"WHERE c.id IN ({id_marks}) AND s.owner_entity_id = :owner "
-        f"AND s.level IN ({level_marks})",
-        {"owner": owner_entity_id, **id_params, **level_params},
+        f"WHERE {where} AND s.owner_entity_id = :owner AND s.level IN ({level_marks})",
+        {"owner": owner_entity_id, **params, **level_params},
     )
     rows = await cursor.fetchall()
     await cursor.close()
-    found = {
-        int(r[0]): DocumentSection(
+    return [
+        DocumentSection(
             id=int(r[0]),
             source_id=int(r[1]),
             position=int(r[2]),
@@ -636,10 +697,10 @@ async def sections_by_id(
             ocr_confidence=None if r[8] is None else float(r[8]),
             language=None if r[9] is None else str(r[9]),
             document_date=None if r[10] is None else date.fromisoformat(str(r[10])),
+            format=str(r[11]),
         )
         for r in rows
-    }
-    return [found[section_id] for section_id in ids if section_id in found]
+    ]
 
 
 async def outline_entries(

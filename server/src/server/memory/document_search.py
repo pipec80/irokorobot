@@ -8,17 +8,18 @@ hold them are the scope, and a cue that names none
 runs (ADR 0040 decision 1): the two rankings (FTS5 and the KNN, both filtered by owner, level and
 source inside the query) → every candidate read through the delivery filter → the distance of
 the ones the KNN did not rank → the gate → RRF → at most three sections. The document gate has
-its own thresholds, calibrated on the document bench (D-13). When the question names no document
-and follows up on none, a candidate of the word index in the question's language (or with either
-language unknown) counts as a word hit for the gate only when it holds two of the question's
-content words (the words that frame it aside), or all of them when there are fewer (Plan 0094,
-F-5). Nothing here logs a text.
+its own thresholds, calibrated on the document bench (D-13). When the question names no document,
+follows up on none and says no specific word, a candidate of the word index in the question's
+language (or with either language unknown) counts as a word hit for the gate only when it holds
+two of the question's content words (the words that frame it aside), or all of them when there are
+fewer (Plan 0094, F-5). A recording's section, cut to a sentence or two, is judged by these word
+rules with what was said around it. Nothing here logs a text.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 from typing import TYPE_CHECKING, Final
 
@@ -30,8 +31,10 @@ from server.cognition.document_cues import (
 )
 from server.cognition.recall_cues import content_words
 from server.llm_transport import ollama_embed
+from server.memory.document_extract import MINUTES
 from server.memory.document_language import Language, detect_language
-from server.memory.document_lexical import fold_lexical, unit_keys
+from server.memory.document_lexical import fold_lexical, unit_keys, unit_phrases
+from server.memory.document_sections import AUDIO_SECTION_MAX_CHARS, SECTION_MAX_CHARS
 from server.memory.document_store import (
     DocumentHit,
     DocumentOutline,
@@ -43,6 +46,7 @@ from server.memory.document_store import (
     section_distances_of,
     section_lexical_hits,
     section_vector_hits,
+    sections_around,
     sections_by_id,
 )
 from server.memory.retrieval import (
@@ -88,6 +92,9 @@ _MAX_TERMS: Final = 8
 #: Content words a word hit must hold when the question names no document (all of them when it
 #: has fewer): one shared generic word never quotes a section (Plan 0094, F-5).
 _WORD_HIT_MIN_HELD: Final = 2
+#: Positions read on each side of a recording's section: two consecutive sections together pass
+#: ``AUDIO_SECTION_MAX_CHARS``, so no more than these fit within ``SECTION_MAX_CHARS``.
+_NEIGHBOUR_REACH: Final = 2 * SECTION_MAX_CHARS // AUDIO_SECTION_MAX_CHARS
 
 
 @dataclass(frozen=True)
@@ -148,23 +155,83 @@ def _holds(section: DocumentSection, words: frozenset[str]) -> bool:
 def _counted_words(cue: DocumentCue) -> list[frozenset[str]]:
     """The words a word hit is counted on, each with its spellings.
 
-    The content words of the folded question, the ones that only frame it aside; a unit word
-    also counts as its short key («minutos» in «10 min»). None when the cue names a document or
-    follows up on one: that document already scopes the search, so one shared word stays enough.
+    The content words of the folded question, the ones that only frame it aside. A unit is one
+    word however it is said, held in its long or its short form («grados celsius», «°C»). None
+    when the cue names a document or follows up on one, which already scopes the search, or
+    says a specific word (a code, a name), which the gate requires: one shared word is enough.
     """
-    if cue.named or cue.followup:
+    if cue.named or cue.followup or cue.specific:
         return []
-    framing = FRAMING_WORDS | COUNT_ONLY_FRAMING_WORDS
+    units: dict[str, set[str]] = {}
+    for phrase, key in unit_phrases(cue.query):
+        units.setdefault(key, {normalize_spanish(key)}).add(phrase)
+    of_a_unit = {word for spellings in units.values() for s in spellings for word in s.split()}
+    skipped = FRAMING_WORDS | COUNT_ONLY_FRAMING_WORDS | of_a_unit
+    words = content_words(normalize_spanish(fold_lexical(cue.query)))
     return [
-        frozenset([word, *unit_keys(word)])
-        for word in content_words(fold_lexical(cue.query))
-        if word not in framing
+        *(frozenset([word]) for word in words if word not in skipped),
+        *(frozenset(spellings) for spellings in units.values()),
     ]
 
 
 def _another_language(section: DocumentSection, language: Language | None) -> bool:
     """Whether the section and the question are both of a known language, and not the same."""
     return None not in (section.language, language) and section.language != language
+
+
+def _by_words(
+    section: DocumentSection, counted: Sequence[frozenset[str]], language: Language | None
+) -> bool:
+    """Whether a section the word index found counts as a word hit for the gate."""
+    # A question's words cannot be expected in a body written in another language.
+    if _another_language(section, language):
+        return True
+    return _held_count(section, counted) >= min(_WORD_HIT_MIN_HELD, len(counted))
+
+
+def _said_around(
+    section: DocumentSection, by_place: Mapping[tuple[int, int], DocumentSection]
+) -> str:
+    """The section's body with those around it, growing both ways up to ``SECTION_MAX_CHARS``."""
+    first = last = section.position
+    length = len(section.body)
+    grown = True
+    while grown:
+        grown = False
+        for position in (first - 1, last + 1):
+            near = by_place.get((section.source_id, position))
+            if near is not None and length + 1 + len(near.body) <= SECTION_MAX_CHARS:
+                length += 1 + len(near.body)
+                first, last = min(first, position), max(last, position)
+                grown = True
+    return " ".join(by_place[section.source_id, p].body for p in range(first, last + 1))
+
+
+async def _as_judged(
+    sections: Sequence[DocumentSection], scope: _Scope
+) -> dict[int, DocumentSection]:
+    """Each section, by id, as the word rules read it.
+
+    A voice note is cut into sections of a sentence or two (Plan 0094 F-17), so the words of one
+    question fall in several. A recording's section is judged with what was said around it in its
+    own source, about what one section held before. Only the judging sees it: the hit, and what
+    may be quoted, stay the section itself.
+    """
+    judged = {section.id: section for section in sections}
+    spoken = [section for section in sections if section.format in MINUTES]
+    if not spoken:
+        return judged
+    around = await sections_around(
+        [(section.source_id, section.position) for section in spoken],
+        _NEIGHBOUR_REACH,
+        known=list(judged),
+        owner_entity_id=scope.owner,
+        levels=scope.levels,
+    )
+    by_place = {(s.source_id, s.position): s for s in [*sections, *around]}
+    for section in spoken:
+        judged[section.id] = replace(section, body=_said_around(section, by_place))
+    return judged
 
 
 def _key_stands(tokens: list[str], folded: str, word: str) -> bool:
@@ -350,14 +417,12 @@ async def _gated(
         distances |= await section_distances_of(unmeasured, side[0], owner_entity_id=scope.owner)
     words = set(lexical)
     counted = _counted_words(cue)
-    needed = min(_WORD_HIT_MIN_HELD, len(counted))
+    judged = await _as_judged(sections, scope)
     signals = {
         s.id: GateSignals(
             distance=distances.get(s.id),
-            # A question's words cannot be expected in a body written in another language.
-            by_words=s.id in words
-            and (_another_language(s, scope.language) or _held_count(s, counted) >= needed),
-            covers_specific=_holds(s, cue.specific),
+            by_words=s.id in words and _by_words(judged[s.id], counted, scope.language),
+            covers_specific=_holds(judged[s.id], cue.specific),
             has_specific=bool(cue.specific),
         )
         for s in sections

@@ -18,8 +18,10 @@ from server.cognition.recall_cues import CueStrength
 from server.memory import document_store
 from server.memory.declarative import upsert_entity
 from server.memory.document_answer import word_document
+from server.memory.document_extract import ExtractedText
 from server.memory.document_search import outline_document, search_documents
-from server.memory.document_store import DocumentLevel, NewSection, NewSource
+from server.memory.document_sections import SECTION_MAX_CHARS, cut_sections
+from server.memory.document_store import DocumentFormat, DocumentLevel, NewSection, NewSource
 from server.memory.retrieval import Gate, gate_near_or_named
 from server.settings import settings
 
@@ -79,12 +81,13 @@ async def _document(
     pages: list[int | None] | None = None,
     headings: list[str] | None = None,
     day: date | None = None,
+    stored: DocumentFormat = "md",
 ) -> list[int]:
     source = NewSource(
         owner_entity_id=owner,
         title=title,
         file_sha256=hashlib.sha256(title.encode()).hexdigest(),
-        format="md",
+        format=stored,
         level=level,
         channel="admin_local",
         loaded_at=_NOW_ISO,
@@ -963,3 +966,208 @@ async def test_a_section_in_another_language_keeps_its_word_hit_on_one_shared_wo
     found = await _search(owner, "Según mis documentos, ¿cómo conecto el GPIO?", gate=gate)
 
     assert [hit.section.id for hit in found.hits] == [section]
+
+
+# --- codes, framing words, units and short voice notes (Plan 0094, final fix wave) --------------
+
+_ASKED = "Según mis documentos, "
+
+
+@_BOTH_GATES
+@pytest.mark.parametrize("up", [True, False], ids=["with_vectors", "words_only"])
+@pytest.mark.parametrize(
+    "question, body",
+    [
+        ("¿qué significa el error E21?", "E21: revisar la entrada de agua"),
+        ("¿cuánto costó la Samsung?", "Lavadora Samsung, 300 mil pesos"),
+    ],
+)
+async def test_a_code_or_a_name_said_keeps_its_word_hit(
+    owner: int, gate: Gate, up: bool, question: str, body: str
+) -> None:
+    """ADR 0040: a named thing the section holds is enough, with or without vectors."""
+    (section,) = await _document(owner, "Hoja canaria", [(body, 0.38)])
+
+    found = await _search(owner, _ASKED + question, gate=gate, up=up)
+
+    assert [hit.section.id for hit in found.hits] == [section]
+
+
+@_BOTH_GATES
+@pytest.mark.parametrize(
+    "question, body",
+    [
+        ("¿cuándo vence la garantía?", "La garantía es de dos años"),
+        ("¿cuánto cuesta el arriendo?", "El arriendo se paga en marzo"),
+        ("¿qué alergias tengo?", "Alergias: penicilina canaria"),
+        ("¿qué garantía hay?", "La garantía es de dos años"),
+        ("¿necesito saber el arriendo?", "El arriendo se paga en marzo"),
+    ],
+)
+async def test_an_asking_verb_is_not_counted_against_the_topic_word(
+    owner: int, gate: Gate, question: str, body: str
+) -> None:
+    (section,) = await _document(owner, "Hoja canaria", [(body, 0.38)])
+
+    found = await _search(owner, _ASKED + question, gate=gate)
+
+    assert [hit.section.id for hit in found.hits] == [section]
+
+
+@_BOTH_GATES
+async def test_a_unit_said_twice_is_counted_once(owner: int, gate: Gate) -> None:
+    await _document(owner, "Receta canaria", [("Reposa la masa 5 min", 0.38)])
+
+    found = await _search(owner, _ASKED + "¿cuántos minutos son diez min?", gate=gate)
+
+    assert found.hits == ()
+
+
+@_BOTH_GATES
+async def test_a_unit_of_two_words_matches_its_short_form(owner: int, gate: Gate) -> None:
+    (section,) = await _document(owner, "Receta canaria", [("Hornear a 180 °C", 0.38)])
+
+    found = await _search(owner, _ASKED + "¿a cuántos grados celsius hornear?", gate=gate)
+
+    assert [hit.section.id for hit in found.hits] == [section]
+
+
+@_BOTH_GATES
+async def test_another_language_keeps_the_word_hit_with_no_named_thing(
+    owner: int, gate: Gate
+) -> None:
+    (section,) = await _document(owner, "Placa canaria", [("Wire the sensor header first", 0.38)])
+
+    found = await _search(owner, _ASKED + "¿cómo conecto el sensor?", gate=gate)
+
+    assert [hit.section.id for hit in found.hits] == [section]
+
+
+_VOICE_TITLE = "Nota de voz del colegio"
+_LONG_VOICE_NOTE = (
+    "Hola, habla Marta, te dejo un recado largo desde el colegio para que lo tengas presente "
+    "desde hoy mismo. El taller de cerámica queda para el sábado en la sede nueva de Quilpué, "
+    "cerca de la plaza. Hay que llevar delantal, una botella con agua y una colación sin frutos "
+    "secos ni golosinas. Les pido que confirmen antes del jueves cuántos niños van, porque los "
+    "cupos se cierran ese día. Si llueve, nos cambiamos al gimnasio techado que está detrás de "
+    "la biblioteca. La cuota es de tres mil pesos por familia y se paga en la entrada. Un abrazo."
+)
+
+
+async def _voice_note_sections(owner: int, title: str, note: str) -> list[int]:
+    """Store *note* as the loader cuts a recording, every section at the same distance."""
+    cut = cut_sections(ExtractedText(format="audio", pages=(note,)), max_chars=SECTION_MAX_CHARS)
+    assert len(cut) > 3
+    return await _document(owner, title, [(s.body, 0.38) for s in cut], stored="audio")
+
+
+@_BOTH_GATES
+@pytest.mark.parametrize(
+    "message, answering",
+    [
+        (_ASKED + "¿qué dijo Marta del taller de Quilpué?", 1),
+        (
+            "¿Qué dice mi nota de voz del colegio sobre lo que pidió Marta para el taller "
+            "de Quilpué?",
+            1,
+        ),
+        (_ASKED + "¿qué tienen que llevar los niños al taller?", 2),
+        (_ASKED + "¿qué pasa si llueve el día del taller?", 4),
+    ],
+)
+async def test_a_question_whose_words_are_spread_over_a_voice_note_finds_it(
+    owner: int, gate: Gate, message: str, answering: int
+) -> None:
+    ids = await _voice_note_sections(owner, _VOICE_TITLE, _LONG_VOICE_NOTE)
+
+    found = await _search(owner, message, gate=gate)
+
+    assert ids[answering] in [hit.section.id for hit in found.hits]
+
+
+@_BOTH_GATES
+@pytest.mark.parametrize("message", [_LAST_NOTE, _WHO_WAS_INVITED])
+async def test_a_voice_note_of_short_sections_is_not_quoted_on_one_word(
+    owner: int, gate: Gate, message: str
+) -> None:
+    note = (
+        "Hola, te cuento que en el cumpleaños hubo pastel de chocolate y velas de colores para "
+        "todos los que fueron. Después jugamos en el patio hasta que se hizo de noche y nadie "
+        "quería irse. Te dejo esta nota para contarte que el perro del vecino se portó muy bien "
+        "toda la tarde. Las sillas que prestamos ya volvieron a la bodega, todas completas y "
+        "limpias. Nos vemos pronto."
+    )
+    await _voice_note_sections(owner, "Audio canario", note)
+
+    found = await _search(owner, message, gate=gate)
+
+    assert found.hits == ()
+
+
+_RAIN_AT_THE_WORKSHOP = _ASKED + "¿qué pasa si llueve el día del taller?"
+
+
+@_BOTH_GATES
+async def test_words_further_apart_than_one_old_section_do_not_add_up(
+    owner: int, gate: Gate
+) -> None:
+    filler = [(f"Relleno canario número {i} " + "bla " * 30, None) for i in range(12)]
+    bodies = [("El taller canario", 0.38), *filler, ("Si llueve se suspende", 0.38)]
+    await _document(owner, "Audio canario", bodies, stored="audio")
+
+    found = await _search(owner, _RAIN_AT_THE_WORKSHOP, gate=gate)
+
+    assert found.hits == ()
+
+
+@_BOTH_GATES
+async def test_another_recording_never_lends_its_words(owner: int, gate: Gate) -> None:
+    await _document(owner, "Audio canario uno", [("El taller canario", 0.38)], stored="audio")
+    await _document(owner, "Audio canario dos", [("Si llueve se suspende", 0.38)], stored="audio")
+
+    found = await _search(owner, _RAIN_AT_THE_WORKSHOP, gate=gate)
+
+    assert found.hits == ()
+
+
+@_BOTH_GATES
+async def test_a_text_is_still_judged_one_section_at_a_time(owner: int, gate: Gate) -> None:
+    bodies = [("El taller canario", 0.38), ("Si llueve se suspende", 0.38)]
+    await _document(owner, "Apunte canario", bodies)
+
+    found = await _search(owner, _RAIN_AT_THE_WORKSHOP, gate=gate)
+
+    assert found.hits == ()
+
+
+@_BOTH_GATES
+async def test_a_neighbour_the_index_did_not_find_still_counts(owner: int, gate: Gate) -> None:
+    """«niños» does not find «niño» in the index, and the neighbour has no vector: it is read."""
+    bodies = [("Hay que llevar delantal", 0.38), ("Cada niño llega temprano", None)]
+    (apron, _) = await _document(owner, "Audio canario", bodies, stored="audio")
+
+    found = await _search(owner, _ASKED + "¿qué tienen que llevar los niños?", gate=gate)
+
+    assert [hit.section.id for hit in found.hits] == [apron]
+
+
+async def test_the_neighbour_read_applies_the_owner_and_level_filter(owner: int) -> None:
+    ids = await _document(
+        owner,
+        "Audio canario",
+        [("uno", None), ("dos", None), ("tres", None)],
+        level="sensitive",
+        stored="audio",
+    )
+    source = (await document_store.sections_by_id(ids, owner_entity_id=owner, levels=_BOTH))[0]
+    other = await upsert_entity(name="Canary Other", type="person")
+
+    async def around(who: int, levels: frozenset[DocumentLevel]) -> list[int]:
+        read = await document_store.sections_around(
+            [(source.source_id, 0)], 1, known=ids[:1], owner_entity_id=who, levels=levels
+        )
+        return [section.id for section in read]
+
+    assert await around(owner, _BOTH) == [ids[1]]
+    assert await around(owner, _NORMAL) == []
+    assert await around(other, _BOTH) == []
