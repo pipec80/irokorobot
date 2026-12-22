@@ -98,8 +98,9 @@ _PRIMARY_CODE_MASK: Final = 0xFF
 LEGACY_PIPELINE_VERSION: Final = "legacy"
 # The stages that read a document into sections and vectors, each with the version of its rules
 # (ADR 0043 decision 2); the embedding model joins them from the settings. Raise a stage's number
-# when its output changes: the sources read by the old one are then listed to be read again.
-_PIPELINE_STAGES: Final = "extractor=pages-v2;chunker=sections-v2;contextualizer=header-v1"
+# when its output changes: the sources read by the old one are then listed to be read again (for
+# the chunker, only the formats ``document_reread._CHUNKER_FORMATS`` names).
+_PIPELINE_STAGES: Final = "extractor=pages-v2;chunker=sections-v3;contextualizer=header-v1"
 _SOURCE_COLUMNS: Final = "id, title, format, level, loaded_at, sections, characters, document_date"
 # The sections to (re-)embed, oldest first: no vector, or a vector of another model; a section the
 # configured model refused as too long (D-10) is not offered to it again.

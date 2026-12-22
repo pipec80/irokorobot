@@ -10,9 +10,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from server.memory import document_office, document_sections
+from server.memory import document_answer, document_office, document_sections
 from server.memory.document_extract import DocumentRefusedError, ExtractedText
-from server.memory.document_sections import SECTION_MAX_CHARS, cut_sections
+from server.memory.document_sections import (
+    AUDIO_SECTION_MAX_CHARS,
+    SECTION_MAX_CHARS,
+    cut_sections,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -181,6 +185,70 @@ def test_a_csv_a_photo_and_a_recording_are_cut_by_page(stored: str) -> None:
     sections = cut_sections(ExtractedText(format=stored, pages=pages), max_chars=1200)  # type: ignore[arg-type]  # the parametrized literal
 
     assert [s.body for s in sections] == list(pages)
+
+
+def _spoken_page(tag: str) -> str:
+    """About 600 characters of punctuated canary sentences, as one window of a transcript."""
+    return "\n".join(
+        f"El canario {tag} canta la nota {n}  en la jaula del patio." for n in range(12)
+    )
+
+
+@pytest.mark.parametrize("stored", ["audio", "video"])
+def test_an_audio_transcript_is_cut_into_short_sections(stored: str) -> None:
+    """Plan 0094 F-17: a recording stored as one long section could never be read aloud."""
+    pages = (_spoken_page("uno"), _spoken_page("dos"))
+
+    sections = cut_sections(
+        ExtractedText(format=stored, pages=pages),  # type: ignore[arg-type]  # the parametrized literal
+        max_chars=SECTION_MAX_CHARS,
+    )
+
+    assert max(len(s.body) for s in sections) <= AUDIO_SECTION_MAX_CHARS
+    assert all(s.body.endswith(".") for s in sections)  # whole sentences only
+    assert " ".join(s.body for s in sections) == " ".join(" ".join(p.split()) for p in pages)
+
+
+def test_an_audio_sentence_longer_than_the_cap_is_never_cut() -> None:
+    """An exception never leaves what it excepts: the sentence stays whole."""
+    sentence = f"{'zzpalabra ' * 29}zzfinal a."
+    assert len(sentence) == 300
+
+    (section,) = cut_sections(
+        ExtractedText(format="audio", pages=(sentence,)), max_chars=SECTION_MAX_CHARS
+    )
+
+    assert section.body == sentence
+
+
+def test_an_audio_sentence_over_the_section_cap_is_cut_only_at_that_cap() -> None:
+    """A transcript with no punctuation is one sentence: cut at the section cap, not shorter."""
+    words = " ".join(["zzpalabra"] * 300)
+
+    sections = cut_sections(
+        ExtractedText(format="audio", pages=(words,)), max_chars=SECTION_MAX_CHARS
+    )
+
+    lengths = [len(s.body) for s in sections]
+    assert max(lengths) <= SECTION_MAX_CHARS
+    assert all(length > AUDIO_SECTION_MAX_CHARS for length in lengths[:-1])
+    assert " ".join(s.body for s in sections) == words
+
+
+def test_a_pdf_keeps_the_section_cap() -> None:
+    page = " ".join(["Una frase canaria de prueba."] * 34)
+    assert 900 < len(page) <= SECTION_MAX_CHARS
+
+    (section,) = cut_sections(
+        ExtractedText(format="pdf", pages=(page,)), max_chars=SECTION_MAX_CHARS
+    )
+
+    assert section.body == page
+
+
+def test_the_audio_cap_is_the_answer_lead_in_cap() -> None:
+    """A sentence packed into a transcript's section can always be quoted as a lead-in."""
+    assert AUDIO_SECTION_MAX_CHARS == document_answer._LEAD_IN_MAX_CHARS
 
 
 def test_a_long_pdf_may_hold_up_to_4000_sections() -> None:

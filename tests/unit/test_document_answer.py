@@ -31,8 +31,9 @@ from server.memory.document_answer import (
     gives_an_order,
     word_document,
 )
-from server.memory.document_extract import DOUBTFUL_OCR_BELOW
+from server.memory.document_extract import DOUBTFUL_OCR_BELOW, ExtractedText
 from server.memory.document_secrets import flags_secret
+from server.memory.document_sections import SECTION_MAX_CHARS, cut_sections
 from server.memory.document_store import DocumentHit, DocumentSearch, DocumentSection
 
 pytestmark = pytest.mark.unit
@@ -1319,3 +1320,34 @@ async def test_documentacion_frames_the_question_and_is_not_its_content() -> Non
 
     assert framed == plain
     assert "34 pines" in framed
+
+
+# A voice note as Whisper hears it: one paragraph, narrative sentences with «no» in them.
+_VOICE_NOTE = " ".join(
+    (
+        "Hola, te dejo este recado canario porque ayer por la tarde no alcancé a pasar por el "
+        "taller del barrio y quedaron varias cosas pendientes que quiero contarte con calma.",
+        "También quería avisarte que el vecino del canario amarillo no estaba en su casa cuando "
+        "fui, así que dejé la caja de herramientas con la señora del almacén de la esquina.",
+        "Después estuve esperando el bus casi una hora y como no pasaba me volví caminando por "
+        "la avenida, pensando en todo lo que falta por ordenar en el patio antes del invierno "
+        "canario.",
+        "La jaula nueva llega el jueves por la mañana.",
+        "Si puedes, guarda las semillas en el frasco azul de la cocina y deja la ventana del "
+        "lavadero entreabierta para que circule el aire durante la tarde.",
+        "Eso sería todo por ahora, un abrazo grande y conversamos con más tiempo el fin de "
+        "semana, cuando estemos los dos en la casa del canario.",
+    )
+)
+
+
+async def test_a_voice_note_with_negations_is_read_not_pointed_to() -> None:
+    """Plan 0094 F-17: as one section, the note could only be pointed to, never read."""
+    assert 800 < len(_VOICE_NOTE) <= SECTION_MAX_CHARS
+    sections = cut_sections(
+        ExtractedText(format="audio", pages=(_VOICE_NOTE,)), max_chars=SECTION_MAX_CHARS
+    )
+
+    text = await _answer("¿Qué dice sobre la jaula?", *(s.body for s in sections))
+
+    assert text == f"Según {_TITLE}: La jaula nueva llega el jueves por la mañana."

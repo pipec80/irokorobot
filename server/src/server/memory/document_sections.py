@@ -4,7 +4,8 @@ A block is a Markdown heading's text (with its heading path), a paragraph of pla
 of a PDF (which then names its page number; a section never spans two pages). A block within the cap is one section; a longer one is cut at its blank lines, a
 paragraph still too long at its sentence ends, a sentence still too long at its spaces, and the
 pieces are packed in order up to the cap. Whitespace inside a paragraph is collapsed; no word is
-lost. Pure: no I/O.
+lost. A recording's transcript is cut shorter, at its sentence ends alone, so that it can be read
+aloud (``AUDIO_SECTION_MAX_CHARS``). Pure: no I/O.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
     from server.memory.document_extract import ExtractedText
 
 __all__ = [
+    "AUDIO_SECTION_MAX_CHARS",
     "MAX_PDF_SECTIONS",
     "MAX_SECTIONS",
     "PATH_JOIN",
@@ -47,6 +49,10 @@ TABLE_SECTION_MAX_CHARS: Final = 800
 #: CHECKs a section body to 1,200 characters); above it the row is cut at its cells (Plan 0092
 #: Task 9b).
 TABLE_ROW_MAX_CHARS: Final = SECTION_MAX_CHARS
+#: A recording's section cap (Plan 0094 F-17): a voice note kept as one long section was never
+#: read aloud. Equal to the answer's lead-in cap (``document_answer._LEAD_IN_MAX_CHARS``, not
+#: imported: that module imports this one; a test pins the two).
+AUDIO_SECTION_MAX_CHARS: Final = 160
 #: The most sections one document may have. Not ``Final``: a test lowers it.
 MAX_SECTIONS: int = 2000
 #: A PDF's own cap: a 750-page scan gives about 2,250 sections, and it must not be refused after
@@ -76,6 +82,8 @@ ROW_SEPARATOR: Final = "\n\n"
 _LINE_UNITS: Final = frozenset({"csv", "xlsx", "docx"})
 #: Formats cut at ``TABLE_SECTION_MAX_CHARS``.
 TABLE_FORMATS: Final = frozenset({"csv", "xlsx"})
+#: Formats heard from a recording, cut at ``AUDIO_SECTION_MAX_CHARS``.
+_SPOKEN_FORMATS: Final = frozenset({"audio", "video"})
 
 
 def _paragraphs(block: str, *, by_line: bool = False) -> list[str]:
@@ -163,6 +171,17 @@ def split_body(
     return _pack(iter(bodies), max_chars, ROW_SEPARATOR)
 
 
+def _spoken_bodies(block: str, max_chars: int) -> list[str]:
+    """A block of a transcript as bodies of whole sentences.
+
+    Sentences are packed up to ``AUDIO_SECTION_MAX_CHARS``; a longer one is a body of its own,
+    cut only past *max_chars*, so an exception inside it never leaves what it excepts.
+    """
+    sentences = _SENTENCE_END.split(" ".join(block.split()))
+    pieces = (piece for sentence in sentences for piece in split_body(sentence, max_chars))
+    return _pack(pieces, min(max_chars, AUDIO_SECTION_MAX_CHARS), " ")
+
+
 def _markdown_blocks(text: str) -> Iterator[tuple[str, str]]:
     """``(heading path, text)`` of each heading's block, in order."""
     path: list[tuple[int, str]] = []
@@ -228,7 +247,8 @@ def cut_sections(text: ExtractedText, *, max_chars: int) -> list[NewSection]:
     A PDF's sections never span pages: each holds one page's text and carries that page as its
     ``page_from`` and ``page_to``. A section read by the OCR (a scanned PDF page, a photograph)
     carries the lowest line score of its page as ``ocr_confidence``; every other section has no
-    page and no confidence.
+    page and no confidence. A recording's (``audio``, ``video``) sections hold whole sentences
+    up to ``AUDIO_SECTION_MAX_CHARS``; a longer sentence is alone, up to *max_chars*.
 
     Args:
         text: The extracted text.
@@ -242,6 +262,7 @@ def cut_sections(text: ExtractedText, *, max_chars: int) -> list[NewSection]:
     """
     by_line = text.format in _LINE_UNITS
     is_table = text.format in TABLE_FORMATS
+    is_spoken = text.format in _SPOKEN_FORMATS
     if is_table:
         max_chars = min(max_chars, TABLE_SECTION_MAX_CHARS)
     sections = [
@@ -254,7 +275,11 @@ def cut_sections(text: ExtractedText, *, max_chars: int) -> list[NewSection]:
             ocr_confidence=block.confidence,
         )
         for block in _blocks(text)
-        for body in split_body(block.text, max_chars, by_line=by_line, keep_rows=is_table)
+        for body in (
+            _spoken_bodies(block.text, max_chars)
+            if is_spoken
+            else split_body(block.text, max_chars, by_line=by_line, keep_rows=is_table)
+        )
     ]
     if len(sections) > max_sections(text.format):
         raise DocumentRefusedError(TOO_LONG)
