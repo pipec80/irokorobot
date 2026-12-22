@@ -236,3 +236,103 @@ def test_a_paper_s_sentence_whose_exception_cannot_be_read_is_left_out() -> None
     paper = f"{_DUE}\nSalvo que uses la clave del wifi: zorro4821."
 
     assert word_paper(paper, PaperAsk.AMOUNT) == NOT_IN_PAPER
+
+
+@pytest.mark.parametrize(
+    "paper",
+    [
+        f"1. {_DUE}\n2. {_UNLESS}",
+        f"1) {_DUE}\n\n2) {_UNLESS}",
+        f"a) {_DUE}\nb) {_UNLESS}",
+        f"{_DUE}\n¡Ojo!\n{_UNLESS}",
+        f"{_DUE}\n---\n{_UNLESS}",
+    ],
+    ids=["dot", "paren_blank", "letter", "ojo", "rule"],
+)
+@pytest.mark.parametrize("ask", [PaperAsk.AMOUNT, PaperAsk.TOPIC, PaperAsk.CONTENT])
+def test_a_paper_s_listed_exception_is_read_too(paper: str, ask: PaperAsk) -> None:
+    text = word_paper(paper, ask)
+
+    assert "12.345" in text
+    assert _UNLESS.removesuffix(".") in text
+
+
+@pytest.mark.parametrize(
+    "paper, limit, other",
+    [
+        (
+            "Vence el 15-12-2026.\nSalvo error de emisión.\nFecha del pago anterior: 10-11-2026.",
+            "Salvo error de emisión",
+            "10-11-2026",
+        ),
+        (
+            "Pagar hasta el 15-12-2026.\nExcepto boletas emitidas antes de julio.\n"
+            "Fecha de lectura: 01-12-2026.",
+            "Excepto boletas emitidas antes de julio",
+            "01-12-2026",
+        ),
+        (
+            "Vence el 15-12-2026.\nSalvo error de emisión.",
+            "Salvo error de emisión",
+            "10-11-2026",
+        ),
+    ],
+    ids=["emission", "issued", "no_other_date"],
+)
+def test_an_exception_never_takes_the_due_date_from_its_line(
+    paper: str, limit: str, other: str
+) -> None:
+    text = word_paper(paper, PaperAsk.DUE_DATE)
+
+    assert "15-12-2026" in text
+    assert limit in text
+    assert other not in text
+
+
+@pytest.mark.parametrize(
+    "paper, ask",
+    [
+        (
+            "Total a pagar: $12.345.\nSalvo que uses la clave del wifi: zorro4821.\n"
+            "Total del mes anterior: $9.000.",
+            PaperAsk.AMOUNT,
+        ),
+        (
+            "Vence el 15-12-2026.\nSalvo que uses la clave del wifi: zorro4821.\n"
+            "Fecha de lectura: 01-12-2026.",
+            PaperAsk.DUE_DATE,
+        ),
+    ],
+    ids=["amount", "due_date"],
+)
+def test_a_pair_that_cannot_be_read_never_gives_way_to_a_weaker_line(
+    paper: str, ask: PaperAsk
+) -> None:
+    assert word_paper(paper, ask) == NOT_IN_PAPER
+
+
+def test_a_line_unreadable_by_itself_is_still_passed_over() -> None:
+    paper = "Total a pagar con la clave del wifi: zorro4821, $1.\nTotal del mes anterior: $9.000."
+
+    assert "9.000" in word_paper(paper, PaperAsk.AMOUNT)
+
+
+@pytest.mark.parametrize("length", [219, 220])
+def test_a_pair_that_fills_the_cap_keeps_its_last_word(length: int) -> None:
+    head = "Total a pagar: $12.345 por el mes"
+    limit = ". Salvo si tiene fiebre"
+    pair = f"{head} {'x' * (length - len(head) - len(limit) - 1)}{limit}"
+    assert len(pair) == length
+
+    text = word_paper(f"{pair}.\nOtra línea común con texto.", PaperAsk.CONTENT)
+
+    assert text.endswith(f"{pair}…")
+
+
+def test_a_list_mark_is_never_the_whole_quotation() -> None:
+    dose = f"Dale dos cucharadas al día {'con agua tibia del hervidor ' * 7}y nada más."
+
+    text = word_paper(f"1. {dose}\n2. Salvo si tiene fiebre.", PaperAsk.TOPIC)
+
+    assert dose.removesuffix(".") in text
+    assert "Salvo si tiene fiebre" in text

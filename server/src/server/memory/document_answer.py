@@ -63,6 +63,7 @@ from server.memory.document_sections import (
     RUN_MARKERS,
     holds_a_marker,
     limits_the_previous,
+    stands_between,
 )
 from server.memory.document_titles import spanish_date
 from server.text_keys import normalize_spanish
@@ -85,6 +86,7 @@ __all__ = [
     "EXCEPTION_MAX_CHARS",
     "LISTING_MAX_TITLES",
     "MAX_ANSWER_CHARS",
+    "BodySentence",
     "body_sentences",
     "cap_answer",
     "gives_an_order",
@@ -249,44 +251,92 @@ def _units(body: str) -> list[_Unit]:
     return units
 
 
+def _beside(units: Sequence[_Unit], index: int, step: int) -> int | None:
+    """The nearest sentence before (*step* -1) or after (1) ``units[index]`` that says
+    something of its own (``stands_between``)."""
+    near = index + step
+    while 0 <= near < len(units):
+        if not stands_between(units[near].text):
+            return near
+        near += step
+    return None
+
+
 def _limit_span(units: Sequence[_Unit], index: int) -> range:
     """The sentences read as one with ``units[index]`` because one limits the one before it
     («Dale dos al día. Salvo si tiene fiebre.»): back to the sentence limited, forward through
-    every limit, across blank lines too."""
-    first = last = index
-    while first and limits_the_previous(units[first].text):
-        first -= 1
-    while last + 1 < len(units) and limits_the_previous(units[last + 1].text):
-        last += 1
-    return range(first, last + 1)
+    every limit, across blank lines, list marks and interjections."""
+    head = index
+    after = _beside(units, index, 1)
+    if (
+        after is not None
+        and stands_between(units[index].text)
+        and limits_the_previous(units[after].text)
+    ):
+        head = after  # the sentence only announces the limit
+    first = last = head
+    while limits_the_previous(units[first].text):
+        if (before := _beside(units, first, -1)) is None:
+            break
+        first = before
+    while (after := _beside(units, last, 1)) is not None:
+        if not limits_the_previous(units[after].text):
+            break
+        last = after
+    return range(min(first, index), last + 1)
 
 
-def body_sentences(body: str) -> list[str]:
-    """The body's sentences that may be read aloud: no order, no code, not empty.
+def holds_a_limit(text: str) -> bool:
+    """Whether a sentence of *text* limits one said before it."""
+    said = [s for s in _SENTENCE_END.split(text) if not stands_between(s)]
+    return any(limits_the_previous(sentence) for sentence in said[1:])
+
+
+def _limited_sentence(text: str) -> str:
+    """*text* without the sentences that limit it."""
+    sentences = _SENTENCE_END.split(text)
+    said = False
+    for end, sentence in enumerate(sentences):
+        if said and limits_the_previous(sentence):
+            return " ".join(sentences[:end])
+        said = said or not stands_between(sentence)
+    return text
+
+
+@dataclass(frozen=True)
+class BodySentence:
+    """A sentence of a text with those that limit it, as the paper's answer reads it."""
+
+    #: The whole quotation.
+    text: str
+    #: The sentence without its limits: what a closed question looks at.
+    limited: str
+    #: ``False`` for a sentence and its limits that cannot be read aloud together.
+    readable: bool
+
+
+def body_sentences(body: str) -> list[BodySentence]:
+    """The body's sentences, each with those that limit it (Plan 0090, the paper's answer).
 
     A heading line comes back with a full stop (it is a sentence of its own to the paper's
-    answer). A sentence and those that limit it come back as one, and not at all when one of
-    them, or the whole, cannot be read aloud. Also used by the paper's answer (Plan 0090).
+    answer). A sentence that cannot be read aloud (an order, a code) is left out; one tied to a
+    limit comes back marked unreadable, so no weaker sentence takes its place unseen.
     """
     units = _units(body)
-    sentences: list[str] = []
+    sentences: list[BodySentence] = []
     index = 0
     while index < len(units):
         span = _limit_span(units, index)
         index = span.stop
         parts = [f"{u.text}." if u.heading else u.text for u in units[span.start : span.stop]]
         whole = " ".join(parts)
-        if all(units[i].kept for i in span) and not (
+        readable = all(units[i].kept for i in span) and not (
             len(parts) > 1
             and (flags_secret(whole) or gives_an_order(whole) or flags_secret_joined(parts))
-        ):
-            sentences.append(whole)
+        )
+        if readable or holds_a_limit(whole):
+            sentences.append(BodySentence(whole, _limited_sentence(whole), readable))
     return sentences
-
-
-def holds_a_limit(text: str) -> bool:
-    """Whether a sentence of *text* after its first limits the one before it."""
-    return any(limits_the_previous(s) for s in _SENTENCE_END.split(text)[1:])
 
 
 def _variants(word: str) -> set[str]:

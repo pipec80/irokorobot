@@ -123,7 +123,8 @@ RUN_MARKERS: Final = (
 
 #: Folded phrases that open a sentence limiting the one before it («Salvo si tiene fiebre.»):
 #: that exception is never left out of what is read (Plan 0094). A sentence that only starts like
-#: one («Siempre que llueve, el patio se inunda.») is read along too, which does no harm.
+#: one («Siempre que llueve, el patio se inunda.») is read along too; a long one can then turn a
+#: quotation into the pointer to the page.
 TRAILING_OPENERS: Final = (
     "salvo",
     "excepto",
@@ -149,9 +150,28 @@ TRAILING_OPENERS: Final = (
 _OPENING: Final = re.compile(rf"(?:(?:y|eso si|ojo) )*(?:{'|'.join(TRAILING_OPENERS)}) ")
 
 
+# Any punctuation and list marks before the words of a sentence: «1.», «2)», «b)», «a.».
+_BEFORE_WORDS: Final = re.compile(
+    r"^[\W_]*(?:(?:\d{1,3}[.)]|[^\W\d_]\)|[^\W\d_]\.(?=\s|$))[\W_]*)*"
+)
+# What may be said alone between a sentence and the one that limits it (folded).
+_INTERJECTIONS: Final = frozenset({"", "ojo", "eso si", "importante"})
+
+
+def stands_between(text: str) -> bool:
+    """Whether no sentence of *text* says anything of its own: each is a list mark, «Ojo», «Eso
+    sí», «Importante» or punctuation alone."""
+    return all(
+        normalize_spanish(_BEFORE_WORDS.sub("", sentence)) in _INTERJECTIONS
+        for sentence in _SENTENCE_END.split(text)
+    )
+
+
 def limits_the_previous(text: str) -> bool:
-    """Whether the sentence starts with one of ``TRAILING_OPENERS`` (whole words, folded)."""
-    return _OPENING.match(f"{normalize_spanish(text)} ") is not None
+    """Whether the first sentence of *text* that says something starts with one of
+    ``TRAILING_OPENERS`` (whole words, folded), a list mark before it aside."""
+    said = next((s for s in _SENTENCE_END.split(text) if not stands_between(s)), "")
+    return _OPENING.match(f"{normalize_spanish(_BEFORE_WORDS.sub('', said))} ") is not None
 
 
 def holds_a_marker(text: str, markers: Sequence[str]) -> bool:
@@ -269,6 +289,24 @@ def _with_what_it_needs(body: list[str], piece: str, max_chars: int) -> list[str
     return opening
 
 
+def _with_limits_whole(pieces: Iterator[str], max_chars: int) -> Iterator[str]:
+    """The pieces, one that limits joined with what stands between it and the sentence it
+    limits (a list mark, «¡Ojo!»), when they fit in *max_chars*."""
+    held: list[str] = []
+    for piece in pieces:
+        if stands_between(piece):
+            held.append(piece)
+            continue
+        joined = " ".join([*held, piece])
+        if len(joined) <= max_chars and limits_the_previous(piece):
+            yield joined
+        else:
+            yield from held
+            yield piece
+        held = []
+    yield from held
+
+
 def _spoken_bodies(block: str, max_chars: int) -> list[str]:
     """A block of a transcript as bodies of whole sentences.
 
@@ -288,7 +326,8 @@ def _spoken_bodies(block: str, max_chars: int) -> list[str]:
     short = min(max_chars, AUDIO_SECTION_MAX_CHARS)
     bodies: list[list[str]] = []
     running = False  # the open body holds a marker that governs the rest of the block
-    for piece in (p for sentence in sentences for p in split_body(sentence, max_chars)):
+    pieces = (p for sentence in sentences for p in split_body(sentence, max_chars))
+    for piece in _with_limits_whole(pieces, max_chars):
         cap = max_chars if running or (bodies and _goes_with(bodies[-1][-1], piece)) else short
         if bodies and len(" ".join([*bodies[-1], piece])) <= cap:
             bodies[-1].append(piece)
@@ -341,6 +380,9 @@ def _paragraph_blocks(text: str) -> list[str]:
     blocks: list[str] = []
     for paragraph in _BLANK_LINES.split(text):
         if blocks and limits_the_previous(paragraph):
+            while len(blocks) > 1 and stands_between(blocks[-1]):
+                between = blocks.pop()
+                blocks[-1] = f"{blocks[-1]}{ROW_SEPARATOR}{between}"
             blocks[-1] = f"{blocks[-1]}{ROW_SEPARATOR}{paragraph}"
         else:
             blocks.append(paragraph)

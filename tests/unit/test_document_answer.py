@@ -1701,3 +1701,92 @@ async def test_no_answer_holds_a_sentence_without_the_exception_said_after_it(se
             # The answer drops the closing period before «y en otra parte».
             said_too = following.rstrip(".") in text
             assert f"k{number}k" not in text or said_too, (sentence, following, text)
+
+
+_EVERY_FORMAT = pytest.mark.parametrize("stored", ["md", "txt", "pdf", "audio"])
+_THREE_DAYS = "Pero no más de tres días seguidos."
+
+
+@_EVERY_FORMAT
+@pytest.mark.parametrize(
+    "note",
+    [
+        f"1. {_DOSE}\n2. {_FEVER}",
+        f"1. {_DOSE}\n\n2. {_FEVER}",
+        f"1) {_DOSE}\n2) {_FEVER}",
+        f"1) {_DOSE}\n\n2) {_FEVER}",
+        f"a) {_DOSE}\nb) {_FEVER}",
+        f"a) {_DOSE}\n\nb) {_FEVER}",
+        f"1. {_DOSE}\n2. ¡Ojo!\n3. {_FEVER}",
+    ],
+    ids=["dot", "dot_blank", "paren", "paren_blank", "letter", "letter_blank", "ojo_item"],
+)
+async def test_a_listed_exception_stays_with_its_sentence(
+    stored: DocumentFileFormat, note: str
+) -> None:
+    text = await _answer_cut(stored, note, _ASK_DOSE)
+
+    assert _DOSE in text
+    assert _FEVER in text
+
+
+@_EVERY_FORMAT
+async def test_an_exception_of_a_numbered_list_under_a_heading_is_read(
+    stored: DocumentFileFormat,
+) -> None:
+    note = f"## Dosis\n1. {_DOSE}\n2. {_THREE_DAYS}\n3. Guarda el frasco."
+
+    text = await _answer_cut(stored, note, _ASK_DOSE)
+
+    assert _DOSE in text
+    assert _THREE_DAYS in text
+    assert "Guarda" not in text
+
+
+@_EVERY_FORMAT
+@pytest.mark.parametrize(
+    "between",
+    ["¡Ojo!", "Ojo.", "Eso sí.", "¡Importante!", "...", "…", "\n\n---\n\n", "\n\n¡Ojo!\n\n"],
+)
+async def test_an_interjection_between_the_two_is_stepped_over(
+    stored: DocumentFileFormat, between: str
+) -> None:
+    text = await _answer_cut(stored, f"{_DOSE} {between} {_FEVER}", _ASK_DOSE)
+
+    assert _DOSE in text
+    assert _FEVER in text
+
+
+@_EVERY_FORMAT
+async def test_the_limiting_item_of_a_list_is_read_with_the_item_it_limits(
+    stored: DocumentFileFormat,
+) -> None:
+    note = f"1. {_DOSE}\n2. {_FEVER}"
+
+    text = await _answer_cut(stored, note, "Según mis documentos, ¿qué pasa si tiene fiebre?")
+
+    assert _DOSE in text
+    assert _FEVER in text
+
+
+_ITEMS = (*_SAID, "Come el canario {n} de la jaula.")
+_BETWEEN = ("¡Ojo!", "Eso sí.", "¡Importante!", "...")
+
+
+@pytest.mark.parametrize("seed", range(300))
+async def test_no_listed_answer_holds_a_sentence_without_its_exception(seed: int) -> None:
+    rng = random.Random(seed)  # noqa: S311 - a reproducible canary, not a secret
+    said = [rng.choice(_ITEMS).format(n=f"k{i}k") for i in range(rng.randint(2, 10))]
+    mark = rng.choice(("{}. ", "{}) ", "a) ", "- ", ""))
+    lines = [f"{mark.format(i + 1)}{sentence}" for i, sentence in enumerate(said)]
+    lines = [f"{line} {rng.choice(_BETWEEN)}" if rng.random() < 0.3 else line for line in lines]
+    stored: DocumentFileFormat = rng.choice(("md", "txt", "audio", "pdf"))
+    asked = rng.choice(("canario canta", "cucharadas al día", "llueve", "jarabe frasco", "jaula"))
+
+    note = rng.choice(("\n", "\n\n", " ")).join(lines)
+    text = await _answer_cut(stored, note, f"Según mis documentos, ¿{asked}?")
+
+    for number, (sentence, following) in enumerate(pairwise(said)):
+        if following.startswith(("Salvo", "Pero", "Siempre", "Excepto", "A menos")):
+            said_too = following.rstrip(".") in text
+            assert f"k{number}k" not in text or said_too, (sentence, following, text)

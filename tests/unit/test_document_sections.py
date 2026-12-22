@@ -538,3 +538,63 @@ def test_a_long_recording_keeps_each_exception_with_what_it_limits(seed: int) ->
         assert len(" ".join(spoken[first : last + 1])) > SECTION_MAX_CHARS, spoken[
             index - 1 : index + 1
         ]
+
+
+@pytest.mark.parametrize("between", ["2.", "¡Ojo!", "Eso sí.", "---"])
+def test_a_recording_keeps_the_exception_over_what_stands_between(between: str) -> None:
+    dose = f"Dale dos cucharadas al día {'con agua tibia del hervidor ' * 6}y nada más."
+    note = f"{dose} {between} Salvo si tiene fiebre."
+
+    (section,) = cut_sections(
+        ExtractedText(format="audio", pages=(note,)), max_chars=SECTION_MAX_CHARS
+    )
+
+    assert section.body == note
+
+
+@pytest.mark.parametrize("seed", range(200))
+def test_a_long_listed_recording_keeps_each_exception_with_what_it_limits(seed: int) -> None:
+    rng = random.Random(seed)  # noqa: S311 - a reproducible canary, not a secret
+    said = (
+        "El canario canta en el patio de la casa mientras amanece.",
+        f"La jaula {'queda junto a la ventana del fondo y ' * 5}nada más.",
+        "Salvo si llueve.",
+        "Excepto los domingos.",
+    )
+    between = ("2.", "12)", "¡Ojo!", "Eso sí.", "...")
+    target = rng.randint(SECTION_MAX_CHARS, 3000)
+    spoken = [rng.choice(said)]
+    while len(" ".join(spoken)) < target:
+        if rng.random() < 0.3:
+            spoken.append(rng.choice(between))
+        spoken.append(rng.choice(said))
+    note = " ".join(spoken)
+
+    bodies = [
+        s.body
+        for s in cut_sections(
+            ExtractedText(format="audio", pages=(note,)), max_chars=SECTION_MAX_CHARS
+        )
+    ]
+
+    assert " ".join(bodies) == note
+    assert all(0 < len(body) <= SECTION_MAX_CHARS for body in bodies)
+    real = [i for i, sentence in enumerate(spoken) if sentence not in between]
+    offsets = [len(" ".join(spoken[:i])) + 1 if i else 0 for i in range(len(spoken))]
+    cuts: list[int] = []
+    for body in bodies[:-1]:
+        cuts.append((cuts[-1] if cuts else 0) + len(body) + 1)
+    limits = [spoken[i].startswith(("Salvo", "Excepto")) for i in real]
+    for k in range(1, len(real)):
+        parted = any(offsets[real[k - 1]] < cut <= offsets[real[k]] for cut in cuts)
+        if not (parted and limits[k]):
+            continue
+        first, last = k - 1, k
+        while first and (limits[first] or spoken[real[first - 1]].startswith(("Salvo", "Excepto"))):
+            first -= 1
+        while last < len(real) - 1 and (
+            limits[last + 1] or spoken[real[last]].startswith(("Salvo", "Excepto"))
+        ):
+            last += 1
+        chain = " ".join(spoken[real[first] : real[last] + 1])
+        assert len(chain) > SECTION_MAX_CHARS, (spoken[real[k - 1]], spoken[real[k]])
