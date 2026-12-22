@@ -1,16 +1,22 @@
-"""The guard that keeps a model sentence from claiming a memory action (Plan 0064, Task 4a).
+"""The guard that keeps a model sentence from claiming what did not happen (Plans 0064, 0094).
 
 Nothing the model says stores anything: only the deterministic promotion of Plan 0063 does. A
 model sentence that says it saved, registered or noted something is therefore false, and the
 guard replaces it. The lexicon is closed and exact, so these tests pin both sides: what is
-a claim and what, by construction, is not.
+a claim and what, by construction, is not. Plan 0094 adds two lexicons of the same kind: a
+document the model cannot have read, and an action the robot cannot do.
 """
 
 import pytest
 from server.claim_guard import (
+    ACTION_REPLACEMENT,
+    DOCUMENT_REPLACEMENT,
     REPLACEMENT,
+    REPLACEMENTS,
+    claims_a_document_source,
     claims_memory_action,
     neutralize_memory_claims,
+    promises_an_action,
     replace_if_claim,
 )
 
@@ -128,3 +134,80 @@ def test_a_claim_in_the_unterminated_tail_is_replaced() -> None:
 @pytest.mark.parametrize("text", ["", "Hola, ¿cómo estás?", "Anotado.", "Sin punto final"])
 def test_a_reply_without_a_claim_is_returned_unchanged(text: str) -> None:
     assert neutralize_memory_claims(text) == text
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "Según tu documentación, la placa tiene 30 pines.",
+        "Según tus documentos, vence en marzo.",
+        "De acuerdo con tu manual, se limpia con vinagre.",
+        "Tu documento dice que son tres dosis.",
+        "En tu documento aparece la fecha.",
+    ],
+)
+def test_a_document_source_the_model_cannot_have_read_is_replaced(sentence: str) -> None:
+    assert claims_a_document_source(sentence)
+    assert replace_if_claim(sentence) == DOCUMENT_REPLACEMENT
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "Solo mantendré la última nota.",
+        "Lo borraré ahora.",
+        "Eliminaré ese archivo.",
+        "Ya lo envié.",
+        "Te lo cambio enseguida.",
+    ],
+)
+def test_an_action_the_robot_cannot_do_is_replaced(sentence: str) -> None:
+    assert promises_an_action(sentence)
+    assert replace_if_claim(sentence) == ACTION_REPLACEMENT
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "Me contaste que renovaste tu documento.",
+        "Según tus notas, fuiste al cine.",
+        "Todo cambio cuesta.",
+        "Ese cambio te ayudará.",
+        "Ese envío llega mañana.",
+        "Esa carga pesa.",
+        "¿Quieres que lo busque en tus documentos?",
+        "Si quieres, lo borro.",
+        "No lo borraré.",
+        "Entendido.",
+        "Mantén la calma.",
+    ],
+)
+def test_what_is_not_a_document_source_or_an_action_stays(sentence: str) -> None:
+    assert not claims_a_document_source(sentence)
+    assert not promises_an_action(sentence)
+    assert replace_if_claim(sentence) == sentence
+    assert neutralize_memory_claims(sentence) == sentence
+
+
+def test_a_condition_cancels_a_promised_action_but_not_one_said_as_done() -> None:
+    assert not promises_an_action("Cuando me lo pidas, lo borraré.")
+    assert promises_an_action("Si no me equivoco, ya lo envié.")
+
+
+def test_a_run_of_equal_replacements_collapses() -> None:
+    text = "Según tus documentos, sí. Según tu manual, no."
+
+    assert neutralize_memory_claims(text) == DOCUMENT_REPLACEMENT
+
+
+def test_different_replacements_are_all_kept() -> None:
+    text = "Lo guardé. Según tu manual, no. Lo borraré ahora."
+
+    assert neutralize_memory_claims(text) == (
+        f"{REPLACEMENT} {DOCUMENT_REPLACEMENT} {ACTION_REPLACEMENT}"
+    )
+
+
+@pytest.mark.parametrize("replacement", sorted(REPLACEMENTS))
+def test_no_replacement_is_itself_replaced(replacement: str) -> None:
+    assert replace_if_claim(replacement) == replacement
