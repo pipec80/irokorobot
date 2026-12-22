@@ -292,15 +292,15 @@ def holds_a_limit(text: str) -> bool:
     return any(limits_the_previous(sentence) for sentence in said[1:])
 
 
-def _limited_sentence(text: str) -> str:
-    """*text* without the sentences that limit it."""
+def _apart(text: str) -> tuple[str, ...]:
+    """*text* as the sentence that is limited, then each of the sentences that limit it."""
     sentences = _SENTENCE_END.split(text)
     said = False
     for end, sentence in enumerate(sentences):
         if said and limits_the_previous(sentence):
-            return " ".join(sentences[:end])
+            return (" ".join(sentences[:end]), *sentences[end:])
         said = said or not stands_between(sentence)
-    return text
+    return (text,)
 
 
 @dataclass(frozen=True)
@@ -309,8 +309,8 @@ class BodySentence:
 
     #: The whole quotation.
     text: str
-    #: The sentence without its limits: what a closed question looks at.
-    limited: str
+    #: The sentence limited, then each of its limits: a closed question looks at one at a time.
+    apart: tuple[str, ...]
     #: ``False`` for a sentence and its limits that cannot be read aloud together.
     readable: bool
 
@@ -335,7 +335,7 @@ def body_sentences(body: str) -> list[BodySentence]:
             and (flags_secret(whole) or gives_an_order(whole) or flags_secret_joined(parts))
         )
         if readable or holds_a_limit(whole):
-            sentences.append(BodySentence(whole, _limited_sentence(whole), readable))
+            sentences.append(BodySentence(whole, _apart(whole), readable))
     return sentences
 
 

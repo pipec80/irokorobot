@@ -336,3 +336,17 @@ def test_a_list_mark_is_never_the_whole_quotation() -> None:
 
     assert dose.removesuffix(".") in text
     assert "Salvo si tiene fiebre" in text
+
+
+def test_an_amount_said_only_in_a_limit_is_found_with_what_it_limits() -> None:
+    """Never the weaker amount of another line (Plan 0094 Task 9)."""
+    paper = (
+        "Cuenta canaria nueva.\nSolo si paga antes, total a pagar: $10.000.\n"
+        "Monto del mes anterior: $9.000."
+    )
+
+    answer = word_paper(paper, PaperAsk.AMOUNT)
+
+    assert "$10.000" in answer
+    assert "Cuenta canaria nueva" in answer
+    assert "$9.000" not in answer

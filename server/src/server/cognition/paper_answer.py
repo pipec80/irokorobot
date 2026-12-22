@@ -63,13 +63,14 @@ def _best(
 ) -> BodySentence | None:
     """The first sentence holding *pattern* and a word of the strongest rank found; else None.
 
-    Only the sentence itself is looked at, never the ones that limit it: «Salvo error de
-    emisión.» does not turn a due date into an emission date.
+    A sentence and those that limit it are looked at one at a time: «Salvo error de emisión.»
+    does not turn a due date into an emission date, and an amount said only in a limit is found.
     """
     holding = [
-        (candidate, normalize_spanish(candidate.limited))
+        (candidate, normalize_spanish(sentence))
         for candidate in candidates
-        if pattern.search(candidate.limited)
+        for sentence in candidate.apart
+        if pattern.search(sentence)
     ]
     for words in ranks:
         for candidate, folded in holding:

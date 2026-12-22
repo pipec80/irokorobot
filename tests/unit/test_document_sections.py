@@ -598,3 +598,15 @@ def test_a_long_listed_recording_keeps_each_exception_with_what_it_limits(seed: 
             last += 1
         chain = " ".join(spoken[real[first] : real[last] + 1])
         assert len(chain) > SECTION_MAX_CHARS, (spoken[real[k - 1]], spoken[real[k]])
+
+
+def test_many_marks_before_a_limit_are_joined_in_one_pass() -> None:
+    """Thousands of empty list marks took minutes when each one was joined to the next."""
+    marks = ["1."] * 20_000
+    text = "\n\n".join(["Dale dos.", *marks, "Salvo si llueve."])
+
+    blocks = document_sections._paragraph_blocks(text)
+
+    assert blocks == [
+        document_sections.ROW_SEPARATOR.join(["Dale dos.", *marks, "Salvo si llueve."])
+    ]

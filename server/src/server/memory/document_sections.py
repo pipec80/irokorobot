@@ -376,17 +376,23 @@ def _markdown_text_blocks(text: str) -> Iterator[_Block]:
 
 
 def _paragraph_blocks(text: str) -> list[str]:
-    """A text file's paragraphs; one that limits the paragraph before it stays with it."""
-    blocks: list[str] = []
+    """A text file's paragraphs; one that limits the paragraph before it stays with it, and with
+    the list marks between them. Joined once at the end: the work grows with the text."""
+    blocks: list[list[str]] = []
     for paragraph in _BLANK_LINES.split(text):
         if blocks and limits_the_previous(paragraph):
-            while len(blocks) > 1 and stands_between(blocks[-1]):
-                between = blocks.pop()
-                blocks[-1] = f"{blocks[-1]}{ROW_SEPARATOR}{between}"
-            blocks[-1] = f"{blocks[-1]}{ROW_SEPARATOR}{paragraph}"
+            start = len(blocks) - 1
+            # A block of several paragraphs always says something of its own.
+            while start and len(blocks[start]) == 1 and stands_between(blocks[start][0]):
+                start -= 1
+            limited = blocks[start]
+            for between in blocks[start + 1 :]:
+                limited.extend(between)
+            limited.append(paragraph)
+            del blocks[start + 1 :]
         else:
-            blocks.append(paragraph)
-    return blocks
+            blocks.append([paragraph])
+    return [ROW_SEPARATOR.join(block) for block in blocks]
 
 
 def _blocks(text: ExtractedText) -> Iterator[_Block]:
