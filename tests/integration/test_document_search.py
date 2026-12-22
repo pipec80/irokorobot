@@ -1220,3 +1220,93 @@ async def test_a_name_said_in_a_recording_never_borrows_another_one_s_sentence(
     text = await _spoken_answer(owner, _APPOINTMENT_NOTE, question, gate, up)
 
     assert "Marta" not in text
+
+
+# --- one shared word is enough when the meaning is near (Plan 0094 Task 4, rule D) ---------------
+
+_CLEAN_THE_FILTER = _ASKED + "¿cómo limpio el filtro?"
+_FILTER_BODY = "El filtro canario es de color azul"
+
+
+@_BOTH_GATES
+@pytest.mark.parametrize("distance, quoted", [(0.32, True), (0.38, False)])
+async def test_one_shared_word_is_enough_only_when_the_meaning_is_near(
+    owner: int, gate: Gate, distance: float, quoted: bool
+) -> None:
+    (section,) = await _document(owner, "Hoja canaria", [(_FILTER_BODY, distance)])
+
+    found = await _search(owner, _CLEAN_THE_FILTER, gate=gate)
+
+    assert [hit.section.id for hit in found.hits] == ([section] if quoted else [])
+
+
+@_BOTH_GATES
+async def test_at_exactly_the_one_word_distance_one_shared_word_is_not_enough(
+    owner: int, gate: Gate, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The index gives the distance here: a stored float32 vector cannot say exactly 0.36."""
+    (section,) = await _document(owner, "Hoja canaria", [(_FILTER_BODY, 0.36)])
+
+    async def at_the_line(**_: object) -> list[tuple[int, float]]:
+        return [(section, 0.36)]
+
+    monkeypatch.setattr("server.memory.document_search.section_vector_hits", at_the_line)
+
+    found = await _search(owner, _CLEAN_THE_FILTER, gate=gate)
+
+    assert found.hits == ()
+
+
+@_BOTH_GATES
+async def test_without_vectors_one_shared_word_is_still_not_enough(owner: int, gate: Gate) -> None:
+    await _document(owner, "Hoja canaria", [(_FILTER_BODY, 0.32)])
+
+    found = await _search(owner, _CLEAN_THE_FILTER, gate=gate, up=False)
+
+    assert found.hits == ()
+
+
+@_BOTH_GATES
+async def test_a_near_section_the_word_index_did_not_find_gains_nothing(
+    owner: int, gate: Gate
+) -> None:
+    await _document(owner, "Hoja canaria", [("La tapa canaria es de color azul", 0.32)])
+
+    found = await _search(owner, _CLEAN_THE_FILTER, gate=gate)
+
+    assert found.hits == ()
+
+
+@_BOTH_GATES
+async def test_a_near_sensitive_section_stays_closed_to_a_reader_without_access(
+    owner: int, gate: Gate
+) -> None:
+    await _document(owner, "Hoja canaria", [(_FILTER_BODY, 0.32)], level="sensitive")
+
+    found = await _search(owner, _CLEAN_THE_FILTER, gate=gate, levels=_NORMAL)
+
+    assert found.hits == ()
+
+
+@_BOTH_GATES
+async def test_the_last_voice_note_question_still_quotes_nothing_at_its_distance(
+    owner: int, gate: Gate
+) -> None:
+    await _document(owner, "Hoja clínica canaria", [(_PROGRESS_NOTE, 0.45)])
+
+    found = await _search(owner, _LAST_NOTE, gate=gate)
+
+    assert found.hits == ()
+
+
+@_BOTH_GATES
+@pytest.mark.parametrize("distance", [0.30, 0.32])
+async def test_the_accepted_limit_a_near_unrelated_story_is_quoted_on_one_word(
+    owner: int, gate: Gate, distance: float
+) -> None:
+    """The distances measured for this question: no line separates them from the relevant ones."""
+    (story,) = await _document(owner, "Cuento canario", [(_CAKE_STORY, distance)])
+
+    found = await _search(owner, _WHO_WAS_INVITED, gate=gate)
+
+    assert [hit.section.id for hit in found.hits] == [story]

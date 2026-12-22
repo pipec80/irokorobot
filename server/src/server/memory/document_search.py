@@ -10,11 +10,13 @@ source inside the query) → every candidate read through the delivery filter �
 the ones the KNN did not rank → the gate → RRF → at most three sections. The document gate has
 its own thresholds, calibrated on the document bench (D-13). When the question names no document,
 follows up on none and says no specific word, a candidate of the word index in the question's
-language (or with either language unknown) counts as a word hit for the gate only when it holds
-two of the question's content words (the words that frame it aside), or all of them when there are
-fewer (Plan 0094, F-5). A recording's section, cut to a sentence or two, is judged by these word
-rules with what was said around it, but it borrows the question's codes and names only when no
-candidate of its source says them all itself. Nothing here logs a text.
+language (or with either language unknown) whose meaning is not near (at
+``_ONE_WORD_MAX_DISTANCE`` or beyond, or with no distance) counts as a word hit for the gate only
+when it holds two of the question's content words (the words that frame it aside), or all of them
+when there are fewer (Plan 0094, F-5); under that distance, the word index finding it is enough.
+A recording's section, cut to a sentence or two, is judged by these word rules with what was said
+around it, but it borrows the question's codes and names only when no candidate of its source says
+them all itself. Nothing here logs a text.
 """
 
 from __future__ import annotations
@@ -91,8 +93,11 @@ DOCUMENT_MAX_RESULTS: Final = 3
 DOCUMENT_MAX_HITS_PER_PAGE: Final = 2
 _MAX_TERMS: Final = 8
 #: Content words a word hit must hold when the question names no document (all of them when it
-#: has fewer): one shared generic word never quotes a section (Plan 0094, F-5).
+#: has fewer) and the meaning is not near (Plan 0094, F-5).
 _WORD_HIT_MIN_HELD: Final = 2
+#: Under this distance one shared word is enough. granite-embedding:278m, 26 invented questions,
+#: 2026-12-22: 23 found (16 with two words); relevant 0.21-0.41, unrelated from 0.29 (they overlap).
+_ONE_WORD_MAX_DISTANCE: Final = 0.36
 #: Positions read on each side of a recording's section: two consecutive sections together pass
 #: ``AUDIO_SECTION_MAX_CHARS``, so no more than these fit within ``SECTION_MAX_CHARS``.
 _NEIGHBOUR_REACH: Final = 2 * SECTION_MAX_CHARS // AUDIO_SECTION_MAX_CHARS
@@ -181,11 +186,21 @@ def _another_language(section: DocumentSection, language: Language | None) -> bo
 
 
 def _by_words(
-    section: DocumentSection, counted: Sequence[frozenset[str]], language: Language | None
+    section: DocumentSection,
+    counted: Sequence[frozenset[str]],
+    language: Language | None,
+    distance: float | None,
 ) -> bool:
-    """Whether a section the word index found counts as a word hit for the gate."""
+    """Whether a section the word index found counts as a word hit for the gate.
+
+    It does when the section is written in another language, or its *distance* is known and
+    under ``_ONE_WORD_MAX_DISTANCE`` (one shared word is enough there), or it holds enough of the
+    *counted* words.
+    """
     # A question's words cannot be expected in a body written in another language.
     if _another_language(section, language):
+        return True
+    if distance is not None and distance < _ONE_WORD_MAX_DISTANCE:
         return True
     return _held_count(section, counted) >= min(_WORD_HIT_MIN_HELD, len(counted))
 
@@ -424,7 +439,8 @@ async def _gated(
     signals = {
         s.id: GateSignals(
             distance=distances.get(s.id),
-            by_words=s.id in words and _by_words(judged[s.id], counted, scope.language),
+            by_words=s.id in words
+            and _by_words(judged[s.id], counted, scope.language, distances.get(s.id)),
             covers_specific=_holds(s if s.source_id in named_alone else judged[s.id], cue.specific),
             has_specific=bool(cue.specific),
         )
