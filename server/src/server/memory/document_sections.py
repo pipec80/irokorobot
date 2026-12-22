@@ -219,7 +219,7 @@ def _spoken_bodies(block: str, max_chars: int) -> list[str]:
     cut only past *max_chars*, so an exception inside one sentence never leaves what it excepts.
     A body passes the short cap, up to *max_chars*, where the answer would read a warning with
     what follows it: once it holds a ``RUN_MARKERS`` word, to the end of the block; and for the
-    sentence after a short one that ends in «:» or holds a ``LEAD_MARKERS`` word.
+    sentence after one, of any length, that ends in «:» or holds a ``LEAD_MARKERS`` word.
     """
     sentences = _SENTENCE_END.split(" ".join(block.split()))
     short = min(max_chars, AUDIO_SECTION_MAX_CHARS)
@@ -234,9 +234,7 @@ def _spoken_bodies(block: str, max_chars: int) -> list[str]:
             bodies.append(piece)
             running = False
         running = running or holds_a_marker(piece, RUN_MARKERS)
-        leading = len(piece) <= AUDIO_SECTION_MAX_CHARS and (
-            piece.endswith(":") or holds_a_marker(piece, LEAD_MARKERS)
-        )
+        leading = piece.endswith(":") or holds_a_marker(piece, LEAD_MARKERS)
     return bodies
 
 

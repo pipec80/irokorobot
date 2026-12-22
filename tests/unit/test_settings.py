@@ -228,3 +228,14 @@ def test_a_vision_size_beyond_its_bound_is_rejected(
     monkeypatch.setenv(name, value)
     with pytest.raises(ValidationError):
         ServerSettings(_env_file=None)  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("value", ["inf", "3601", "1e12"])
+def test_the_document_backfill_budget_has_a_limit(
+    value: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Plan 0094 final review: an endless budget made every tick fail at its deadline."""
+    monkeypatch.setenv("DOCUMENT_BACKFILL_BUDGET_S", value)
+
+    with pytest.raises(ValidationError, match="document_backfill_budget_s"):
+        ServerSettings(_env_file=None)  # type: ignore[call-arg]  # pydantic-settings' own argument

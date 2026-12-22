@@ -44,3 +44,17 @@ def test_the_words_the_languages_share_do_not_decide() -> None:
 def test_the_detector_is_deterministic() -> None:
     text = "Empty the dust bin when it is full."
     assert {detect_language(text) for _ in range(5)} == {"en"}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Nota: control dos semanas",
+        "Nota: he comprado pan",
+        "Has olvidado mi cumpleaños",
+        "Nota: se da de alta",
+    ],
+)
+def test_a_short_spanish_line_is_not_taken_for_another_language(text: str) -> None:
+    """«he», «has», «da» and «dos» are common Spanish words: they are in no other list."""
+    assert detect_language(text) not in {"en", "pt"}

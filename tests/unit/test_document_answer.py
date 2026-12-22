@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import date
 import json
+import random
 import re
 
 import httpx
@@ -25,6 +26,7 @@ from server.cognition.response_plan import (
     recorded_exchange,
     spoken_log_text,
 )
+from server.memory import document_answer
 from server.memory.document_answer import (
     EXCEPTION_MAX_CHARS,
     MAX_ANSWER_CHARS,
@@ -1322,18 +1324,19 @@ async def test_documentacion_frames_the_question_and_is_not_its_content() -> Non
     assert "34 pines" in framed
 
 
-# A voice note as Whisper hears it: one paragraph, narrative sentences with «no» in them.
+# A voice note as Whisper hears it: one paragraph, narrative sentences with «no» in them. None of
+# them is right before the sentence asked about: a «no» sentence governs the one that follows it.
 _VOICE_NOTE = " ".join(
     (
         "Hola, te dejo este recado canario porque ayer por la tarde no alcancé a pasar por el "
         "taller del barrio y quedaron varias cosas pendientes que quiero contarte con calma.",
         "También quería avisarte que el vecino del canario amarillo no estaba en su casa cuando "
         "fui, así que dejé la caja de herramientas con la señora del almacén de la esquina.",
-        "Después estuve esperando el bus casi una hora y como no pasaba me volví caminando por "
-        "la avenida, pensando en todo lo que falta por ordenar en el patio antes del invierno "
+        "Después estuve esperando el bus casi una hora y me terminé volviendo caminando por la "
+        "avenida, pensando en todo lo que falta por ordenar en el patio antes del invierno "
         "canario.",
         "La jaula nueva llega el jueves por la mañana.",
-        "Si puedes, guarda las semillas en el frasco azul de la cocina y deja la ventana del "
+        "Si no llueve, guarda las semillas en el frasco azul de la cocina y deja la ventana del "
         "lavadero entreabierta para que circule el aire durante la tarde.",
         "Eso sería todo por ahora, un abrazo grande y conversamos con más tiempo el fin de "
         "semana, cuando estemos los dos en la casa del canario.",
@@ -1342,7 +1345,7 @@ _VOICE_NOTE = " ".join(
 
 
 async def test_a_voice_note_with_negations_is_read_not_pointed_to() -> None:
-    """Plan 0094 F-17: as one section, the note could only be pointed to, never read."""
+    """Plan 0094 F-17: a sentence that no other one governs is read from a short section."""
     assert 800 < len(_VOICE_NOTE) <= SECTION_MAX_CHARS
     sections = cut_sections(
         ExtractedText(format="audio", pages=(_VOICE_NOTE,)), max_chars=SECTION_MAX_CHARS
@@ -1350,7 +1353,31 @@ async def test_a_voice_note_with_negations_is_read_not_pointed_to() -> None:
 
     text = await _answer("¿Qué dice sobre la jaula?", *(s.body for s in sections))
 
+    assert len(sections) > 1
     assert text == f"Según {_TITLE}: La jaula nueva llega el jueves por la mañana."
+
+
+# A long sentence that forbids what follows it (the final review of Plan 0094).
+_LONG_WARNING = (
+    "La doctora dijo que mientras siga con el tratamiento nuevo de la mañana y con las pastillas "
+    "azules que le dio la semana pasada no hay que darle a la abuela ninguna de las cosas que "
+    "siguen. Darle el jarabe canario cada ocho horas. Después puede tomar agua."
+)
+
+
+async def test_a_long_warning_of_a_voice_note_stays_with_what_it_forbids() -> None:
+    assert _LONG_WARNING.index("siguen.") > document_answer._LEAD_IN_MAX_CHARS
+    sections = cut_sections(
+        ExtractedText(format="audio", pages=(_LONG_WARNING,)), max_chars=SECTION_MAX_CHARS
+    )
+
+    text = await _answer(
+        "Según mis documentos, ¿cada cuántas horas el jarabe canario?",
+        *(s.body for s in sections),
+    )
+
+    assert "Darle el jarabe canario" not in text or "no hay que darle" in text
+    assert _TITLE in text
 
 
 # Two notes of the review of Plan 0094 Task 5: a warning and what it governs, over 160 together.
@@ -1384,3 +1411,51 @@ async def test_a_voice_note_is_never_read_without_the_warning_that_governs_it(
 
     assert quoted in text
     assert warning in text
+
+
+# Sentences a random transcript is made of: plain ones, each kind of marker, long ones, a colon.
+_FILLER = "y eso lo conversamos con calma en el patio de la casa canaria " * 3
+_SPOKEN = (
+    "El canario canta en el patio.",
+    "La jaula queda junto a la ventana!",
+    "No lo hagas de noche.",
+    f"La doctora dijo que no conviene, {_FILLER}por ahora.",
+    "Nunca mezcles esas dos cosas.",
+    f"Advertencia del técnico, {_FILLER}según dijo.",
+    "Se puede usar, salvo en invierno.",
+    "Todo sirve excepto la tapa?",
+    "Haz lo siguiente: abrir la llave.",
+    "Esto va primero:",
+    "Bueno...",
+    "Abre la puerta del fondo",
+    f"Después {_FILLER}y nada más.",
+)
+
+
+@pytest.mark.parametrize("seed", range(300))
+def test_no_sentence_of_a_recording_loses_what_governs_it(seed: int) -> None:
+    """Cut, every sentence keeps the sentence ``_governing`` finds for it in the uncut text."""
+    rng = random.Random(seed)  # noqa: S311 - a reproducible canary, not a secret
+    spoken: list[str] = []
+    while len(spoken) < rng.randint(2, 14):
+        sentence = rng.choice(_SPOKEN)
+        if len(" ".join([*spoken, sentence])) > SECTION_MAX_CHARS:
+            break
+        spoken.append(sentence)
+    note = "".join(f"{sentence}{rng.choice((' ', chr(10)))}" for sentence in spoken).strip()
+    uncut = document_answer._units(" ".join(note.split()))
+
+    sections = cut_sections(
+        ExtractedText(format="audio", pages=(note,)), max_chars=SECTION_MAX_CHARS
+    )
+
+    cut = [document_answer._units(s.body) for s in sections]
+    assert [u.text for units in cut for u in units] == [u.text for u in uncut]
+    section_of = [number for number, units in enumerate(cut) for _ in units]
+    lost = [
+        (uncut[lead].text, uncut[index].text)
+        for index in range(len(uncut))
+        if (lead := document_answer._governing(uncut, index)) is not None
+        and section_of[lead] != section_of[index]
+    ]
+    assert lost == []
