@@ -15,7 +15,7 @@ from server.vision import ocr_reader
 if TYPE_CHECKING:
     from pathlib import Path
 
-pytestmark = pytest.mark.slow
+pytestmark = [pytest.mark.slow, pytest.mark.process]
 
 _LINES = ("BOLETA QQLUZQQ", "TOTAL A PAGAR 12345")
 # Measured with the default RapidOCR models (2026-12-01) on the card below: 0.994 sharp, 0.563

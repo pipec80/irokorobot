@@ -426,16 +426,14 @@ The P0-S audit is authoritative for immediate pre-controller work:
   analysis, and CodeQL checks. It adds a closed internal tool seam only;
   public identity/consent, broader family queries, prompts/LLM retrieval, and
   P1 remain deliberately unimplemented.
-- **Testing debt (Plan 0094 Task 7, open).** Tests that hold a real child process
-  to a wall-clock limit can fail when the suite runs in parallel. In three runs of
-  the CI selection with `-n auto` (8 workers, Windows laptop, 2026-12-22) one, five
-  and four tests failed, different ones each time, all in
-  `tests/integration/test_document_range.py` and `test_document_queue.py`: the
-  child had not started, or had not read, inside its limit. The order is not the
-  cause: both files pass whole and one by one, and GitHub runs the suite without
-  parallel workers. To check a failure:
-  `uv run --no-sync pytest -n0 tests/integration/test_document_range.py tests/integration/test_document_queue.py`
-  (155 passed). No shared fixture is involved, so nothing was changed.
+- **Tests with a real child process run apart (Plan 0094 Task 7, closed 2026-12-22).**
+  Tests that hold a real child process to a wall-clock limit failed when the suite
+  ran in parallel: 1, 5, 4 and 10 failures in four runs with `-n auto` (8 workers,
+  Windows laptop), different ones each time, because the child had not started or
+  read inside its limit. The order was not the cause: the same files passed whole
+  without parallel workers, as GitHub runs them. They carry the marker `process`,
+  and `just test` runs them in a second pass with `-n0`; no test was removed and no
+  limit was changed.
 
 See [P0-S hardening audit](../history/audits/p0-s-hardening-audit.md) for evidence and
 [plans](../plans/README.md) for execution status.

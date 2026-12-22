@@ -30,7 +30,7 @@ from server.settings import settings
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.process]
 
 _FIXTURES = Path(__file__).parents[1] / "fixtures" / "documents"
 _REFUSED_READING = "No pude leer ese archivo."

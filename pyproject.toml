@@ -399,6 +399,7 @@ markers = [
     "api: capa ASGI/FastAPI (TestClient o app.openapi()), sin red externa real",
     "integration: varios componentes juntos contra recursos locales y deterministas (DB SQLite temporal) — nunca hardware real ni red externa",
     "slow: carga o inferencia de un modelo real local (Whisper, Piper); se salta si el modelo no está descargado",
+    "process: abre un proceso hijo real con un límite de tiempo; `just test` los corre aparte y sin paralelo (Plan 0094), porque ocho workers a la vez le quitan ese tiempo",
     "hardware: requiere hardware físico real (cámara, micrófono) no disponible en CI",
     "eval: evaluación de calidad de modelo (no de corrección) contra casos dorados; reservado, aún sin tests",
 ]
