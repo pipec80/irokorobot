@@ -26,7 +26,9 @@ from server.cognition.spoken_dates import day_month_label
 from server.text_keys import normalize_spanish
 
 __all__ = [
+    "COUNT_ONLY_FRAMING_WORDS",
     "DOCUMENT_TYPES",
+    "FRAMING_WORDS",
     "NUMBER_WORDS",
     "DocumentCue",
     "NamedDate",
@@ -56,6 +58,20 @@ DOCUMENT_TYPES: Final = (
     "epicrisis",
 )
 _TYPES: Final = "|".join(DOCUMENT_TYPES)
+#: Words of a question that only frame it, folded: they say nothing about what it asks. The
+#: answer's scoring and the search's word-hit count both leave them out.
+FRAMING_WORDS: Final = frozenset(
+    {"dice", "dicen", "segun", "documento", "documentos", "documentacion", "papeles"}
+)
+#: Left out of the word-hit count alone (Plan 0094, F-5), since the answer scores with them:
+#: asking and command words, the other forms of «decir», and the English function words.
+COUNT_ONLY_FRAMING_WORDS: Final = frozenset(
+    {
+        "cuanto", "cuanta", "cuantos", "cuantas", "busca", "buscar", "buscame", "dura", "duran",
+        "dime", "diga", "digan", "dijo", "dijeron", "decia", "decian", "decir",
+        "the", "of", "a", "an", "in", "on", "to", "is", "and",
+    }
+)  # fmt: skip
 _COLLECTION: Final = r"(?:mis? (?:documentos?|documentacion)|mis papeles)"
 _ALL_SOURCES: Final = (
     re.compile(rf"(?:^| )segun {_COLLECTION} (?P<query>.+)$"),

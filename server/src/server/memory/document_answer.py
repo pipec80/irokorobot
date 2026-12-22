@@ -28,7 +28,7 @@ import re
 from typing import TYPE_CHECKING, Final
 import unicodedata
 
-from server.cognition.document_cues import NUMBER_WORDS
+from server.cognition.document_cues import FRAMING_WORDS, NUMBER_WORDS
 from server.cognition.recall_cues import content_words
 from server.cognition.response_plan import (
     DOCUMENT_ACCORDING_TO,
@@ -159,10 +159,6 @@ _NEXT_TO_TARGET: Final = re.compile(
 )
 #: The document's name when its own title gives an order or holds a code.
 _UNNAMED: Final = "tu documento"
-# Words of a question that say nothing about what it asks.
-_FRAMING: Final = frozenset(
-    {"dice", "dicen", "segun", "documento", "documentos", "documentacion", "papeles"}
-)
 _MIN_PLURAL: Final = 4
 # «reposa» finds «reposo» and «reposar»: long words also match by their first five letters.
 _STEM: Final = 5
@@ -616,7 +612,7 @@ async def word_document(client: httpx.AsyncClient, question: str, search: Docume
         return NOT_IN_DOCUMENTS
     title_words = set(content_words(normalize_spanish(first.title)))
     asked = frozenset(content_words(normalize_spanish(question)))
-    words = asked - title_words - _FRAMING - search.picked
+    words = asked - title_words - FRAMING_WORDS - search.picked
     return _compose(title, found, words, detect_language(question), search.alike)
 
 

@@ -8,7 +8,11 @@ hold them are the scope, and a cue that names none
 runs (ADR 0040 decision 1): the two rankings (FTS5 and the KNN, both filtered by owner, level and
 source inside the query) → every candidate read through the delivery filter → the distance of
 the ones the KNN did not rank → the gate → RRF → at most three sections. The document gate has
-its own thresholds, calibrated on the document bench (D-13). Nothing here logs a text.
+its own thresholds, calibrated on the document bench (D-13). When the question names no document
+and follows up on none, a candidate of the word index in the question's language (or with either
+language unknown) counts as a word hit for the gate only when it holds two of the question's
+content words (the words that frame it aside), or all of them when there are fewer (Plan 0094,
+F-5). Nothing here logs a text.
 """
 
 from __future__ import annotations
@@ -18,7 +22,12 @@ from dataclasses import dataclass
 import logging
 from typing import TYPE_CHECKING, Final
 
-from server.cognition.document_cues import DOCUMENT_TYPES, number_tokens
+from server.cognition.document_cues import (
+    COUNT_ONLY_FRAMING_WORDS,
+    DOCUMENT_TYPES,
+    FRAMING_WORDS,
+    number_tokens,
+)
 from server.cognition.recall_cues import content_words
 from server.llm_transport import ollama_embed
 from server.memory.document_language import Language, detect_language
@@ -76,6 +85,9 @@ DOCUMENT_MAX_RESULTS: Final = 3
 #: Hits of one page at most (ADR 0043 decision 5): a page never fills the answer on its own.
 DOCUMENT_MAX_HITS_PER_PAGE: Final = 2
 _MAX_TERMS: Final = 8
+#: Content words a word hit must hold when the question names no document (all of them when it
+#: has fewer): one shared generic word never quotes a section (Plan 0094, F-5).
+_WORD_HIT_MIN_HELD: Final = 2
 
 
 @dataclass(frozen=True)
@@ -101,27 +113,58 @@ class _Scope:
     language: Language | None = None
 
 
-def _holds(section: DocumentSection, words: frozenset[str]) -> bool:
-    """Whether the section holds every specific word, as written or as its folded key.
+def _held_count(section: DocumentSection, words: Sequence[frozenset[str]]) -> int:
+    """How many of *words* the section holds; a word is the set of its spellings, any one counts.
 
-    «500 mg» in the question then reaches a section that says «500mg», and the other way round.
-    A word folds to a key of one or more words («500mg» to «500 mg»); a key of several words
-    must stand together in the folded text, so «250 mg … 500 ml» does not hold «500mg».
+    A spelling is held as written or as its folded key, so «500 mg» in the question reaches a
+    section that says «500mg», and the other way round. A spelling folds to a key of one or more
+    words («500mg» to «500 mg»); a key of several words must stand together in the folded text,
+    so «250 mg … 500 ml» does not hold «500mg».
 
     A word that the document's title holds is held too (ADR 0043 decision 5: «el audio de
     WhatsApp del taller» names a title, not a sentence): the title or the body satisfies a word,
-    so a name in one title never hides the document whose body holds it, and a word that no
-    title and no body holds still excludes the section (a wrong document finds nothing).
+    so a name in one title never hides the document whose body holds it.
     """
     text = f"{section.heading} {section.body}"
     folded = fold_lexical(text)
     tokens = normalize_spanish(folded).split()
-    return all(
-        covers(section.title, frozenset([word]))
-        or covers(text, frozenset([word]))
-        or _key_stands(tokens, folded, word)
-        for word in words
+    return sum(
+        any(
+            covers(section.title, frozenset([spelling]))
+            or covers(text, frozenset([spelling]))
+            or _key_stands(tokens, folded, spelling)
+            for spelling in spellings
+        )
+        for spellings in words
     )
+
+
+def _holds(section: DocumentSection, words: frozenset[str]) -> bool:
+    """Whether the section holds every one of *words* (``_held_count``'s rule), so that a word
+    no title and no body holds excludes the section (a wrong document finds nothing)."""
+    return _held_count(section, [frozenset([word]) for word in words]) == len(words)
+
+
+def _counted_words(cue: DocumentCue) -> list[frozenset[str]]:
+    """The words a word hit is counted on, each with its spellings.
+
+    The content words of the folded question, the ones that only frame it aside; a unit word
+    also counts as its short key («minutos» in «10 min»). None when the cue names a document or
+    follows up on one: that document already scopes the search, so one shared word stays enough.
+    """
+    if cue.named or cue.followup:
+        return []
+    framing = FRAMING_WORDS | COUNT_ONLY_FRAMING_WORDS
+    return [
+        frozenset([word, *unit_keys(word)])
+        for word in content_words(fold_lexical(cue.query))
+        if word not in framing
+    ]
+
+
+def _another_language(section: DocumentSection, language: Language | None) -> bool:
+    """Whether the section and the question are both of a known language, and not the same."""
+    return None not in (section.language, language) and section.language != language
 
 
 def _key_stands(tokens: list[str], folded: str, word: str) -> bool:
@@ -306,10 +349,14 @@ async def _gated(
     if side is not None and unmeasured:
         distances |= await section_distances_of(unmeasured, side[0], owner_entity_id=scope.owner)
     words = set(lexical)
+    counted = _counted_words(cue)
+    needed = min(_WORD_HIT_MIN_HELD, len(counted))
     signals = {
         s.id: GateSignals(
             distance=distances.get(s.id),
-            by_words=s.id in words,
+            # A question's words cannot be expected in a body written in another language.
+            by_words=s.id in words
+            and (_another_language(s, scope.language) or _held_count(s, counted) >= needed),
             covers_specific=_holds(s, cue.specific),
             has_specific=bool(cue.specific),
         )

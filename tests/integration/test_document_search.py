@@ -20,7 +20,7 @@ from server.memory.declarative import upsert_entity
 from server.memory.document_answer import word_document
 from server.memory.document_search import outline_document, search_documents
 from server.memory.document_store import DocumentLevel, NewSection, NewSource
-from server.memory.retrieval import gate_near_or_named
+from server.memory.retrieval import Gate, gate_near_or_named
 from server.settings import settings
 
 from server import db
@@ -127,6 +127,8 @@ async def _search(
     up: bool = True,
     title_step: bool = True,
     client: Callable[[bool], httpx.AsyncClient] = _client,
+    gate: Gate = _GATE,
+    only_source: int | None = None,
 ) -> document_store.DocumentSearch:
     async with client(up) as http:
         return await search_documents(
@@ -135,8 +137,9 @@ async def _search(
             levels=levels,
             client=http,
             now=_NOW,
-            gate=_GATE,
+            gate=gate,
             title_step=title_step,
+            only_source=only_source,
         )
 
 
@@ -821,3 +824,142 @@ async def test_the_outline_picks_by_number_or_by_date(owner: int) -> None:
     assert by_number.title == by_date.title == "Informe canario 2"
     assert none.scope_found
     assert none.entries == ()
+
+
+# --- a word hit must hold two of the question's content words (Plan 0094 Task 4, F-5) -----------
+
+_BOTH_GATES = pytest.mark.parametrize(
+    "gate",
+    [_GATE, gate_near_or_named(vector=0.22, words=0.61)],
+    ids=["bench_gate", "production_gate"],
+)
+_LAST_NOTE = "Según mis documentos, ¿cuál es la última nota de voz?"
+_WHO_WAS_INVITED = "Según mis documentos, ¿quién fue el invitado del cumpleaños?"
+_PROGRESS_NOTE = "Nota de evolución: paciente estable, control en dos semanas"
+_CAKE_STORY = "En el cumpleaños hubo pastel de chocolate"
+_INVITED_STORY = "El invitado del cumpleaños fue el tío canario"
+
+
+@_BOTH_GATES
+async def test_a_type_word_alone_does_not_quote_an_unrelated_section(
+    owner: int, gate: Gate
+) -> None:
+    await _document(owner, "Hoja clínica canaria", [(_PROGRESS_NOTE, 0.38)])
+
+    found = await _search(owner, _LAST_NOTE, gate=gate)
+
+    assert found.hits == ()
+
+
+@_BOTH_GATES
+async def test_one_shared_word_does_not_quote_an_unrelated_story(owner: int, gate: Gate) -> None:
+    await _document(owner, "Cuento canario", [(_CAKE_STORY, 0.38)])
+
+    found = await _search(owner, _WHO_WAS_INVITED, gate=gate)
+
+    assert found.hits == ()
+
+
+@_BOTH_GATES
+async def test_a_section_holding_every_content_word_still_passes(owner: int, gate: Gate) -> None:
+    (story,) = await _document(owner, "Cuento canario", [(_INVITED_STORY, 0.38)])
+
+    found = await _search(owner, _WHO_WAS_INVITED, gate=gate)
+
+    assert [hit.section.id for hit in found.hits] == [story]
+
+
+@_BOTH_GATES
+async def test_a_word_hit_holding_two_content_words_still_passes(owner: int, gate: Gate) -> None:
+    """No recall loss: «tiene» is in no body, the other words of the question are."""
+    (pins,) = await _document(
+        owner, "Manual de la placa canaria", [("Los pines GPIO se conectan al sensor", 0.38)]
+    )
+
+    found = await _search(
+        owner, "Según mis documentos, ¿cuántos pines GPIO tiene la placa?", gate=gate
+    )
+
+    assert [hit.section.id for hit in found.hits] == [pins]
+
+
+@_BOTH_GATES
+@pytest.mark.parametrize(
+    "title, body, message",
+    [
+        ("Hoja clínica canaria", _PROGRESS_NOTE, _LAST_NOTE),
+        ("Cuento canario", _CAKE_STORY, _WHO_WAS_INVITED),
+        ("Cuento canario", _INVITED_STORY, _WHO_WAS_INVITED),
+    ],
+)
+async def test_without_vectors_a_question_with_no_specific_words_finds_nothing(
+    owner: int, gate: Gate, title: str, body: str, message: str
+) -> None:
+    """ADR 0040: with no distance, a word hit counts only for a named thing."""
+    await _document(owner, title, [(body, None)])
+
+    found = await _search(owner, message, up=False, gate=gate)
+
+    assert found.hits == ()
+
+
+@_BOTH_GATES
+@pytest.mark.parametrize(
+    "message, body",
+    [
+        ("Según mis documentos, busca el zzfiltro", "El zzfiltro se lava con agua"),
+        ("Según mis documentos, ¿cuánto dura la garantía?", "La garantía es de dos años"),
+    ],
+)
+async def test_a_framing_word_is_not_counted_against_a_word_hit(
+    owner: int, gate: Gate, message: str, body: str
+) -> None:
+    (section,) = await _document(owner, "Hoja canaria", [(body, 0.38)])
+
+    found = await _search(owner, message, gate=gate)
+
+    assert [hit.section.id for hit in found.hits] == [section]
+
+
+@_BOTH_GATES
+async def test_a_named_document_keeps_its_word_hit_on_one_shared_word(
+    owner: int, gate: Gate
+) -> None:
+    (drum,) = await _document(owner, "Manual de la lavadora", [("El tambor es de acero", 0.38)])
+
+    found = await _search(
+        owner, "¿Qué dice el manual de la lavadora sobre el color del tambor?", gate=gate
+    )
+
+    assert [hit.section.id for hit in found.hits] == [drum]
+
+
+@_BOTH_GATES
+async def test_a_follow_up_keeps_its_word_hit_on_one_shared_word(owner: int, gate: Gate) -> None:
+    """A follow-up reads one known document, so it counts as a named one."""
+    (section,) = await _document(owner, "Manual canario", [("La garantía dura dos años", 0.38)])
+    cursor = await db.get_conn().execute(
+        "SELECT source_id FROM document_sections WHERE id = ?", (section,)
+    )
+    (row,) = await cursor.fetchall()
+    await cursor.close()
+
+    found = await _search(
+        owner,
+        "¿Y qué dice ahí sobre la garantía del motor?",
+        gate=gate,
+        only_source=int(row[0]),
+    )
+
+    assert [hit.section.id for hit in found.hits] == [section]
+
+
+@_BOTH_GATES
+async def test_a_section_in_another_language_keeps_its_word_hit_on_one_shared_word(
+    owner: int, gate: Gate
+) -> None:
+    (section,) = await _document(owner, "Placa canaria", [("Wire the GPIO header first", 0.38)])
+
+    found = await _search(owner, "Según mis documentos, ¿cómo conecto el GPIO?", gate=gate)
+
+    assert [hit.section.id for hit in found.hits] == [section]
