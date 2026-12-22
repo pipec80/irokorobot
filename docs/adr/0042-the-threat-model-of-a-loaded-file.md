@@ -113,11 +113,21 @@ hide, reset, …), as do `/AA`, embedded or attached files, rich media, signatur
 `/Next` chain is checked to its end. A link target is never followed, opened, downloaded or
 stored. A refused file is processed again by dropping it again.
 
-Where the check looks: every page's annotations and additional actions; the catalog's open
-action, additional actions and permissions; the name trees of scripts and embedded files; and
-the form's XFA entry and the signature fields at the top of its field list. Actions of bookmarks
-(`/Outlines`) and of form fields that are not page annotations are not inspected, as before; the
-reader never runs them.
+Where the check looks: every page's additional actions and `/AF` (associated files); every page
+annotation's two action slots (`/A` and `/PA`), destination (`/Dest`), additional actions and
+`/AF`; the catalog's open action, additional actions and permissions; the name trees of scripts
+and embedded files; and the form's XFA entry and the signature fields at the top of its field
+list. A destination is checked too, in `/OpenAction`, in `/Dest` and in the `/D` of a `/GoTo`: a
+dictionary, an empty array, or an array holding an array or an action refuses. Actions of
+bookmarks (`/Outlines`) and of form fields that are not page annotations are not inspected, as
+before; the reader never runs them.
+
+A form button with a named, hide or reset action was accepted before Plan 0094 and now refuses,
+as P-1 says.
+
+Known limit: pypdf reads a damaged file leniently. It keeps the first of two duplicate keys, and
+a partial dictionary after a parse error. So an action written in damaged syntax can go unseen.
+The reader never runs an action, so nothing executes.
 
 ### Deviations in execution (Plan 0091, 2026-11-30)
 

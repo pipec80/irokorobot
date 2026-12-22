@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final, cast
 
-from pypdf.generic import ArrayObject, DictionaryObject
+from pypdf.generic import ArrayObject, DictionaryObject, NameObject
 
 if TYPE_CHECKING:
     from pypdf import PageObject, PdfReader
@@ -42,11 +42,29 @@ def _signed_form(catalog: DictionaryObject) -> bool:
     return any(field.get_object().get("/FT") == "/Sig" for field in form.get("/Fields", []))
 
 
+def _not_plain_destination(destination: PdfObject) -> bool:
+    """Whether a resolved destination could be anything but a place in the file.
+
+    A dictionary, an empty array, and an array holding an array or an action (a dictionary with
+    ``/S``; a page has none) are not plain. A name or a string names a destination and passes.
+    """
+    if isinstance(destination, DictionaryObject):
+        return True
+    if not isinstance(destination, ArrayObject):
+        return False
+    parts = [part.get_object() for part in destination]
+    return not parts or any(
+        isinstance(part, ArrayObject) or (isinstance(part, DictionaryObject) and "/S" in part)
+        for part in parts
+    )
+
+
 def _refused_action(action: PdfObject, allowed: frozenset[str]) -> bool:
     """Whether *action*, or any action its ``/Next`` chain reaches, is not of an *allowed* type.
 
-    Fails closed: what is not an action dictionary, one with no ``/S``, and one reached twice (a
-    cycle) are refused. The chain is walked with a stack, so its length cannot overflow.
+    Fails closed: what is not an action dictionary, one whose ``/S`` is not a name, one reached
+    twice (a cycle) and a go-to whose ``/D`` is not a plain destination are refused. The walk is
+    iterative; pypdf itself may drop the tail of a very deep nested chain while parsing.
     """
     pending: list[PdfObject] = [action]
     seen: set[int] = set()
@@ -55,7 +73,11 @@ def _refused_action(action: PdfObject, allowed: frozenset[str]) -> bool:
         if not isinstance(current, DictionaryObject) or id(current) in seen:
             return True
         seen.add(id(current))
-        if "/S" not in current or str(current["/S"]) not in allowed:
+        if "/S" not in current or not isinstance(kind := current["/S"], NameObject):
+            return True
+        if kind not in allowed:
+            return True
+        if kind == "/GoTo" and "/D" in current and _not_plain_destination(current["/D"]):
             return True
         if "/Next" in current:
             following = current["/Next"]
@@ -68,24 +90,28 @@ def _refused_open_action(catalog: DictionaryObject) -> bool:
         return False
     action = catalog["/OpenAction"]
     # An array is a destination: where the file opens, not something it does.
-    return not isinstance(action, ArrayObject) and _refused_action(action, _GOTO_ONLY)
+    if isinstance(action, ArrayObject):
+        return _not_plain_destination(action)
+    return _refused_action(action, _GOTO_ONLY)
 
 
 def _active_annotation(annotation: DictionaryObject) -> bool:
     subtype = annotation.get("/Subtype")
-    if subtype in _ANNOTATIONS or "/AA" in annotation:
+    if subtype in _ANNOTATIONS or "/AA" in annotation or "/AF" in annotation:
         return True
     if annotation.get("/FT") == "/Sig":
         return True
-    if "/A" not in annotation:
-        return False
-    return _refused_action(
-        annotation["/A"], _ALLOWED_LINK_ACTIONS if subtype == "/Link" else _GOTO_ONLY
+    # Whatever the subtype says: only a link has a /Dest, and an indirect one still is checked.
+    if "/Dest" in annotation and _not_plain_destination(annotation["/Dest"]):
+        return True
+    allowed = _ALLOWED_LINK_ACTIONS if subtype == "/Link" else _GOTO_ONLY
+    return any(
+        _refused_action(annotation[slot], allowed) for slot in ("/A", "/PA") if slot in annotation
     )
 
 
 def _active_page(page: PageObject) -> bool:
-    if "/AA" in page:
+    if "/AA" in page or "/AF" in page:
         return True
     return any(_active_annotation(a.get_object()) for a in page.get("/Annots", []) or [])
 
