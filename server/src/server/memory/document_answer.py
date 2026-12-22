@@ -62,12 +62,13 @@ from server.memory.document_sections import (
     PATH_JOIN,
     RUN_MARKERS,
     holds_a_marker,
+    limits_the_previous,
 )
 from server.memory.document_titles import spanish_date
 from server.text_keys import normalize_spanish
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
     import httpx
 
@@ -87,6 +88,7 @@ __all__ = [
     "body_sentences",
     "cap_answer",
     "gives_an_order",
+    "holds_a_limit",
     "word_document",
     "word_listing",
     "word_outline",
@@ -247,13 +249,44 @@ def _units(body: str) -> list[_Unit]:
     return units
 
 
+def _limit_span(units: Sequence[_Unit], index: int) -> range:
+    """The sentences read as one with ``units[index]`` because one limits the one before it
+    («Dale dos al día. Salvo si tiene fiebre.»): back to the sentence limited, forward through
+    every limit, across blank lines too."""
+    first = last = index
+    while first and limits_the_previous(units[first].text):
+        first -= 1
+    while last + 1 < len(units) and limits_the_previous(units[last + 1].text):
+        last += 1
+    return range(first, last + 1)
+
+
 def body_sentences(body: str) -> list[str]:
     """The body's sentences that may be read aloud: no order, no code, not empty.
 
     A heading line comes back with a full stop (it is a sentence of its own to the paper's
-    answer). Also used by the paper's answer (Plan 0090).
+    answer). A sentence and those that limit it come back as one, and not at all when one of
+    them, or the whole, cannot be read aloud. Also used by the paper's answer (Plan 0090).
     """
-    return [f"{u.text}." if u.heading else u.text for u in _units(body) if u.kept]
+    units = _units(body)
+    sentences: list[str] = []
+    index = 0
+    while index < len(units):
+        span = _limit_span(units, index)
+        index = span.stop
+        parts = [f"{u.text}." if u.heading else u.text for u in units[span.start : span.stop]]
+        whole = " ".join(parts)
+        if all(units[i].kept for i in span) and not (
+            len(parts) > 1
+            and (flags_secret(whole) or gives_an_order(whole) or flags_secret_joined(parts))
+        ):
+            sentences.append(whole)
+    return sentences
+
+
+def holds_a_limit(text: str) -> bool:
+    """Whether a sentence of *text* after its first limits the one before it."""
+    return any(limits_the_previous(s) for s in _SENTENCE_END.split(text)[1:])
 
 
 def _variants(word: str) -> set[str]:
@@ -347,22 +380,43 @@ def _fits_as_lead_in(unit: _Unit) -> bool:
     return len(unit.text) <= _LEAD_IN_MAX_CHARS
 
 
+def _anchored(units: Sequence[_Unit], index: int) -> Iterator[tuple[int, int]]:
+    """``(sentence, start of what governs it)``, for the pick and for the sentence it limits."""
+    for anchor in dict.fromkeys((_limit_span(units, index).start, index)):
+        if (lead := _governing(units, anchor)) is not None:
+            yield anchor, lead
+
+
 def _too_long_lead_in(found: Sequence[_Found], picks: Sequence[_Pick]) -> _Unit | None:
-    """The sentence just before a pick that governs it but is too long to quote with it."""
+    """The sentence just before a pick that governs it but is too long to quote with it (one
+    already read because the pick limits it is not left out)."""
     for si, ui in picks:
         units = found[si].units
-        lead = _governing(units, ui)
-        if lead is not None and not _is_a_run(ui, lead) and not _fits_as_lead_in(units[lead]):
-            return units[lead]
+        first = _limit_span(units, ui).start
+        for anchor, lead in _anchored(units, ui):
+            if lead < first and not _is_a_run(anchor, lead) and not _fits_as_lead_in(units[lead]):
+                return units[lead]
     return None
 
 
 def _holds_a_run(found: Sequence[_Found], picks: Sequence[_Pick]) -> bool:
     """Whether a pick is quoted with the whole run of sentences back to a governing one."""
     return any(
-        (lead := _governing(found[si].units, ui)) is not None and _is_a_run(ui, lead)
+        _is_a_run(anchor, lead)
         for si, ui in picks
+        for anchor, lead in _anchored(found[si].units, ui)
     )
+
+
+def _holds_a_limit(found: Sequence[_Found], picks: Sequence[_Pick]) -> bool:
+    """Whether a pick is quoted with a sentence that limits it, or that it limits."""
+    return any(len(_limit_span(found[si].units, ui)) > 1 for si, ui in picks)
+
+
+def _readable(found: Sequence[_Found], pick: _Pick) -> bool:
+    """Whether every sentence the pick's limits tie it to may be read aloud."""
+    units = found[pick[0]].units
+    return all(units[i].kept for i in _limit_span(units, pick[1]))
 
 
 def _join(units: Sequence[_Unit]) -> str:
@@ -392,16 +446,16 @@ type _Pick = tuple[int, int]  # (index of the found section, index of the senten
 
 
 def _group(found: Sequence[_Found], picks: Sequence[_Pick]) -> list[tuple[int, list[_Unit]]]:
-    """The picked sentences with their lead-ins, per section in reading order; the first
-    pick's section comes first."""
+    """The picked sentences with their lead-ins and limits, per section in reading order; the
+    first pick's section comes first."""
     wanted: dict[int, set[int]] = {}
     for si, ui in picks:
         indexes = wanted.setdefault(si, set())
-        indexes.add(ui)
         units = found[si].units
-        lead = _governing(units, ui)
-        if lead is not None and (_is_a_run(ui, lead) or _fits_as_lead_in(units[lead])):
-            indexes.update(range(lead, ui))
+        indexes.update(_limit_span(units, ui))
+        for anchor, lead in _anchored(units, ui):
+            if _is_a_run(anchor, lead) or _fits_as_lead_in(units[lead]):
+                indexes.update(range(lead, anchor))
     order = [picks[0][0], *(si for si in wanted if si != picks[0][0])]
     return [(si, [found[si].units[i] for i in sorted(wanted[si])]) for si in order]
 
@@ -468,7 +522,9 @@ def _best_picks(
     best = tied[:_MAX_SENTENCES]
     picked = [best[0]]
     for extra in best[1:]:
-        if len(_render(found, _group(found, [*picked, extra]))) <= MAX_ANSWER_CHARS:
+        if _readable(found, extra) and (
+            len(_render(found, _group(found, [*picked, extra]))) <= MAX_ANSWER_CHARS
+        ):
             picked.append(extra)
     return picked
 
@@ -557,18 +613,24 @@ def _compose(
     picks = _best_picks(found, words, wanted)
     if not picks:
         return DOCUMENT_NO_SENTENCE.format(title=title)
+    readable = all(_readable(found, pick) for pick in picks)
     groups = _group(found, picks)
-    if not _quotable(found, groups):
+    if readable and not _quotable(found, groups):
         return NOT_IN_DOCUMENTS  # fail closed: no smaller quote (a value without its label)
     sections = [found[si].section for si, _ in groups]
-    if (long_lead := _too_long_lead_in(found, picks)) is not None:
-        return _too_long(title, sections, long_lead.text, alike=alike)
+    limited = _holds_a_limit(found, picks)
+    long_lead = _too_long_lead_in(found, picks)
+    if not readable or long_lead is not None:
+        # An exception that cannot be read aloud leaves nothing quoted, not the sentence alone.
+        source = "" if long_lead is None else long_lead.text
+        return _too_long(title, sections, source, guarded=limited, alike=alike)
     quoted = _render(found, groups)
     if len(quoted) > MAX_ANSWER_CHARS:
         # An exception or a negation is never cut: whole up to the limit, else the answer
         # points to the page. Decided on the string the cap would cut. A run from a governing
-        # sentence through the pick is always read whole, for the cap would cut the pick away.
-        if _holds_a_run(found, picks):
+        # sentence through the pick is always read whole, for the cap would cut the pick away;
+        # so is a sentence with the one that limits it.
+        if limited or _holds_a_run(found, picks):
             if len(quoted) > EXCEPTION_MAX_CHARS:
                 return _too_long(title, sections, quoted, guarded=True, alike=alike)
         elif not _cut_hides_caution(quoted):

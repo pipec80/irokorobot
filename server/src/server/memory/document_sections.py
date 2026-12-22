@@ -121,6 +121,39 @@ RUN_MARKERS: Final = (
 )
 
 
+#: Folded phrases that open a sentence limiting the one before it («Salvo si tiene fiebre.»):
+#: that exception is never left out of what is read (Plan 0094). A sentence that only starts like
+#: one («Siempre que llueve, el patio se inunda.») is read along too, which does no harm.
+TRAILING_OPENERS: Final = (
+    "salvo",
+    "excepto",
+    "a menos que",
+    "a no ser que",
+    "con excepcion de",
+    "con excepcion del",
+    "menos si",
+    "menos cuando",
+    "pero no",
+    "pero nunca",
+    "pero solo",
+    "no si",
+    "no cuando",
+    "solo si",
+    "solo cuando",
+    "siempre que",
+    "siempre y cuando",
+    "unless",
+    "except",
+)
+# An opener may come after «y», «eso sí» or «ojo».
+_OPENING: Final = re.compile(rf"(?:(?:y|eso si|ojo) )*(?:{'|'.join(TRAILING_OPENERS)}) ")
+
+
+def limits_the_previous(text: str) -> bool:
+    """Whether the sentence starts with one of ``TRAILING_OPENERS`` (whole words, folded)."""
+    return _OPENING.match(f"{normalize_spanish(text)} ") is not None
+
+
 def holds_a_marker(text: str, markers: Sequence[str]) -> bool:
     """Whether *text* holds one of *markers* as whole words (case and accents folded)."""
     padded = f" {normalize_spanish(text)} "
@@ -218,14 +251,20 @@ def _leads(sentence: str) -> bool:
     return sentence.endswith(":") or holds_a_marker(sentence, LEAD_MARKERS)
 
 
-def _with_its_leads(body: list[str], piece: str, max_chars: int) -> list[str]:
-    """Take from the end of a full *body* the sentences that govern *piece*, and return both.
+def _goes_with(sentence: str, following: str) -> bool:
+    """Whether the two are read as one: the first governs the second, or the second limits it."""
+    return _leads(sentence) or limits_the_previous(following)
 
-    The chain is taken from the nearest sentence back, while it fits with *piece* in *max_chars*.
-    The whole body never moves: with *piece* it would have fitted, so *piece* would be in it.
+
+def _with_what_it_needs(body: list[str], piece: str, max_chars: int) -> list[str]:
+    """Take from the end of a full *body* the sentences *piece* goes with, and return both.
+
+    Those that govern it, and the one it limits (with its own). The chain is taken from the
+    nearest sentence back, while it fits with *piece* in *max_chars*. The whole body never moves:
+    with *piece* it would have fitted, so *piece* would be in it.
     """
     opening = [piece]
-    while _leads(body[-1]) and len(" ".join([body[-1], *opening])) <= max_chars:
+    while _goes_with(body[-1], opening[0]) and len(" ".join([body[-1], *opening])) <= max_chars:
         opening.insert(0, body.pop())
     return opening
 
@@ -237,24 +276,25 @@ def _spoken_bodies(block: str, max_chars: int) -> list[str]:
     cut only past *max_chars*, so an exception inside one sentence never leaves what it excepts.
     A body passes the short cap, up to *max_chars*, where the answer would read a warning with
     what follows it: once it holds a ``RUN_MARKERS`` word, to the end of the block; and for the
-    sentence after one, of any length, that ends in «:» or holds a ``LEAD_MARKERS`` word. A full
-    body hands the sentences that govern the next one to the new body, as many as fit with it.
+    sentence after one, of any length, that ends in «:» or holds a ``LEAD_MARKERS`` word; and for
+    a sentence that limits the previous one (``limits_the_previous``). A full body hands to the
+    new body the sentences the next one goes with, as many as fit with it.
 
-    Two cuts can still part a sentence from what governs it: a governing sentence, or a chain of
-    them, that does not fit with it in *max_chars*; and a ``RUN_MARKERS`` word said further
-    back, when the body is full before the run ends.
+    Two cuts can still part a sentence from what goes with it: a chain that does not fit in
+    *max_chars*; and a ``RUN_MARKERS`` word said further back, when the body is full before the
+    run ends.
     """
     sentences = _SENTENCE_END.split(" ".join(block.split()))
     short = min(max_chars, AUDIO_SECTION_MAX_CHARS)
     bodies: list[list[str]] = []
     running = False  # the open body holds a marker that governs the rest of the block
     for piece in (p for sentence in sentences for p in split_body(sentence, max_chars)):
-        cap = max_chars if running or (bodies and _leads(bodies[-1][-1])) else short
+        cap = max_chars if running or (bodies and _goes_with(bodies[-1][-1], piece)) else short
         if bodies and len(" ".join([*bodies[-1], piece])) <= cap:
             bodies[-1].append(piece)
             added = [piece]
         else:
-            added = _with_its_leads(bodies[-1], piece, max_chars) if bodies else [piece]
+            added = _with_what_it_needs(bodies[-1], piece, max_chars) if bodies else [piece]
             bodies.append(added)
             running = False
         running = running or any(holds_a_marker(said, RUN_MARKERS) for said in added)
@@ -296,13 +336,24 @@ def _markdown_text_blocks(text: str) -> Iterator[_Block]:
         yield _Block(heading, block)
 
 
+def _paragraph_blocks(text: str) -> list[str]:
+    """A text file's paragraphs; one that limits the paragraph before it stays with it."""
+    blocks: list[str] = []
+    for paragraph in _BLANK_LINES.split(text):
+        if blocks and limits_the_previous(paragraph):
+            blocks[-1] = f"{blocks[-1]}{ROW_SEPARATOR}{paragraph}"
+        else:
+            blocks.append(paragraph)
+    return blocks
+
+
 def _blocks(text: ExtractedText) -> Iterator[_Block]:
     """The blocks of a document, in reading order. A PDF block is one page, never two."""
     match text.format:
         case "md":
             yield from _markdown_text_blocks(text.pages[0])
         case "txt":
-            for paragraph in _BLANK_LINES.split(text.pages[0]):
+            for paragraph in _paragraph_blocks(text.pages[0]):
                 yield _Block("", paragraph)
         case "docx" | "xlsx":
             # A Word body keeps its headings as Markdown; each sheet starts with `## <title>`.

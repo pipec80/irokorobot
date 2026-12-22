@@ -23,7 +23,13 @@ from server.cognition.response_plan import (
     PAPER_ANSWER_OPENING,
     PAPER_NOT_INTERPRETED,
 )
-from server.memory.document_answer import body_sentences, cap_answer
+from server.memory.document_answer import (
+    EXCEPTION_MAX_CHARS,
+    MAX_ANSWER_CHARS,
+    body_sentences,
+    cap_answer,
+    holds_a_limit,
+)
 from server.text_keys import normalize_spanish
 
 __all__ = ["word_paper"]
@@ -67,8 +73,19 @@ def _best(
 
 
 def _quoted(sentences: list[str]) -> str:
-    joined = ". ".join(sentence.rstrip(".") for sentence in sentences)
-    return f"{PAPER_ANSWER_OPENING} {cap_answer(joined)}"
+    """The answer quoting *sentences*, capped. The cap never cuts a sentence from the one that
+    limits it: the quote stops before the pair, or reads it whole when it comes first."""
+    quote = ""
+    for sentence in (s.rstrip(".") for s in sentences):
+        longer = f"{quote}. {sentence}" if quote else sentence
+        if len(longer) > MAX_ANSWER_CHARS and holds_a_limit(sentence):
+            if quote:  # stop before the pair, with the mark of a quote that goes on
+                return f"{PAPER_ANSWER_OPENING} {cap_answer(quote + '…')}"
+            if len(longer) > EXCEPTION_MAX_CHARS:
+                return NOT_IN_PAPER
+            return f"{PAPER_ANSWER_OPENING} {longer}"
+        quote = longer
+    return f"{PAPER_ANSWER_OPENING} {cap_answer(quote)}"
 
 
 def word_paper(paper: str, ask: PaperAsk) -> str:

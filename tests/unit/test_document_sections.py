@@ -8,14 +8,17 @@ from __future__ import annotations
 import ast
 from datetime import UTC, datetime
 from pathlib import Path
+import random
 
 import pytest
 from server.memory import document_answer, document_office, document_sections
 from server.memory.document_extract import DocumentRefusedError, ExtractedText
 from server.memory.document_sections import (
     AUDIO_SECTION_MAX_CHARS,
+    LEAD_MARKERS,
     SECTION_MAX_CHARS,
     cut_sections,
+    holds_a_marker,
 )
 
 pytestmark = pytest.mark.unit
@@ -462,3 +465,76 @@ def test_a_closing_lead_in_keeps_the_next_sentence_in_a_recording() -> None:
     )
 
     assert section.body == f"{lead} {following}"
+
+
+def test_a_full_recording_section_keeps_an_exception_with_what_it_limits() -> None:
+    """A warning keeps the body open up to the cap; the exception falls on the cut."""
+    filler = " ".join(f"El canario número {n} canta en el patio." for n in range(10, 38))
+    pair = "Dale dos cucharadas al día. Salvo si tiene fiebre."
+    note = f"Nunca dejes la reja abierta de noche. {filler} {pair}"
+    assert note.index("Salvo") <= SECTION_MAX_CHARS < len(note)
+
+    bodies = [
+        s.body
+        for s in cut_sections(
+            ExtractedText(format="audio", pages=(note,)), max_chars=SECTION_MAX_CHARS
+        )
+    ]
+
+    assert " ".join(bodies) == note
+    assert all(0 < len(body) <= SECTION_MAX_CHARS for body in bodies)
+    assert pair in bodies[-1]
+
+
+@pytest.mark.parametrize("seed", range(200))
+def test_a_long_recording_keeps_each_exception_with_what_it_limits(seed: int) -> None:
+    """Nothing lost or reordered; a cut falls before an exception, or after a lead-in, only when
+    the whole chain around it cannot fit in one section."""
+    rng = random.Random(seed)  # noqa: S311 - a reproducible canary, not a secret
+    said = (
+        "El canario canta en el patio de la casa mientras amanece.",
+        f"La jaula {'queda junto a la ventana del fondo y ' * 5}nada más.",
+        "No la abras de noche.",
+        "Nunca mezcles esas cosas.",
+        "Salvo si llueve.",
+        f"Pero no {'cuando el doctor canario lo haya dicho antes ni ' * 4}nunca.",
+        "Excepto los domingos.",
+    )
+    target = rng.randint(SECTION_MAX_CHARS, 4000)
+    spoken = [rng.choice(said)]
+    while len(" ".join(spoken)) < target:
+        spoken.append(rng.choice(said))
+    note = " ".join(spoken)
+
+    bodies = [
+        s.body
+        for s in cut_sections(
+            ExtractedText(format="audio", pages=(note,)), max_chars=SECTION_MAX_CHARS
+        )
+    ]
+
+    assert " ".join(bodies) == note
+    assert all(0 < len(body) <= SECTION_MAX_CHARS for body in bodies)
+    limits = [s.startswith(("Salvo", "Pero", "Excepto")) for s in spoken]
+    # A link between a sentence and the next: the first governs it, or the second limits it.
+    joined = [
+        holds_a_marker(spoken[i - 1], LEAD_MARKERS) or limits[i] for i in range(1, len(spoken))
+    ]
+    cuts = set()
+    done = 0
+    for body in bodies[:-1]:
+        done += len(body) + 1
+        cuts.add(done)
+    at = 0
+    for index in range(1, len(spoken)):
+        at += len(spoken[index - 1]) + 1
+        if at not in cuts or not joined[index - 1]:
+            continue
+        first, last = index - 1, index
+        while first and joined[first - 1]:
+            first -= 1
+        while last < len(spoken) - 1 and joined[last]:
+            last += 1
+        assert len(" ".join(spoken[first : last + 1])) > SECTION_MAX_CHARS, spoken[
+            index - 1 : index + 1
+        ]
