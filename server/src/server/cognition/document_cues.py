@@ -1,12 +1,14 @@
 """The document cue: a closed grammar, no model (Plan 0088 D-11, ADR 0034 decision 3).
 
-A **strong** cue says the owner's possession: «según mis documentos / papeles …», «busca en mis
-documentos …», «¿qué dice mi {tipo} de {nombre} sobre …?», «en mi {tipo} de {nombre}, …». A
-**weak** one does not: «¿qué dice el/la {tipo} de {nombre} sobre …?», «en el/la {tipo} de
-{nombre}, ¿…?». ``{tipo}`` is a closed list. The cue's ``named`` words find the document by its
-title; ``query`` is what to look for inside it. A closed outline question («¿qué temas trae el
-{tipo} de {nombre}?», «¿de qué trata …?», «¿qué contiene …?») has no query: its cue sets
-``outline`` and asks for the document's outline (Plan 0092). Pure: no I/O.
+A **strong** cue says the owner's possession: «según {colección} …» and «busca en {colección} …»,
+where the collection is «mis documentos», «mis papeles», «mi documento» or «mi documentación»;
+also «¿qué dice mi {tipo} de {nombre} sobre …?» and «en mi {tipo} de {nombre}, …». «mi papel»
+(singular) is no collection: it also means «my role». A **weak** one does not say possession:
+«¿qué dice el/la {tipo} de {nombre} sobre …?», «en el/la {tipo} de {nombre}, ¿…?». ``{tipo}`` is
+a closed list. The cue's ``named`` words find the document by its title; ``query`` is what to
+look for inside it. A closed outline question («¿qué temas trae el {tipo} de {nombre}?», «¿de qué
+trata …?», «¿qué contiene …?») has no query: its cue sets ``outline`` and asks for the document's
+outline (Plan 0092). Pure: no I/O.
 """
 
 from __future__ import annotations
@@ -54,7 +56,7 @@ DOCUMENT_TYPES: Final = (
     "epicrisis",
 )
 _TYPES: Final = "|".join(DOCUMENT_TYPES)
-_COLLECTION: Final = r"mis (?:documentos|papeles)"
+_COLLECTION: Final = r"(?:mis? (?:documentos?|documentacion)|mis papeles)"
 _ALL_SOURCES: Final = (
     re.compile(rf"(?:^| )segun {_COLLECTION} (?P<query>.+)$"),
     re.compile(rf"(?:^| )busca(?:me)? en {_COLLECTION} (?P<query>.+)$"),
