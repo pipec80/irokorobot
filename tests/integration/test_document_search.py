@@ -1310,3 +1310,19 @@ async def test_the_accepted_limit_a_near_unrelated_story_is_quoted_on_one_word(
     found = await _search(owner, _WHO_WAS_INVITED, gate=gate)
 
     assert [hit.section.id for hit in found.hits] == [story]
+
+
+@_BOTH_GATES
+@pytest.mark.parametrize(
+    "body, quoted",
+    [("El canario dice que la tapa es azul", False), (_FILTER_BODY, True)],
+    ids=["framing_word_only", "content_word"],
+)
+async def test_near_in_meaning_the_one_shared_word_must_be_a_content_word(
+    owner: int, gate: Gate, body: str, quoted: bool
+) -> None:
+    (section,) = await _document(owner, "Hoja canaria", [(body, 0.32)])
+
+    found = await _search(owner, _ASKED + "¿qué dice sobre el filtro?", gate=gate)
+
+    assert [hit.section.id for hit in found.hits] == ([section] if quoted else [])
