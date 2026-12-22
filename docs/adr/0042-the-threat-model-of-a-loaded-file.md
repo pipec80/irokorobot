@@ -20,6 +20,8 @@
   bytes and demuxer allowlist that complete decision 1. Decision 5 (the original kept) was replaced
   by Plan 0093 (2026-12-15, ADR 0043 decision 9), and the inbox of the running server is a second
   door through the same gate (ADR 0043 decision 8); see the note under decision 5.
+- **Amended by Plan 0094 (2026-12-15):** decision 6: in a PDF, a link that only points no
+  longer refuses the file.
 - **Delivers:** the threat model row 9b needs before more formats arrive, and the formats of R2b,
   row 9b of the [path](../roadmap/cognitive-roadmap.md#closing-path-of-conversational-memory).
 
@@ -96,10 +98,26 @@ file itself, a frame of a video and an audio's samples are never stored.
 the child and deleted with its source through the deletion register. The inbox of the running server
 is a **second door** through this same gate and child: a file the gate refuses leaves the inbox and
 becomes a job row `refused` with its closed reason (listed by `docs queue`, never with a title), and
-nothing else of it is kept. Active content and links still refuse a PDF whole, and on the hardware
-that refused a real 87-page manual because it carried URL links (finding F-8 of the
-[acceptance record](../evals/0093-document-queue-acceptance.md)); whether link annotations alone
-should still refuse a PDF is a decision for Pipec, not made here.
+nothing else of it is kept. Active content still refuses a PDF whole. On the hardware the rule as it
+stood then, which refused links too, refused a real 87-page manual because it carried URL links
+(finding F-8 of the [acceptance record](../evals/0093-document-queue-acceptance.md)); decision 6
+settles it.
+
+### 6. A link that only points
+
+*Added by Plan 0094 (Pipec, 2026-12-15, its decision P-1).* What in a PDF stops refusing it:
+**a link annotation whose action is `/URI` or `/GoTo` (same file), or that has a plain `/Dest`;
+an `/OpenAction` that is a destination array or a `/GoTo`.** Any other action type, anywhere,
+still refuses (JavaScript, Launch, remote or embedded go-to, forms, named actions, rendition,
+hide, reset, …), as do `/AA`, embedded or attached files, rich media, signatures and XFA. A
+`/Next` chain is checked to its end. A link target is never followed, opened, downloaded or
+stored. A refused file is processed again by dropping it again.
+
+Where the check looks: every page's annotations and additional actions; the catalog's open
+action, additional actions and permissions; the name trees of scripts and embedded files; and
+the form's XFA entry and the signature fields at the top of its field list. Actions of bookmarks
+(`/Outlines`) and of form fields that are not page annotations are not inspected, as before; the
+reader never runs them.
 
 ### Deviations in execution (Plan 0091, 2026-11-30)
 

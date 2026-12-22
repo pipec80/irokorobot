@@ -273,6 +273,9 @@ gate, which refuses most real manuals (F-8, a decision for Pipec); a text layer 
 is read as sound (F-1); a voice note is one section (F-17); the vectors of a stored document arrive 5
 sections per background tick (F-9).
 
+*Note (Plan 0094, 2026-12-15):* F-8 is settled: a link that only points no longer refuses a PDF
+([ADR 0042](0042-the-threat-model-of-a-loaded-file.md) decision 6).
+
 ## Alternatives considered
 
 - **Keep the per-document PDF decision and raise its caps:** a mixed file would still lose its

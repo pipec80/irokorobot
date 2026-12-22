@@ -19,7 +19,14 @@ from PIL import Image
 from pydantic import ValidationError
 from pypdf import PdfReader, PdfWriter
 from pypdf.annotations import Link
-from pypdf.generic import ArrayObject, DictionaryObject, NameObject, TextStringObject
+from pypdf.generic import (
+    ArrayObject,
+    DictionaryObject,
+    NameObject,
+    PdfObject,
+    RectangleObject,
+    TextStringObject,
+)
 import pypdfium2 as pdfium
 import pytest
 from server.memory import document_extract, document_scanned
@@ -109,7 +116,7 @@ def test_an_image_only_pdf_with_a_link_is_refused_before_it_is_scanned(tmp_path:
     """Plan 0091: active content refuses a PDF whole, scanned or not."""
     writer = PdfWriter()
     writer.add_blank_page(width=200, height=200)
-    writer.add_annotation(0, Link(rect=(10, 10, 100, 40), url="http://zz.invalid/x"))
+    writer.add_annotation(0, _link_doing(_action("/Launch")))
     path = tmp_path / "escaneado-con-enlace.pdf"
     with path.open("wb") as handle:
         writer.write(handle)
@@ -560,13 +567,159 @@ def test_a_pdf_with_an_attachment_is_refused(tmp_path: Path) -> None:
     assert raised.value.reason == _ACTIVE
 
 
-def test_a_pdf_with_a_link_is_refused(tmp_path: Path) -> None:
+# --- links that only point (Plan 0094, P-1, ADR 0042 decision 6) ------------------------------
+
+
+def _action(kind: str | None, following: PdfObject | None = None) -> DictionaryObject:
+    """An action dictionary of *kind* (``None`` leaves ``/S`` out), with an optional ``/Next``."""
+    action = DictionaryObject({NameObject("/Type"): NameObject("/Action")})
+    if kind is not None:
+        action[NameObject("/S")] = NameObject(kind)
+    if following is not None:
+        action[NameObject("/Next")] = following
+    return action
+
+
+def _link_doing(action: PdfObject) -> Link:
+    """A link annotation whose ``/A`` is *action*."""
+    link = Link(rect=(50, 50, 200, 80), url="http://zz.invalid/x")
+    link[NameObject("/A")] = action
+    return link
+
+
+def _with_open_action(writer: PdfWriter, action: PdfObject) -> PdfWriter:
+    writer._root_object[NameObject("/OpenAction")] = action
+    return writer
+
+
+def _assert_read(writer: PdfWriter, path: Path) -> str:
+    """Save *writer*, extract it and return its text, which must be the guide's."""
+    text = "".join(extract_text(_saved(writer, path)).pages)
+    assert "cada ocho horas" in text
+    return text
+
+
+def _assert_refused_as_active(writer: PdfWriter, path: Path) -> None:
+    with pytest.raises(DocumentRefusedError) as raised:
+        extract_text(_saved(writer, path))
+    assert raised.value.reason == _ACTIVE
+
+
+def test_a_pdf_with_a_url_link_is_read(tmp_path: Path) -> None:
     writer = _text_pdf()
     writer.add_annotation(0, Link(rect=(50, 50, 200, 80), url="http://zz.invalid/x"))
 
-    with pytest.raises(DocumentRefusedError) as raised:
-        extract_text(_saved(writer, tmp_path / "enlace.pdf"))
-    assert raised.value.reason == _ACTIVE
+    _assert_read(writer, tmp_path / "enlace.pdf")
+
+
+def test_the_link_target_is_never_in_the_text(tmp_path: Path) -> None:
+    writer = _text_pdf()
+    writer.add_annotation(0, Link(rect=(50, 50, 200, 80), url="http://zz.invalid/x"))
+
+    assert "zz.invalid" not in _assert_read(writer, tmp_path / "enlace.pdf")
+
+
+def test_a_pdf_with_an_internal_link_is_read(tmp_path: Path) -> None:
+    writer = _text_pdf()
+    writer.add_annotation(0, Link(rect=(50, 50, 200, 80), target_page_index=0))
+
+    _assert_read(writer, tmp_path / "interno.pdf")
+
+
+def test_a_pdf_with_a_go_to_link_action_is_read(tmp_path: Path) -> None:
+    writer = _text_pdf()
+    writer.add_annotation(0, _link_doing(_action("/GoTo")))
+
+    _assert_read(writer, tmp_path / "ir-a.pdf")
+
+
+def test_a_pdf_whose_open_action_is_a_destination_is_read(tmp_path: Path) -> None:
+    writer = _text_pdf()
+    page = writer.pages[0].indirect_reference
+    assert page is not None
+    _with_open_action(writer, ArrayObject([page, NameObject("/Fit")]))
+
+    _assert_read(writer, tmp_path / "destino.pdf")
+
+
+def test_a_pdf_whose_open_action_is_a_go_to_is_read(tmp_path: Path) -> None:
+    writer = _with_open_action(_text_pdf(), _action("/GoTo"))
+
+    _assert_read(writer, tmp_path / "abrir-ir-a.pdf")
+
+
+@pytest.mark.parametrize("in_array", [False, True], ids=["indirect", "array"])
+def test_a_link_whose_next_action_is_javascript_is_refused(tmp_path: Path, in_array: bool) -> None:
+    writer = _text_pdf()
+    script = writer._add_object(_action("/JavaScript"))
+    following = ArrayObject([script]) if in_array else script
+    writer.add_annotation(0, _link_doing(_action("/URI", following)))
+
+    _assert_refused_as_active(writer, tmp_path / "cadena.pdf")
+
+
+def test_a_cyclic_next_chain_is_refused_and_ends(tmp_path: Path) -> None:
+    writer = _text_pdf()
+    first = _action("/URI")
+    first_ref = writer._add_object(first)
+    first[NameObject("/Next")] = writer._add_object(_action("/URI", first_ref))
+    writer.add_annotation(0, _link_doing(first_ref))
+
+    _assert_refused_as_active(writer, tmp_path / "ciclo.pdf")
+
+
+@pytest.mark.parametrize("kind", ["/URI", "/JavaScript"])
+def test_an_open_action_that_is_not_a_destination_or_goto_is_refused(
+    tmp_path: Path, kind: str
+) -> None:
+    writer = _with_open_action(_text_pdf(), _action(kind))
+
+    _assert_refused_as_active(writer, tmp_path / "al-abrir.pdf")
+
+
+def test_an_open_go_to_that_chains_to_a_url_is_refused(tmp_path: Path) -> None:
+    writer = _text_pdf()
+    _with_open_action(writer, _action("/GoTo", writer._add_object(_action("/URI"))))
+
+    _assert_refused_as_active(writer, tmp_path / "al-abrir-cadena.pdf")
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "/Launch",
+        "/GoToR",
+        "/GoToE",
+        "/SubmitForm",
+        "/ImportData",
+        "/Named",
+        "/ResetForm",
+        "/Hide",
+        "/Rendition",
+        "/JavaScript",
+        None,
+    ],
+)
+def test_a_link_with_another_action_is_refused(tmp_path: Path, kind: str | None) -> None:
+    writer = _text_pdf()
+    writer.add_annotation(0, _link_doing(_action(kind)))
+
+    _assert_refused_as_active(writer, tmp_path / "otra-accion.pdf")
+
+
+def test_a_url_action_on_an_annotation_that_is_not_a_link_is_refused(tmp_path: Path) -> None:
+    writer = _text_pdf()
+    button = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Annot"),
+            NameObject("/Subtype"): NameObject("/Widget"),
+            NameObject("/Rect"): RectangleObject((50, 50, 200, 80)),
+            NameObject("/A"): _action("/URI"),
+        }
+    )
+    writer.add_annotation(0, button)
+
+    _assert_refused_as_active(writer, tmp_path / "boton.pdf")
 
 
 def test_a_pdf_with_a_signature_field_is_refused(tmp_path: Path) -> None:

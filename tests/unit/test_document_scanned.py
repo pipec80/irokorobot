@@ -26,6 +26,8 @@ from server.memory.document_gate import (
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from pypdf.annotations import Link
+
 pytestmark = pytest.mark.unit
 
 _TOO_MANY = "Ese PDF pasa de 1.000 páginas; no lo leo."
@@ -39,6 +41,16 @@ def _blank_pdf(path: Path, pages: int) -> Path:
     with path.open("wb") as handle:
         writer.write(handle)
     return path
+
+
+def _launch_link() -> Link:
+    """A link that starts a program: active content, unlike one that only points."""
+    from pypdf.annotations import Link  # noqa: PLC0415 - only two tests build a link
+    from pypdf.generic import NameObject  # noqa: PLC0415
+
+    link = Link(rect=(10, 10, 100, 40), url="http://zz.invalid/x")
+    link["/A"][NameObject("/S")] = NameObject("/Launch")
+    return link
 
 
 def _inked() -> np.ndarray:
@@ -179,11 +191,9 @@ def test_a_page_is_rendered_at_the_dpi_asked_but_never_past_forty_megapixels() -
 def test_active_content_refuses_a_scanned_pdf_before_it_is_rendered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from pypdf.annotations import Link  # noqa: PLC0415 - only this test builds a link
-
     writer = PdfWriter()
     writer.add_blank_page(width=200, height=200)
-    writer.add_annotation(0, Link(rect=(10, 10, 100, 40), url="http://zz.invalid/x"))
+    writer.add_annotation(0, _launch_link())
     path = tmp_path / "enlace.pdf"
     with path.open("wb") as handle:
         writer.write(handle)
@@ -516,12 +526,10 @@ def test_a_range_keeps_every_check_the_whole_reading_has(tmp_path: Path) -> None
     assert told == []
 
 
-def test_a_range_of_a_pdf_with_a_link_is_refused_before_any_page(tmp_path: Path) -> None:
-    from pypdf.annotations import Link  # noqa: PLC0415 - only this test builds a link
-
+def test_a_range_of_a_pdf_with_a_launch_link_is_refused_before_any_page(tmp_path: Path) -> None:
     writer = PdfWriter()
     writer.add_blank_page(width=200, height=200)
-    writer.add_annotation(0, Link(rect=(10, 10, 100, 40), url="http://zz.invalid/x"))
+    writer.add_annotation(0, _launch_link())
     path = tmp_path / "enlace.pdf"
     with path.open("wb") as handle:
         writer.write(handle)

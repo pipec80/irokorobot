@@ -2,31 +2,34 @@
 
 A loaded document is only ever read as text, and nothing in it is executed, followed or opened.
 Still, a PDF that carries active content is refused whole, so the parser is never asked to touch
-it: JavaScript, an action run on opening or on a page, an embedded or attached file, a link or
-any other action annotation, a form with a signature field or an XFA form, and rich media. A QR
-code or a barcode in an image is not active content: it is never decoded nor followed, and it
-does not refuse a PDF (Plan 0092 D-9, ADR 0043 decision 1). Run only inside the extraction's
-child process.
+it: JavaScript, an action run on opening or on a page, an embedded or attached file, any other
+action, a form with a signature field or an XFA form, and rich media. A link that only points (a
+URL or a page of the same file) and an opening view (a destination, or a go-to) are allowed and
+never followed (Plan 0094 P-1, ADR 0042 decision 6). A QR code or a barcode in an image is not
+active content either: it is never decoded nor followed, and it does not refuse a PDF (Plan 0092
+D-9, ADR 0043 decision 1). Run only inside the extraction's child process.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final, cast
 
+from pypdf.generic import ArrayObject, DictionaryObject
+
 if TYPE_CHECKING:
     from pypdf import PageObject, PdfReader
-    from pypdf.generic import DictionaryObject
+    from pypdf.generic import PdfObject
 
 __all__ = ["holds_active_content"]
 
-_CATALOG_KEYS: Final = frozenset({"/OpenAction", "/AA", "/Perms"})
+_CATALOG_KEYS: Final = frozenset({"/AA", "/Perms"})
 _NAME_TREES: Final = frozenset({"/JavaScript", "/EmbeddedFiles"})
 _ANNOTATIONS: Final = frozenset(
-    {"/Link", "/FileAttachment", "/RichMedia", "/Screen", "/Movie", "/Sound", "/3D"}
+    {"/FileAttachment", "/RichMedia", "/Screen", "/Movie", "/Sound", "/3D"}
 )
-_ACTIONS: Final = frozenset(
-    {"/URI", "/Launch", "/JavaScript", "/GoToR", "/GoToE", "/SubmitForm", "/ImportData"}
-)
+#: The action types that only point, by where they sit; every other type refuses (P-1).
+_ALLOWED_LINK_ACTIONS: Final = frozenset({"/URI", "/GoTo"})
+_GOTO_ONLY: Final = frozenset({"/GoTo"})
 
 
 def _signed_form(catalog: DictionaryObject) -> bool:
@@ -39,13 +42,46 @@ def _signed_form(catalog: DictionaryObject) -> bool:
     return any(field.get_object().get("/FT") == "/Sig" for field in form.get("/Fields", []))
 
 
+def _refused_action(action: PdfObject, allowed: frozenset[str]) -> bool:
+    """Whether *action*, or any action its ``/Next`` chain reaches, is not of an *allowed* type.
+
+    Fails closed: what is not an action dictionary, one with no ``/S``, and one reached twice (a
+    cycle) are refused. The chain is walked with a stack, so its length cannot overflow.
+    """
+    pending: list[PdfObject] = [action]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop().get_object()
+        if not isinstance(current, DictionaryObject) or id(current) in seen:
+            return True
+        seen.add(id(current))
+        if "/S" not in current or str(current["/S"]) not in allowed:
+            return True
+        if "/Next" in current:
+            following = current["/Next"]
+            pending.extend(following if isinstance(following, ArrayObject) else [following])
+    return False
+
+
+def _refused_open_action(catalog: DictionaryObject) -> bool:
+    if "/OpenAction" not in catalog:
+        return False
+    action = catalog["/OpenAction"]
+    # An array is a destination: where the file opens, not something it does.
+    return not isinstance(action, ArrayObject) and _refused_action(action, _GOTO_ONLY)
+
+
 def _active_annotation(annotation: DictionaryObject) -> bool:
-    if annotation.get("/Subtype") in _ANNOTATIONS or "/AA" in annotation:
+    subtype = annotation.get("/Subtype")
+    if subtype in _ANNOTATIONS or "/AA" in annotation:
         return True
     if annotation.get("/FT") == "/Sig":
         return True
-    action = annotation.get("/A")
-    return action is not None and action.get_object().get("/S") in _ACTIONS
+    if "/A" not in annotation:
+        return False
+    return _refused_action(
+        annotation["/A"], _ALLOWED_LINK_ACTIONS if subtype == "/Link" else _GOTO_ONLY
+    )
 
 
 def _active_page(page: PageObject) -> bool:
@@ -55,7 +91,10 @@ def _active_page(page: PageObject) -> bool:
 
 
 def holds_active_content(reader: PdfReader) -> bool:
-    """Whether the PDF carries scripts, actions, files, links, signatures or rich media.
+    """Whether the PDF carries scripts, actions, files, signatures or rich media.
+
+    A link that only points and an opening view are not active content, and nothing here follows
+    them.
 
     Args:
         reader: The opened, not encrypted PDF.
@@ -64,7 +103,9 @@ def holds_active_content(reader: PdfReader) -> bool:
         ``True`` when any closed kind of active content is present.
     """
     catalog = cast("DictionaryObject", reader.trailer["/Root"].get_object())
-    if _CATALOG_KEYS & set(catalog.keys()) or _signed_form(catalog):
+    if _CATALOG_KEYS & set(catalog.keys()) or _refused_open_action(catalog):
+        return True
+    if _signed_form(catalog):
         return True
     names = catalog.get("/Names")
     if names is not None and _NAME_TREES & set(cast("DictionaryObject", names.get_object()).keys()):
