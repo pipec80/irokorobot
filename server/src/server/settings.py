@@ -237,6 +237,10 @@ class Settings(BaseSettings):
     # of every turn, during which no background piece (the diary, the recall vectors, the
     # document queue) calls the model. A starting value; Task 14 measures it on Pipec's laptop.
     document_queue_quiet_s: PositiveInt = 120
+    # Plan 0094 (F-7, F-9): the seconds one tick of the conversation job may keep embedding document
+    # sections, one batch after another, while nobody is talking to the robot. The idle gate is asked
+    # before every batch, so a turn waits at most for the batch in flight.
+    document_backfill_budget_s: float = Field(default=300.0, gt=0.0)
     # ADR 0043 decision 8 (Plan 0093 Task 2): the folder the owner drops files into. It holds
     # `inbox/normal/` and `inbox/sensitive/` (the level the folder suggests) and `queue/<job>/`
     # (a taken file, under a fixed name). One volume, so taking a file is one atomic rename.

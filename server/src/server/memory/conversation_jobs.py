@@ -10,14 +10,17 @@ swallowed.
 
 Every piece that calls a model first asks the idle gate (Plan 0093, D-29): none while a request is
 in flight, none until the quiet period after start-up and after each turn has passed, and a turn
-that arrives during a piece stops the tick before the next one. Closing idle records and expiring
-the pending topics call no model, so they run first whatever the gate says.
+that arrives during a piece stops the tick before the next one. The document sections are embedded
+batch after batch within one tick, the gate asked between batches (Plan 0094). Closing idle records
+and expiring the pending topics call no model, so they run first whatever the gate says.
 """
 
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass
+from datetime import timedelta
 from enum import StrEnum
 import logging
 import time
@@ -183,10 +186,31 @@ async def _vectors(client: httpx.AsyncClient) -> _Done | None:
 
 
 async def _sections(client: httpx.AsyncClient) -> _Done | None:
+    """Embed the document sections that need a vector, batch after batch, while nobody talks.
+
+    The batches end when one stores nothing (none pending, the model down, or only refused
+    sections: the next tick goes on), when ``DOCUMENT_BACKFILL_BUDGET_S`` is spent, or when the
+    idle gate closes. The gate is asked before every batch after the first (``_timed`` asks it
+    before the first), so a turn waits at most for one batch.
+
+    Args:
+        client: Shared, lifecycle-owned HTTP client, for the embedding model.
+
+    Returns:
+        The ``embedded`` outcome when any vector was stored, else ``None``.
+    """
     # A source an older contextualizer read is embedded again in place (Plan 0093 Task 10): the
     # preparation and the completion call no model; the backfill between them does the work.
     await prepare_reembeds()
-    embedded = await backfill_sections(client)
+    deadline = utc_now() + timedelta(seconds=settings.document_backfill_budget_s)
+    embedded = 0
+    # A closed gate ends the batches, not the piece: what was stored is completed and reported.
+    with suppress(_TickInterrupted):
+        while stored := await backfill_sections(client):
+            embedded += stored
+            if utc_now() >= deadline:
+                break
+            _require_idle("document_sections")
     await complete_reembeds()
     return _Done(None, "embedded") if embedded else None
 
