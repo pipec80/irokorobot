@@ -35,7 +35,12 @@ from server.memory.document_answer import (
 )
 from server.memory.document_extract import DOUBTFUL_OCR_BELOW, ExtractedText
 from server.memory.document_secrets import flags_secret
-from server.memory.document_sections import SECTION_MAX_CHARS, cut_sections
+from server.memory.document_sections import (
+    LEAD_MARKERS,
+    SECTION_MAX_CHARS,
+    cut_sections,
+    holds_a_marker,
+)
 from server.memory.document_store import DocumentHit, DocumentSearch, DocumentSection
 
 pytestmark = pytest.mark.unit
@@ -1459,3 +1464,77 @@ def test_no_sentence_of_a_recording_loses_what_governs_it(seed: int) -> None:
         and section_of[lead] != section_of[index]
     ]
     assert lost == []
+
+
+# A warning at the start keeps the body open up to the cap; the last warning falls on the cut.
+_WARNING_AT_THE_CUT = " ".join(
+    (
+        "Nunca dejes la reja abierta.",
+        *(f"El canario número {n} canta en el patio de la casa." for n in range(10, 32)),
+        "Hay remedios que no hay que darle a la abuela.",
+        "Darle el jarabe canario cada ocho horas.",
+        "Después puede tomar agua.",
+    )
+)
+
+
+async def test_a_full_section_hands_its_closing_warning_to_the_next_one() -> None:
+    through_warning = _WARNING_AT_THE_CUT.index("abuela.") + len("abuela.")
+    forbidden = "Darle el jarabe canario cada ocho horas."
+    assert through_warning <= SECTION_MAX_CHARS < through_warning + 1 + len(forbidden)
+    sections = cut_sections(
+        ExtractedText(format="audio", pages=(_WARNING_AT_THE_CUT,)), max_chars=SECTION_MAX_CHARS
+    )
+
+    text = await _answer(
+        "Según mis documentos, ¿cada cuántas horas el jarabe canario?",
+        *(s.body for s in sections),
+    )
+
+    assert "Darle el jarabe canario" not in text or "no hay que darle" in text
+    assert _TITLE in text
+    assert " ".join(s.body for s in sections) == _WARNING_AT_THE_CUT
+    assert all(0 < len(s.body) <= SECTION_MAX_CHARS for s in sections)
+
+
+@pytest.mark.parametrize("seed", range(200))
+def test_a_long_recording_keeps_each_sentence_with_the_one_before_it(seed: int) -> None:
+    """Over one section: nothing lost or reordered, and a cut falls between a governing sentence
+    and the next one only when the governing chain cannot fit in one section."""
+    rng = random.Random(seed)  # noqa: S311 - a reproducible canary, not a secret
+    target = rng.randint(SECTION_MAX_CHARS, 4000)
+    spoken = [rng.choice(_SPOKEN)]
+    while len(" ".join(spoken)) < target:
+        spoken.append(rng.choice(_SPOKEN))
+    note = " ".join(spoken)
+    texts = [u.text for u in document_answer._units(note)]
+
+    bodies = [
+        s.body
+        for s in cut_sections(
+            ExtractedText(format="audio", pages=(note,)), max_chars=SECTION_MAX_CHARS
+        )
+    ]
+
+    assert " ".join(bodies) == " ".join(note.split())
+    assert all(0 < len(body) <= SECTION_MAX_CHARS for body in bodies)
+    section_of = [n for n, body in enumerate(bodies) for _ in document_answer._units(body)]
+    assert len(section_of) == len(texts)
+
+    def leads(sentence: str) -> bool:
+        return sentence.endswith(":") or holds_a_marker(sentence, LEAD_MARKERS)
+
+    separated = []
+    for index in range(1, len(texts)):
+        if section_of[index - 1] == section_of[index] or not leads(texts[index - 1]):
+            continue
+        end = index
+        while (
+            end < len(texts) - 1
+            and leads(texts[end])
+            and len(" ".join(texts[index - 1 : end + 1])) <= SECTION_MAX_CHARS
+        ):
+            end += 1
+        if len(" ".join(texts[index - 1 : end + 1])) <= SECTION_MAX_CHARS:
+            separated.append((texts[index - 1], texts[index]))
+    assert separated == []

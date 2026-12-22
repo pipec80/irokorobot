@@ -13,7 +13,8 @@ follows up on none and says no specific word, a candidate of the word index in t
 language (or with either language unknown) counts as a word hit for the gate only when it holds
 two of the question's content words (the words that frame it aside), or all of them when there are
 fewer (Plan 0094, F-5). A recording's section, cut to a sentence or two, is judged by these word
-rules with what was said around it. Nothing here logs a text.
+rules with what was said around it, but it borrows the question's codes and names only when no
+candidate of its source says them all itself. Nothing here logs a text.
 """
 
 from __future__ import annotations
@@ -418,11 +419,13 @@ async def _gated(
     words = set(lexical)
     counted = _counted_words(cue)
     judged = await _as_judged(sections, scope)
+    # A source with a section that says every code or name itself lends none of them around.
+    named_alone = {s.source_id for s in sections if _holds(s, cue.specific)}
     signals = {
         s.id: GateSignals(
             distance=distances.get(s.id),
             by_words=s.id in words and _by_words(judged[s.id], counted, scope.language),
-            covers_specific=_holds(judged[s.id], cue.specific),
+            covers_specific=_holds(s if s.source_id in named_alone else judged[s.id], cue.specific),
             has_specific=bool(cue.specific),
         )
         for s in sections

@@ -1171,3 +1171,52 @@ async def test_the_neighbour_read_applies_the_owner_and_level_filter(owner: int)
     assert await around(owner, _BOTH) == [ids[1]]
     assert await around(owner, _NORMAL) == []
     assert await around(other, _BOTH) == []
+
+
+_ERROR_NOTE = (
+    "El error amarillo significa falta de agua en la entrada, hay que revisar la llave y la "
+    "manguera antes de volver a encender la máquina del patio de la casa canaria. El E21 es la "
+    "puerta abierta. Lo demás lo vemos el lunes con el técnico que viene a la casa."
+)
+_APPOINTMENT_NOTE = (
+    "La hora de la cita de Marta es a las nueve de la mañana en la consulta canaria del centro, "
+    "según lo que anotó la secretaria ayer por la tarde en la agenda grande del mesón. Pedro va "
+    "a las once y lleva los exámenes del mes pasado, porque el doctor canario quiere revisarlos "
+    "con calma antes de decidir nada más sobre el remedio."
+)
+_UP = pytest.mark.parametrize("up", [True, False], ids=["with_vectors", "words_only"])
+
+
+async def _spoken_answer(owner: int, note: str, question: str, gate: Gate, up: bool) -> str:
+    cut = cut_sections(ExtractedText(format="audio", pages=(note,)), max_chars=SECTION_MAX_CHARS)
+    assert len(cut) == 2
+    await _document(owner, "Audio canario", [(s.body, 0.38) for s in cut], stored="audio")
+    found = await _search(owner, question, gate=gate, up=up)
+    if not found.hits:
+        return ""
+    async with _client(up) as http:
+        return await word_document(http, question, found)
+
+
+@_BOTH_GATES
+@_UP
+async def test_a_code_said_in_a_recording_quotes_its_own_sentence(
+    owner: int, gate: Gate, up: bool
+) -> None:
+    question = _ASKED + "¿qué significa el error E21?"
+
+    text = await _spoken_answer(owner, _ERROR_NOTE, question, gate, up)
+
+    assert text == "Según Audio canario: El E21 es la puerta abierta."
+
+
+@_BOTH_GATES
+@_UP
+async def test_a_name_said_in_a_recording_never_borrows_another_one_s_sentence(
+    owner: int, gate: Gate, up: bool
+) -> None:
+    question = _ASKED + "¿a qué hora es la cita de Pedro?"
+
+    text = await _spoken_answer(owner, _APPOINTMENT_NOTE, question, gate, up)
+
+    assert "Marta" not in text

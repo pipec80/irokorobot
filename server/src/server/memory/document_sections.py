@@ -212,6 +212,24 @@ def split_body(
     return _pack(iter(bodies), max_chars, ROW_SEPARATOR)
 
 
+def _leads(sentence: str) -> bool:
+    """Whether the sentence governs the next one: it ends in «:» or holds a ``LEAD_MARKERS``
+    word."""
+    return sentence.endswith(":") or holds_a_marker(sentence, LEAD_MARKERS)
+
+
+def _with_its_leads(body: list[str], piece: str, max_chars: int) -> list[str]:
+    """Take from the end of a full *body* the sentences that govern *piece*, and return both.
+
+    The chain is taken from the nearest sentence back, while it fits with *piece* in *max_chars*.
+    The whole body never moves: with *piece* it would have fitted, so *piece* would be in it.
+    """
+    opening = [piece]
+    while _leads(body[-1]) and len(" ".join([body[-1], *opening])) <= max_chars:
+        opening.insert(0, body.pop())
+    return opening
+
+
 def _spoken_bodies(block: str, max_chars: int) -> list[str]:
     """A block of a transcript as bodies of whole sentences.
 
@@ -219,23 +237,28 @@ def _spoken_bodies(block: str, max_chars: int) -> list[str]:
     cut only past *max_chars*, so an exception inside one sentence never leaves what it excepts.
     A body passes the short cap, up to *max_chars*, where the answer would read a warning with
     what follows it: once it holds a ``RUN_MARKERS`` word, to the end of the block; and for the
-    sentence after one, of any length, that ends in «:» or holds a ``LEAD_MARKERS`` word.
+    sentence after one, of any length, that ends in «:» or holds a ``LEAD_MARKERS`` word. A full
+    body hands the sentences that govern the next one to the new body, as many as fit with it.
+
+    Two cuts can still part a sentence from what governs it: a governing sentence, or a chain of
+    them, that does not fit with it in *max_chars*; and a ``RUN_MARKERS`` word said further
+    back, when the body is full before the run ends.
     """
     sentences = _SENTENCE_END.split(" ".join(block.split()))
     short = min(max_chars, AUDIO_SECTION_MAX_CHARS)
-    bodies: list[str] = []
+    bodies: list[list[str]] = []
     running = False  # the open body holds a marker that governs the rest of the block
-    leading = False  # the last piece governs the next one
     for piece in (p for sentence in sentences for p in split_body(sentence, max_chars)):
-        cap = max_chars if running or leading else short
-        if bodies and len(bodies[-1]) + 1 + len(piece) <= cap:
-            bodies[-1] = f"{bodies[-1]} {piece}"
+        cap = max_chars if running or (bodies and _leads(bodies[-1][-1])) else short
+        if bodies and len(" ".join([*bodies[-1], piece])) <= cap:
+            bodies[-1].append(piece)
+            added = [piece]
         else:
-            bodies.append(piece)
+            added = _with_its_leads(bodies[-1], piece, max_chars) if bodies else [piece]
+            bodies.append(added)
             running = False
-        running = running or holds_a_marker(piece, RUN_MARKERS)
-        leading = piece.endswith(":") or holds_a_marker(piece, LEAD_MARKERS)
-    return bodies
+        running = running or any(holds_a_marker(said, RUN_MARKERS) for said in added)
+    return [" ".join(body) for body in bodies]
 
 
 def _markdown_blocks(text: str) -> Iterator[tuple[str, str]]:
