@@ -26,6 +26,7 @@ from dataclasses import dataclass, replace
 import logging
 from typing import TYPE_CHECKING, Final
 
+from server.cognition.definition_cues import defined_term
 from server.cognition.document_cues import (
     COUNT_ONLY_FRAMING_WORDS,
     DOCUMENT_TYPES,
@@ -35,7 +36,6 @@ from server.cognition.document_cues import (
 from server.cognition.recall_cues import content_words
 from server.llm_transport import ollama_embed
 from server.memory.document_answer import holds_a_definition
-from server.memory.document_definitions import defined_term
 from server.memory.document_extract import MINUTES
 from server.memory.document_language import Language, detect_language
 from server.memory.document_lexical import fold_lexical, unit_keys, unit_phrases

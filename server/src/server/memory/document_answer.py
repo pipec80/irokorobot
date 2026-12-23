@@ -27,6 +27,7 @@ from dataclasses import dataclass
 import re
 from typing import TYPE_CHECKING, Final
 
+from server.cognition.definition_cues import QUESTION_VERBS, defined_term, defines
 from server.cognition.document_cues import FRAMING_WORDS, NUMBER_WORDS
 from server.cognition.recall_cues import content_words
 from server.cognition.response_plan import (
@@ -53,7 +54,6 @@ from server.cognition.response_plan import (
     DOCUMENT_TOO_LONG_EXCEPTION,
     NOT_IN_DOCUMENTS,
 )
-from server.memory.document_definitions import QUESTION_VERBS, defined_term, defines
 from server.memory.document_extract import DOUBTFUL_OCR_BELOW
 from server.memory.document_language import detect_language
 from server.memory.document_secrets import PIECE_JOINS, flags_secret, flags_secret_joined

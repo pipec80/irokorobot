@@ -7,7 +7,7 @@ the definition. Invented text only.
 from __future__ import annotations
 
 import pytest
-from server.memory.document_definitions import defined_term, defines
+from server.cognition.definition_cues import defined_term, defines
 
 pytestmark = pytest.mark.unit
 
