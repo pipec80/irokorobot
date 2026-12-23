@@ -34,7 +34,7 @@ _START: Final = re.compile(
     r"(?P<name>[\w-]+(?:\.(?!www\.)[\w-]+){0,20})",  # «antes.www.…» starts at «www»
     re.IGNORECASE,
 )
-_PORT: Final = re.compile(r":\d{1,5}(?![^\W_]|[.,]\d)")  # not «:2ml», not «:2.5»
+_PORT: Final = re.compile(r":\d{4,5}(?![^\W_]|[.,]\d)")  # fewer digits may be a dose («:20 gotas»)
 # A path, a fragment or a query «?name=». It ends at any sign that is not listed here, and at a
 # punctuation mark glued to a letter or a digit (a full stop before a file extension aside).
 _PATH: Final = re.compile(

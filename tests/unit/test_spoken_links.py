@@ -74,7 +74,7 @@ _ADDRESSES = (
     "WWW.Estafa.Example",
     "estafa.xyz:8080",
     "192.168.1.5/panel",
-    "192.168.1.5:80",
+    "192.168.1.5:8080",
     "yo@estafa.com/premio",
     "yo@estafa.com?id=1",
     "estafa.xn--p1ai/premio",
@@ -559,7 +559,7 @@ _KNOWN = (
     "canario.com",
     "canario.gob.cl/pagar",
     "estafa.xyz?id=1",
-    "192.168.1.5:80",
+    "192.168.1.5:8080",
     "yo@estafa.com/premio",
     "canario.com.ar:8080",
 )
@@ -689,3 +689,17 @@ async def test_nothing_said_is_ever_flagged_by_the_guards(monkeypatch: pytest.Mo
         for reply in _spoken_routes(text, client):
             assert not flags_secret(reply), (seed, text, reply)
             assert not gives_an_order(reply), (seed, text, reply)
+
+
+@pytest.mark.parametrize(
+    "written, said",
+    [
+        ("Ver www.canario.cl:2 al día.", "Ver un enlace: 2 al día."),
+        ("Ver www.canario.cl:20 gotas.", "Ver un enlace: 20 gotas."),
+        ("Ver canario.com:500 mg.", "Ver un enlace: 500 mg."),
+        ("Entra a 192.168.1.5:80 hoy.", "Entra a 192.168.1.5:80 hoy."),
+        ("Ver canario.com:8080/pagar hoy.", "Ver un enlace hoy."),
+    ],
+)
+def test_a_dose_glued_after_an_address_is_no_port(written: str, said: str) -> None:
+    assert say_links(written) == said
