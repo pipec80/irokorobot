@@ -53,6 +53,7 @@ from server.cognition.response_plan import (
     DOCUMENT_TOO_LONG_EXCEPTION,
     NOT_IN_DOCUMENTS,
 )
+from server.memory.document_definitions import QUESTION_VERBS, defined_term, defines
 from server.memory.document_extract import DOUBTFUL_OCR_BELOW
 from server.memory.document_language import detect_language
 from server.memory.document_secrets import PIECE_JOINS, flags_secret, flags_secret_joined
@@ -89,6 +90,7 @@ __all__ = [
     "body_sentences",
     "cap_answer",
     "gives_an_order",
+    "holds_a_definition",
     "holds_a_limit",
     "word_document",
     "word_listing",
@@ -333,6 +335,12 @@ def body_sentences(body: str) -> list[BodySentence]:
     return sentences
 
 
+def holds_a_definition(body: str, term: tuple[str, ...]) -> bool:
+    """Whether a sentence of *body* that may be read aloud defines *term* (the search's order for
+    a definition question)."""
+    return any(unit.kept and defines(unit.text, term) for unit in _units(body))
+
+
 def _variants(word: str) -> set[str]:
     if len(word) < _MIN_PLURAL:
         return {word}
@@ -539,31 +547,62 @@ def _render(found: Sequence[_Found], groups: Sequence[tuple[int, list[_Unit]]]) 
     return text
 
 
-def _best_picks(
-    found: Sequence[_Found], words: frozenset[str], wanted: Language | None = None
-) -> list[_Pick]:
-    """The best-matching sentence, and a second one that matches as well and fits, in order.
-
-    Among sentences of the same score those of the *wanted* language (the question's) come
-    first, so a bilingual document answers from its Spanish sections first (ADR 0043 decision 5);
-    otherwise the hit order stands.
-
-    Empty when the question shares no word with any sentence (and had words to share); with no
-    word to match (the title held them all) the first sentence is the answer.
-    """
-    scored = [
+def _scored(found: Sequence[_Found], words: frozenset[str]) -> list[tuple[int, int, int]]:
+    """``(score, section, sentence)`` of every sentence that may be read aloud."""
+    return [
         (_score(unit.text, words), si, ui)
         for si, section in enumerate(found)
         for ui, unit in enumerate(section.units)
         if unit.kept
     ]
+
+
+def _tied(
+    found: Sequence[_Found], scored: Sequence[tuple[int, int, int]], wanted: Language | None
+) -> list[_Pick]:
+    """The sentences of the top score, those of the *wanted* language first; else the hit order."""
     top = max(score for score, _, _ in scored)
-    if top == 0:
-        return [] if words else [scored[0][1:]]
     tied = [(si, ui) for score, si, ui in scored if score == top]
     # A stable sort: the wanted language leads, each group keeps the hits' order.
     tied.sort(key=lambda pick: found[pick[0]].section.language != wanted)
-    best = tied[:_MAX_SENTENCES]
+    return tied
+
+
+def _definition(
+    found: Sequence[_Found],
+    words: frozenset[str],
+    wanted: Language | None,
+    term: tuple[str, ...],
+) -> _Pick | None:
+    """The first sentence of the top score that defines *term*, the question's verb not counted."""
+    for si, ui in _tied(found, _scored(found, words - QUESTION_VERBS), wanted):
+        if defines(found[si].units[ui].text, term):
+            return si, ui
+    return None
+
+
+def _best_picks(
+    found: Sequence[_Found],
+    words: frozenset[str],
+    wanted: Language | None = None,
+    term: tuple[str, ...] | None = None,
+) -> list[_Pick]:
+    """The best-matching sentence, and a second one that matches as well and fits, in order.
+
+    Among sentences of the same score those of the *wanted* language (the question's) come
+    first, so a bilingual document answers from its Spanish sections first (ADR 0043 decision 5);
+    otherwise the hit order stands. For a definition question (*term*), the first of them that
+    defines it is the answer, alone (Plan 0094).
+
+    Empty when the question shares no word with any sentence (and had words to share); with no
+    word to match (the title held them all) the first sentence is the answer.
+    """
+    if term is not None and (defining := _definition(found, words, wanted, term)) is not None:
+        return [defining]
+    scored = _scored(found, words)
+    if max(score for score, _, _ in scored) == 0:
+        return [] if words else [scored[0][1:]]
+    best = _tied(found, scored, wanted)[:_MAX_SENTENCES]
     picked = [best[0]]
     for extra in best[1:]:
         if _readable(found, extra) and (
@@ -652,9 +691,10 @@ def _compose(
     words: frozenset[str],
     wanted: Language | None,
     alike: int = 0,
+    term: tuple[str, ...] | None = None,
 ) -> str:
     """The answer from the found sections: the opening, the quotation, the caveat."""
-    picks = _best_picks(found, words, wanted)
+    picks = _best_picks(found, words, wanted, term)
     if not picks:
         return DOCUMENT_NO_SENTENCE.format(title=title)
     readable = all(_readable(found, pick) for pick in picks)
@@ -720,7 +760,8 @@ async def word_document(client: httpx.AsyncClient, question: str, search: Docume
     asked = frozenset(content_words(normalize_spanish(question)))
     words = asked - title_words - FRAMING_WORDS - search.picked
     title = say_links(title)
-    return _compose(title, found, words, detect_language(question), search.alike)
+    language, term = detect_language(question), defined_term(question)
+    return _compose(title, found, words, language, search.alike, term)
 
 
 # --- the outline of a document (Plan 0092 Task 14, ADR 0043 decision 5) ---------------------------

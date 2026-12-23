@@ -34,6 +34,8 @@ from server.cognition.document_cues import (
 )
 from server.cognition.recall_cues import content_words
 from server.llm_transport import ollama_embed
+from server.memory.document_answer import holds_a_definition
+from server.memory.document_definitions import defined_term
 from server.memory.document_extract import MINUTES
 from server.memory.document_language import Language, detect_language
 from server.memory.document_lexical import fold_lexical, unit_keys, unit_phrases
@@ -463,6 +465,17 @@ async def _gated(
     return [(by_id[section_id], distances.get(section_id)) for section_id in order], rejected
 
 
+def _definitions_first(
+    query: str, qualified: list[tuple[DocumentSection, float | None]]
+) -> list[tuple[DocumentSection, float | None]]:
+    """For a definition question, the qualified sections that define its term before the others,
+    so the cut to ``DOCUMENT_MAX_RESULTS`` keeps them (Plan 0094); else the order as it is."""
+    term = defined_term(query)
+    if term is None:
+        return qualified
+    return sorted(qualified, key=lambda pair: not holds_a_definition(pair[0].body, term))
+
+
 def _one_source(scope: Sequence[int] | None, answered: Sequence[int]) -> int | None:
     """The one source the answer came from: that of its hits, else the single one in scope."""
     if len(set(answered)) == 1:
@@ -542,7 +555,10 @@ async def search_documents(
         cue, lexical, side, scope, production_document_gate() if gate is None else gate
     )
     kept = capped(
-        qualified, key=_page_key, total=DOCUMENT_MAX_RESULTS, per_key=DOCUMENT_MAX_HITS_PER_PAGE
+        _definitions_first(cue.query, qualified),
+        key=_page_key,
+        total=DOCUMENT_MAX_RESULTS,
+        per_key=DOCUMENT_MAX_HITS_PER_PAGE,
     )
     return SourcedSearch(
         scope_found=True,
