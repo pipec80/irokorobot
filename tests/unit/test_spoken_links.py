@@ -70,6 +70,7 @@ _ADDRESSES = (
     "canario.ru",
     "canario.com.ar",
     "canario.shop",
+    "estafa.tk/pagar",
     "WWW.Estafa.Example",
     "estafa.xyz:8080",
     "192.168.1.5/panel",
@@ -166,6 +167,8 @@ def test_what_only_looks_like_an_address_is_left_alone(text: str) -> None:
     "text, said",
     [
         ("Visita canario.com.", "Visita un enlace."),
+        ("https://www.banco.com.evil.tk/x", "un enlace. un enlace"),
+        ("Ver canario.icu y canario.biz.", "Ver un enlace y un enlace."),
         ("Visita (www.canario.cl), hoy.", "Visita (un enlace), hoy."),
         ("Dice «http://canario.cl/a».", "Dice «un enlace»."),
         ('Dice "canario.org/a/".', 'Dice "un enlace".'),

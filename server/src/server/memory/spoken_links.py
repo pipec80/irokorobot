@@ -21,7 +21,7 @@ LINK_SPOKEN: Final = "un enlace"
 # «.no», «.co», «.cc» are left out on purpose). Punycode («xn--…») counts too.
 _ENDINGS: Final = frozenset(
     {"com", "net", "org", "info", "edu", "gov", "gob", "cl", "ar", "mx", "pe", "br", "uy", "ru",
-     "xyz", "shop", "online", "site", "ly", "app", "io"}
+     "xyz", "shop", "online", "site", "ly", "app", "io", "tk", "icu", "biz"}
 )  # fmt: skip
 # A label that is one of these is a word of the text, not of a name with no listed ending.
 _CAUTION_LABELS: Final = frozenset({"no", "ni", "sin", "salvo", "nunca", "excepto", "solo"})
@@ -106,8 +106,9 @@ def say_links(text: str) -> str:
 
     An address starts with ``scheme://`` or ``www.``, or is a bare name with a listed ending
     (``_ENDINGS``), or an IPv4 number with a port or a path; an e-mail address is one only with a
-    path or a query after it. Words glued after an address are said, after a space. Known limit:
-    a bare name with any other ending is read as written, even with a path, a port or a query.
+    path or a query after it. Words glued after an address are said, after a space.
+    Known limits (in doubt the text is said): a bare name with any other ending is read as written,
+    path and all; «https://x.no/a» leaves «no/a» audible, «https://y.Otro.zz/a» «Otro.zz/a».
 
     Args:
         text: Text of a document about to be spoken.
