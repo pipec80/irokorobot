@@ -1,139 +1,113 @@
 """The one change made to a document's text before it is spoken: a web address is said as a link.
 
 A scam address is never read out (Plan 0094). Only what is spoken goes through here: stored text,
-search and the guards read the original. A link never swallows the words after it: an address
-ends where punctuation glued to it opens a clause («…/a.Salvo si tiene fiebre»), and
-``keeps_cautions`` is the second net that every caution word was said. Pure text, no I/O; nothing
-here logs a text.
+search and the guards read the original. One principle: when in doubt the address ends and the
+text is said; a scrap of a path left audible is harmless, a lost word is not. Pure text, no I/O;
+nothing here logs a text.
 """
 
 from __future__ import annotations
 
-from collections import Counter
 import re
 from typing import Final
 
-from server.memory.document_sections import LEAD_MARKERS, RUN_MARKERS, TRAILING_OPENERS
-from server.text_keys import fold_name, visible_text
+from server.text_keys import visible_text
 
-__all__ = ["CAUTION_PATTERNS", "LINK_SPOKEN", "keeps_cautions", "say_links"]
+__all__ = ["LINK_SPOKEN", "say_links"]
 
 #: What is said in place of a web address.
 LINK_SPOKEN: Final = "un enlace"
-#: An exception or a negation that must never be lost (patterns, as written).
-CAUTION_PATTERNS: Final = (
-    "no", "nunca", "jam[aá]s", "tampoco", "ni", "sin", "excepto", "salvo", "a menos que",
+# The endings that make a bare name an address: none is a Spanish word or a unit («.es», «.de»,
+# «.no», «.co», «.cc» are left out on purpose). Punycode («xn--…») counts too.
+_ENDINGS: Final = frozenset(
+    {"com", "net", "org", "info", "edu", "gov", "gob", "cl", "ar", "mx", "pe", "br", "uy", "ru",
+     "xyz", "shop", "online", "site", "ly", "app", "io"}
 )  # fmt: skip
-# Endings that make a bare name an address; any other needs a path, a query or a port after it.
-_DOMAIN_ENDINGS: Final = frozenset({"com", "net", "org", "info", "edu", "gov", "gob", "cl"})
-# What closes the sentence around an address, not the address.
-_AFTER_ADDRESS: Final = ".,;:!?…)]}'\u2019»\u201d\""
-_IPV4: Final = re.compile(r"(?:\d{1,3}\.){3}\d{1,3}")
+# A label that is one of these is a word of the text, not of a name with no listed ending.
+_CAUTION_LABELS: Final = frozenset({"no", "ni", "sin", "salvo", "nunca", "excepto", "solo"})
 
-# A word followed by none of these (a port and a query too) stands on its own: it is no piece
-# of an address («estafa.no:8080»).
-_WHOLE: Final = r"(?![\w/=&%@#_+~-]|\.\w|:\d|\?[\w%-]+=)"
-_ACCENTED: Final = {"a": "á", "e": "é", "i": "í", "o": "ó", "u": "ú"}
-
-
-def _loose(phrase: str) -> str:
-    """A folded phrase as a pattern that takes its accents, composed or not."""
-    return "".join(
-        f"[{char}{_ACCENTED[char]}]\u0301?"
-        if char in _ACCENTED
-        else r"\s+"
-        if char == " "
-        else char
-        for char in phrase
-    )
-
-
-# Every phrase that opens an exception or a negation, the longest first.
-_PHRASES: Final = "|".join(
-    map(
-        _loose,
-        sorted(
-            {*TRAILING_OPENERS, *LEAD_MARKERS, *RUN_MARKERS, "tampoco", "ni", "sin"},
-            key=lambda phrase: (-len(phrase), phrase),
-        ),
-    )
-)
-_CAUTION_PHRASE: Final = rf"(?:(?:y|{_loose('eso si')}|ojo)\s+)*(?:{_PHRASES}){_WHOLE}"
-# A new sentence: a capital and lower-case letters («Además»), never a domain ending («.Com»).
-_NEW_SENTENCE: Final = (
-    rf"(?-i:(?!(?i:{'|'.join(sorted(_DOMAIN_ENDINGS))}){_WHOLE})"
-    rf"[A-ZÁÉÍÓÚÑÜ][a-záéíóúñü\u0301]+{_WHOLE})"
-)
-# Where an address ends although no space follows it: a closing mark glued to a new sentence or
-# a caution phrase, or any other sign that is no part of an address glued to a caution phrase.
-_CLOSING: Final = r"[.,;:!?…)]"
-_OTHER_SIGN: Final = r"[^\s\w/=&%@#_+~\-.,;:!?…)]"
-_STOP: Final = (
-    rf"(?:{_CLOSING}(?={_NEW_SENTENCE}|{_CAUTION_PHRASE})|(?={_OTHER_SIGN}{_CAUTION_PHRASE}))"
-)
-_GLUE: Final = rf"(?P<glue>{_STOP})?"
-_BODY: Final = rf"(?:(?!{_STOP})[^\s<>«»\"“”])"
-# A dot of the name itself ends it only before a caution phrase, or after a known ending before a
-# new sentence («x.com.Además»): a capital label («www.Canario.Example») is still the address.
-_AFTER_ENDING: Final = "|".join(rf"(?<={ending})" for ending in sorted(_DOMAIN_ENDINGS))
-_LABEL_DOT: Final = rf"(?!\.{_CAUTION_PHRASE}|(?:{_AFTER_ENDING})\.{_NEW_SENTENCE})\."
-# An e-mail address is matched first, so it is left as it is unless a path or a query follows it.
-# Then ``scheme://…``, and a dotted name with the port and path after it, which ``_is_address``
-# judges. The bounds keep the search linear on a long token.
-_ADDRESS: Final = re.compile(
-    rf"(?:(?P<mail>(?<![\w.+-])[\w.+-]{{1,64}}@[\w-]+(?:{_LABEL_DOT}[\w-]+)+)"
-    rf"(?P<mail_rest>(?:(?!{_STOP})[/?#]{_BODY}*)?)"
-    rf"|(?P<url>[a-z][a-z0-9+.-]{{0,30}}://{_BODY}+)"
-    rf"|(?<![\w@-])(?P<host>[\w-]+(?:{_LABEL_DOT}[\w-]+)+)"
-    rf"(?P<rest>(?::\d{{1,5}})?(?:(?!{_STOP})[/?#]{_BODY}*)?))"
-    rf"{_GLUE}",
+# Where an address may start: an e-mail's «local@», «scheme://» (with its user) or a dotted name.
+# The bounds keep the search linear on a long token.
+_START: Final = re.compile(
+    r"(?<![\w@-])"
+    r"(?:(?P<mail>[\w.+-]{1,64}@)|(?P<scheme>[a-z][a-z0-9+.-]{0,30}://(?:[^\s/@<>]{0,100}@)?))?"
+    r"(?P<name>[\w-]+(?:\.(?!www\.)[\w-]+){0,20})",  # «antes.www.…» starts at «www»
     re.IGNORECASE,
 )
-# A caution word that stands on its own, not as a piece of an address.
-_KEPT: Final = re.compile(rf"(?<![\w/=&%@#_+~-]){_CAUTION_PHRASE}", re.IGNORECASE)
+_PORT: Final = re.compile(r":\d{1,5}(?![^\W_]|[.,]\d)")  # not «:2ml», not «:2.5»
+# A path, a fragment or a query «?name=». It ends at any sign that is not listed here, and at a
+# punctuation mark glued to a letter or a digit (a full stop before a file extension aside).
+_PATH: Final = re.compile(
+    r"(?:[/#]|\?(?=[\w%-]+=))"
+    r"(?:[\w\-~%&=+@$#/]|\?(?=[\w%-]+=)"
+    r"|\.(?=(?:html?|php|aspx|pdf|jpe?g|png|gif)(?![^\W_]))"
+    r"|[.,;:!?…)\]](?![^\W_]))*",
+    re.IGNORECASE,
+)
+_IPV4: Final = re.compile(r"(?:\d{1,3}\.){3}\d{1,3}")
+# What closes the sentence around an address, not the address.
+_MARKS: Final = re.compile(r"[.,;:!?…)\]}]*")
+_AFTER_ADDRESS: Final = ".,;:!?…)]}'\u2019»\u201d\""
+# After these no space is added: the text already closes there.
+_CLOSERS: Final = "'\u2019»\u201d\""
 
 
-def _is_address(host: str, rest: str) -> bool:
-    """Whether a dotted name is a web address: «www.…», a known ending, or a path, a query or a
-    port after an ending of letters (or a path or a port after an IPv4 number)."""
-    name = host.casefold()
-    ending = name.rsplit(".", 1)[-1]
-    if name.lstrip("-_").startswith("www.") or ending in _DOMAIN_ENDINGS:
-        return True
-    if _IPV4.fullmatch(name):
-        return rest.startswith(("/", ":"))
-    if not rest.startswith(("/", "?", "#", ":")):
-        return False
-    # «12.5/100» and «c.c/kg» are no address: an ending has two letters or more.
-    return ending.startswith("xn--") or (len(ending) > 1 and ending.isalpha())
+def _listed(label: str) -> bool:
+    name = label.casefold()
+    return name in _ENDINGS or name.startswith("xn--")
 
 
-def _as_said(match: re.Match[str]) -> str:
-    """One match as it is spoken: an address becomes a link, anything else stays."""
-    found = match.group()
-    glue = match["glue"]
-    written = found[: len(found) - len(glue or "")]
-    address = written.rstrip(_AFTER_ADDRESS)
-    if match["mail"] is not None:
-        is_link = len(address) > len(match["mail"])
-    else:
-        is_link = match["url"] is not None or _is_address(
-            match["host"], address[len(match["host"]) :]
-        )
-    if not is_link:
-        return found
-    space = "" if glue is None else " "  # the words glued after the link are said apart
-    return f"{LINK_SPOKEN}{written[len(address) :]}{glue or ''}{space}"
+def _host_labels(labels: list[str], *, led: bool) -> int:
+    """How many of *labels* are the host; ``0`` when they are no address.
+
+    It ends at a listed ending, or at the last of several («gob.cl», «com.ar»). With none, only a
+    name *led* by «scheme://» or «www.» is a host, up to a caution word or a label that starts
+    with a capital after a lower-case one.
+    """
+    listed = [index for index in range(1, len(labels)) if _listed(labels[index])]
+    if listed:
+        end = listed[0] + 1
+        while end in listed:
+            end += 1
+        return end
+    if not led:
+        return 0
+    first_free = 2 if labels[0].casefold() == "www" else 1  # the name itself is never a word
+    for index in range(first_free, len(labels)):
+        new_sentence = labels[index][0].isupper() and labels[index - 1].islower()
+        if new_sentence or labels[index].casefold() in _CAUTION_LABELS:
+            return index
+    return len(labels)
+
+
+def _address_end(text: str, found: re.Match[str]) -> int | None:
+    """Where the address starting at *found* ends; ``None`` when it is no address."""
+    name = found["name"]
+    if found["mail"]:  # an e-mail is left as written unless a path or a query follows it
+        path = _PATH.match(text, found.end())
+        return path.end() if path else None
+    labels = name.split(".")
+    led = found["scheme"] is not None or (len(labels) > 1 and labels[0].casefold() == "www")
+    kept = _host_labels(labels, led=led)
+    if not kept and not _IPV4.fullmatch(name):
+        return None
+    end = found.start("name") + len(".".join(labels[: kept or len(labels)]))
+    port = _PORT.match(text, end)
+    path = _PATH.match(text, port.end() if port else end)
+    if not kept and not (port or (path and path[0].startswith("/"))):
+        return None  # a bare IPv4 alone is a number
+    if path:
+        return path.end()
+    return port.end() if port else end
 
 
 def say_links(text: str) -> str:
     """*text* as it is spoken: each web address said as «un enlace».
 
-    An address is ``scheme://…``, ``www.…``, a bare domain ending in one of ``_DOMAIN_ENDINGS``,
-    or any other name with a path, a query, a fragment or a port after it (an IPv4 number needs a
-    path or a port; an e-mail address a path, a query or a fragment). The punctuation that closes
-    the sentence stays, and so does every word glued after it. Known limit: a bare name with an
-    unlisted ending and nothing after it («estafa.shop») is read as written.
+    An address starts with ``scheme://`` or ``www.``, or is a bare name with a listed ending
+    (``_ENDINGS``), or an IPv4 number with a port or a path; an e-mail address is one only with a
+    path or a query after it. Words glued after an address are said, after a space. Known limit:
+    a bare name with any other ending is read as written, even with a path, a port or a query.
 
     Args:
         text: Text of a document about to be spoken.
@@ -143,22 +117,20 @@ def say_links(text: str) -> str:
         it holds no address.
     """
     visible = visible_text(text)
-    said = _ADDRESS.sub(_as_said, visible)
-    return text if said == visible else said
-
-
-def _cautions(text: str) -> Counter[str]:
-    return Counter(" ".join(fold_name(found).split()) for found in _KEPT.findall(text))
-
-
-def keeps_cautions(original: str, said: str) -> bool:
-    """Whether every caution word of *original* that stands on its own is still in *said*.
-
-    Args:
-        original: A quotation as the document writes it.
-        said: The same quotation as ``say_links`` words it.
-
-    Returns:
-        ``False`` when an exception or a negation was lost: nothing of it may then be quoted.
-    """
-    return not _cautions(visible_text(original)) - _cautions(said)
+    parts: list[str] = []
+    done = position = 0
+    while found := _START.search(visible, position):
+        end = _address_end(visible, found)
+        if end is None:
+            position = found.end()
+            continue
+        end = found.start() + len(visible[found.start() : end].rstrip(_AFTER_ADDRESS))
+        parts += (visible[done : found.start()], LINK_SPOKEN)
+        closing = _MARKS.match(visible, end)
+        after = closing.end() if closing else end
+        following = visible[after : after + 1]
+        if following and not following.isspace() and following not in _CLOSERS:
+            parts += (visible[end:after], " ")  # what follows is said apart
+            end = after
+        done = position = end
+    return "".join((*parts, visible[done:])) if parts else text

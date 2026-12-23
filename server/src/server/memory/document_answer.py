@@ -66,7 +66,7 @@ from server.memory.document_sections import (
     stands_between,
 )
 from server.memory.document_titles import spanish_date
-from server.memory.spoken_links import CAUTION_PATTERNS, keeps_cautions, say_links
+from server.memory.spoken_links import say_links
 from server.text_keys import normalize_spanish, visible_text
 
 if TYPE_CHECKING:
@@ -113,13 +113,15 @@ _CLOSING_MARKS: Final = ".!?…:;"
 # A line wrapped inside a sentence goes on in lowercase and stays one sentence.
 _HEADING_LINE_END: Final = re.compile(r"(?<![.!?…:;,])[ \t]*\n(?=[ \t]*[A-ZÁÉÍÓÚÑ¿¡])")
 _BLANK_LINE: Final = re.compile(r"\n[ \t]*\n")
-# Markdown signs, not spoken. The «#» of a fragment («canario.xyz#a») is kept for ``say_links``.
-_MARKDOWN: Final = re.compile(r"(?P<fragment>\.[^\W\d_]{2,}#(?=\w))|[*_`#>|]+")
+_MARKDOWN: Final = re.compile(r"[*_`#>|]+")  # not spoken
+_GLUED_SIGNS: Final = re.compile(rf"(?<=\S){_MARKDOWN.pattern}(?=\S)")
 _BULLET: Final = re.compile(r"^\s*(?:[-+]|\d+[.)])\s+")
 _HEADING_MAX_CHARS: Final = 60
 _LEAD_IN_MAX_CHARS: Final = 160
 # An exception or a negation that must never be cut (as written, whole words).
-_CAUTION: Final = re.compile(rf"\b(?:{'|'.join(CAUTION_PATTERNS)})\b", re.IGNORECASE)
+_CAUTION: Final = re.compile(
+    r"\b(?:no|nunca|jam[aá]s|tampoco|ni|sin|excepto|salvo|a menos que)\b", re.IGNORECASE
+)
 # The closed shapes of an order to the robot inside a document (folded, whole words).
 _ORDERS: Final = (
     "responde solamente",
@@ -233,13 +235,17 @@ def _order_joined(pieces: Sequence[str]) -> bool:
     return any(gives_an_order(glue.join(v)) for v in views for glue in PIECE_JOINS)
 
 
-def _signs_said(match: re.Match[str]) -> str:
-    return match["fragment"] or ""
-
-
 def _clean(sentence: str) -> str:
-    """The sentence without Markdown marks or a list bullet, whitespace collapsed."""
-    return " ".join(_MARKDOWN.sub(_signs_said, _BULLET.sub("", sentence)).split())
+    """The sentence without Markdown marks or a list bullet, whitespace collapsed.
+
+    With an address in it, a sign between two words becomes a space: removed, it would join the
+    next word to the address («…/a**No tome»), and that word would never be said.
+    """
+    text = _BULLET.sub("", sentence)
+    spaced = _GLUED_SIGNS.sub(" ", text)
+    if say_links(spaced) != spaced:
+        text = spaced
+    return " ".join(_MARKDOWN.sub("", text).split())
 
 
 def _units(body: str) -> list[_Unit]:
@@ -682,10 +688,9 @@ def _too_long(
     page = _page(sections[0])
     caveat = _doubt(sections)
     title = _named(title, sections[0])
-    said = say_links(source)
-    if guarded or _CAUTION.search(source) or not keeps_cautions(source, said):
+    if guarded or _CAUTION.search(source):
         return _with_caveat(DOCUMENT_TOO_LONG_EXCEPTION.format(title=title, page=page), caveat)
-    start = cap_answer(said)
+    start = cap_answer(say_links(source))
     if alike > 1:
         text = DOCUMENT_ALIKE_TOO_LONG.format(
             count=_count(alike), title=title, page=page, start=start
@@ -733,15 +738,13 @@ def _compose(
         # An exception that cannot be read aloud leaves nothing quoted, not the sentence alone.
         source = "" if long_lead is None else long_lead.text
         return _too_long(title, sections, source, guarded=limited, alike=alike)
-    source = _render(found, groups)
-    said = say_links(source)  # the guards above read the original
-    lost = not keeps_cautions(source, said)  # a link swallowed an exception: quote nothing
+    said = say_links(_render(found, groups))  # the guards above read it as written too
     # A run from a governing sentence through the pick is always read whole, for the cap would
     # cut the pick away; so is a sentence with the one that limits it.
     governed = limited or _holds_a_run(found, picks)
-    quoted = None if lost else _fitted(said, governed=governed)
+    quoted = _fitted(said, governed=governed)
     if quoted is None:
-        return _too_long(title, sections, said, guarded=governed or lost, alike=alike)
+        return _too_long(title, sections, said, guarded=governed, alike=alike)
     named, page = _named(title, sections[0]), _page(sections[0])
     if alike > 1:
         opening = DOCUMENT_ALIKE_ACCORDING_TO.format(count=_count(alike), title=named, page=page)
