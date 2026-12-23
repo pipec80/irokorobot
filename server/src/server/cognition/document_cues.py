@@ -20,6 +20,8 @@ from enum import StrEnum
 import re
 from typing import Final
 
+from server.cognition.definition_cues import defined_term
+from server.cognition.document_types import DOCUMENT_TYPES
 from server.cognition.household_request import has_question_mark, states_a_request
 from server.cognition.recall_cues import CueStrength, content_words, specific_words
 from server.cognition.spoken_dates import day_month_label
@@ -41,22 +43,6 @@ __all__ = [
     "number_tokens",
 ]
 
-#: The closed list of document types a cue may name (folded).
-DOCUMENT_TYPES: Final = (
-    "manual",
-    "receta",
-    "documento",
-    "instructivo",
-    "guia",
-    "carta",
-    "informe",
-    "contrato",
-    "nota",
-    "folleto",
-    "papel",
-    # A real session asked about «la epicrisis» of a stored file (Plan 0092 Task 18).
-    "epicrisis",
-)
 _TYPES: Final = "|".join(DOCUMENT_TYPES)
 #: Words of a question that only frame it, folded: they say nothing about what it asks. The
 #: answer's scoring and the search's word-hit count both leave them out.
@@ -193,6 +179,8 @@ class DocumentCue:
             document's outline, not a quoted sentence.
         listing: ``True`` for «¿qué documentos tienes?»: the answer is the count and the first
             titles of the owner's documents (Plan 0093 D-26); no name, no query.
+        term: The term of a definition question (``definition_cues.defined_term``, read on the
+            whole message, as the answer reads it), else ``None``.
         followup: ``True`` for «¿y qué dice el informe sobre …?»: no document is named, so the
             route reads the one of its follow-up slot, or nothing (Plan 0093 D-27).
     """
@@ -207,6 +195,7 @@ class DocumentCue:
     picked: frozenset[str] = frozenset()
     listing: bool = False
     followup: bool = False
+    term: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -288,6 +277,7 @@ def _cue(
         named_number=split.number,
         named_date=split.day,
         picked=split.picked,
+        term=defined_term(message),
     )
 
 

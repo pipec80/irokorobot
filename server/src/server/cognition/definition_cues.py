@@ -2,8 +2,9 @@
 
 «¿Qué es un relé?» names one word the whole document repeats, so every sentence that says it
 ties, and the hit order used to decide. A sentence that defines the term goes first: «Un relé es
-un interruptor…», «relé (…) [3] consiste en…»; «relé es activado…» does not define. Pure text,
-no model and no I/O; nothing here logs a text.
+un interruptor…», «relé (…) [3] consiste en…»; «relé es activado…» does not define. Both shapes
+are strict: a question or a sentence in doubt is left as it was. Pure text, no model and no I/O;
+nothing here logs a text.
 """
 
 from __future__ import annotations
@@ -13,55 +14,75 @@ import re
 from typing import Final
 import unicodedata
 
+from server.cognition.document_types import DOCUMENT_TYPES
 from server.cognition.recall_cues import content_words
 from server.text_keys import normalize_spanish, visible_text
 
-__all__ = ["QUESTION_VERBS", "defined_term", "defines"]
+__all__ = ["defined_term", "defines"]
 
-#: The verbs a definition question is asked with: no sentence answers it by repeating them.
-QUESTION_VERBS: Final = frozenset({"son", "significa", "significan", "quiere", "quieren", "decir"})
+_DETERMINERS: Final = "un|una|unos|unas|el|la|los|las"
 
-_DETERMINER: Final = r"(?:un|una|unos|unas|el|la|los|las)"
-# Read on the folded question («que es un rele segun mis documentos»).
+# --- the question, read folded («segun mi documentacion que es un rele») --------------------------
+_FILLERS: Final = r"(?:(?:iroko|oye|por favor|a ver|y|dime) )*"
+# A word of a document's name: never «que», a determiner, a pronoun or a verb of saying or knowing.
+_NAME: Final = (
+    rf"(?!(?:{_DETERMINERS}|lo|algo|hay|que|es|son|me|te|se|no|ni|a|como|cuando|donde|cual|cuanto"
+    r"|dice|dicen|dijo|dijeron|decia|decian|diga|digan|pone|ponen|explica|explican|cuenta|cuentan"
+    r"|indica|indican|menciona|muestra|ensena|sabes|sabe|saben|creo|cree|creen|parece|pienso"
+    r"|piensa|asegura|afirma|advierte|avisa|aclara|recomienda)(?!\w))\w+"
+)
+_OF: Final = rf"(?: (?:de|del|para)(?: (?:el|la|los|las))? {_NAME}){{0,2}}"
+# A collection («mis documentos») takes no name of its own; a type («el manual básico») does.
+_SOURCE: Final = (
+    rf"(?:(?:documentacion|documentos|papeles){_OF}"
+    rf"|(?:{'|'.join(DOCUMENT_TYPES)})(?: {_NAME})?{_OF}(?: \d+)?)"
+)
+# Where to look, said before the question. No preposition may stand right before «qué».
+_FRAMING: Final = (
+    rf"(?:segun|(?:busca(?:me)? )?en) (?:mis?|el|la|los|las) {_SOURCE}"
+    r"(?<! de)(?<! del)(?<! para)(?<! por)(?<! a)(?<! en)(?<! con)(?<! sin)(?<! sobre) "
+)
 _QUESTION: Final = re.compile(
-    r"(?:^| )que (?:es|son|significan?|quieren? decir)"
-    rf"(?: {_DETERMINER})? (?P<term>.+)$"
+    rf"^{_FILLERS}(?:{_FRAMING}{_FILLERS})?que (?:es|son|significan?|quieren? decir)"
+    rf"(?: (?:{_DETERMINERS}))? (?P<term>.+?)(?: (?:iroko|por favor))*$"
 )
 # Where the question stops naming the term and says where to look.
 _WHERE: Final = re.compile(
-    r" (?:segun|(?:en|de) (?:mis?|el|la|los|las) (?:documentos?|documentacion|manual|papeles))\b.*$"
+    r" (?:segun|(?:en|de) (?:mis?|el|la|los|las) (?:documentos?|documentacion|manual|papeles)"
+    r"|del (?:documento|manual))(?!\w).*$"
 )
 # A «term» that opens like this points at something said before («¿qué es eso?»).
 _POINTING: Final = frozenset({"lo", "eso", "esto", "aquello"})
-#: What must follow the term: «es / son» with a determiner, or a defining verb.
+
+# --- the sentence, read without accents, its case kept --------------------------------------------
+#: What must follow the term: «es / son» with a determiner, or a defining verb. «Es el que
+#: falla» and «es una vez al día» say something else.
 _DEFINING: Final = (
-    r"(?:(?:es|son) (?:un|una|unos|unas|el|la|los|las|aquel|aquella)"
-    r"|significan?|se definen? como|consisten? en|se refieren? al?)(?!\w)"
+    r"(?:(?:es|son) (?:un|una|unos|unas|el|la|los|las|aquel|aquella)(?!\w)"
+    r"(?! que(?!\w)| (?:\w+ )?(?:vez|veces)(?!\w))"
+    r"|(?:significan?|se definen? como|consisten? en|se refieren? al?)(?!\w))"
 )
-# Words before the term that make it part of something else («la bobina del relé es un…») or of
-# a clause («si el relé es el antiguo»).
-_OF_ANOTHER: Final = re.compile(
-    r"(?<!\w)(?:de|del|al|a|en|con|para|por|sin|sobre|entre|segun|desde|hacia|si|que|cuando"
-    r"|aunque|porque)"
-    r"(?: (?:un|una|unos|unas|el|la|los|las|este|esta|estos|estas|ese|esa|su|sus|cada|mi|tu))? $",
-    re.IGNORECASE,
+# Where a term may stand: at the start of the sentence or of a clause, a determiner before it or
+# not; or after a heading word and its capitalised determiner («Relés Un relé es…»).
+_AT_START: Final = re.compile(
+    rf"(?:(?:^|[.:;,()\[\]!?])\W*(?:(?i:{_DETERMINERS}) )?"
+    r"|\w\W* (?:Un|Una|Unos|Unas|El|La|Los|Las|UN|UNA|UNOS|UNAS|EL|LA|LOS|LAS) )$"
 )
-# The term as the object of an infinitive («usar un relé es una buena idea»). The determiner must
-# be in lower case, so a heading ending like one («Buzzer Un buzzer es…») is not taken for it.
-_OF_A_VERB: Final = re.compile(
-    r"\b\w+(?i:ar|er|ir)(?i:l[oa]s?|se)? (?:un|una|unos|unas|el|la|los|las|este|esta|su) $"
-)
+_CLAUSE: Final = re.compile(r"[.:;,()\[\]!?]")
+_NEGATION: Final = re.compile(r"(?<!\w)(?:no|ningun|ninguna|tampoco)(?!\w)", re.IGNORECASE)
 
 
 def defined_term(question: str) -> tuple[str, ...] | None:
     """The words of the term a definition question asks about, folded; else ``None``.
 
     Args:
-        question: The question as transcribed, or a document cue's query.
+        question: The whole question as transcribed.
 
     Returns:
-        The words of X in «qué es / qué son / qué significa / qué quiere decir X», a determiner
-        before it and the «según…» or «en el manual…» after it left out.
+        The words of X when the question **is** «qué es / qué son / qué significa / qué quiere
+        decir X»: before it only an address or filler word and one framing that says where to
+        look («según el manual del farol», «en mis papeles»). A determiner before X and the
+        «según…» or «en el manual…» after it are left out.
     """
     match = _QUESTION.search(normalize_spanish(question))
     if match is None:
@@ -102,14 +123,15 @@ def _unaccented(text: str) -> str:
 def defines(sentence: str, term: tuple[str, ...]) -> bool:
     """Whether *sentence* defines *term*, as written or in its plural or singular.
 
-    The definition may start mid-sentence, after a heading word («Relés Un relé es un…»). A term
-    that belongs to something else («del relé es…», «usar un relé es…») or to a clause («si el
-    relé es…»), and one inside a question, is no definition.
+    The term must open the sentence or a clause, alone or after a determiner («Relés Un relé es
+    un…» after a heading word too): part of a longer name («el módulo relé es…») is not it. A
+    negation that governs it («tampoco el relé es…») and a question are no definition.
     """
     plain = _unaccented(sentence)
     for match in _pattern(term).finditer(plain):
         before = plain[: match.start()]
-        asked = before.rfind("¿") > before.rfind("?")
-        if not (asked or _OF_ANOTHER.search(before) or _OF_A_VERB.search(before)):
+        if before.rfind("¿") > before.rfind("?") or not _AT_START.search(before):
+            continue
+        if not _NEGATION.search(_CLAUSE.split(before)[-1]):
             return True
     return False

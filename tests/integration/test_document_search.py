@@ -1463,3 +1463,29 @@ async def test_the_question_s_own_verb_does_not_outrank_the_definition(
     answer = await _ask(owner, f"Según mi documentación, {question}")
 
     assert answer == "Según Manual canario: Un relé es una llave gobernada."
+
+
+@pytest.mark.parametrize(
+    "question, word, definition",
+    [
+        ("¿para qué es el losartán?", "losartán", "El losartán es un remedio canario."),
+        ("¿de qué es la pastilla?", "pastilla", "La pastilla es una pieza canaria."),
+        ("¿a qué hora dice que es la cita?", "cita", "La cita es una visita canaria."),
+        ("¿cuánto dice que es el total?", "total", "El total es la suma canaria."),
+        ("la lámpara parpadea, ¿qué es un relé?", "relé", "Un relé es una llave canaria."),
+        ("¿qué es un relé?", "relé", "El módulo relé es una placa."),
+    ],
+    ids=["para_que", "de_que", "a_que_hora", "cuanto", "other_first", "part_of_a_name"],
+)
+async def test_what_asks_for_no_definition_keeps_the_nearest(
+    owner: int, question: str, word: str, definition: str
+) -> None:
+    near = [
+        (f"Aviso {n}: revisa {word} y vuelve a mirar {word} del farol.", 0.10 + n / 100)
+        for n in range(3)
+    ]
+    await _document(owner, "Cuaderno canario", [*near, (definition, 0.25)])
+
+    found = await _search(owner, f"Según mi documentación, {question}")
+
+    assert found.hits[0].section.position != 3

@@ -26,7 +26,6 @@ from dataclasses import dataclass, replace
 import logging
 from typing import TYPE_CHECKING, Final
 
-from server.cognition.definition_cues import defined_term
 from server.cognition.document_cues import (
     COUNT_ONLY_FRAMING_WORDS,
     DOCUMENT_TYPES,
@@ -466,11 +465,10 @@ async def _gated(
 
 
 def _definitions_first(
-    query: str, qualified: list[tuple[DocumentSection, float | None]]
+    term: tuple[str, ...] | None, qualified: list[tuple[DocumentSection, float | None]]
 ) -> list[tuple[DocumentSection, float | None]]:
     """For a definition question, the qualified sections that define its term before the others,
     so the cut to ``DOCUMENT_MAX_RESULTS`` keeps them (Plan 0094); else the order as it is."""
-    term = defined_term(query)
     if term is None:
         return qualified
     return sorted(qualified, key=lambda pair: not holds_a_definition(pair[0].body, term))
@@ -555,7 +553,7 @@ async def search_documents(
         cue, lexical, side, scope, production_document_gate() if gate is None else gate
     )
     kept = capped(
-        _definitions_first(cue.query, qualified),
+        _definitions_first(cue.term, qualified),
         key=_page_key,
         total=DOCUMENT_MAX_RESULTS,
         per_key=DOCUMENT_MAX_HITS_PER_PAGE,

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final
 
+from server.cognition.definition_cues import defined_term
 from server.cognition.document_cues import DOCUMENT_TYPES, DocumentCue
 from server.cognition.recall_cues import CueStrength, content_words, specific_words
 from server.memory.retrieval import covers
@@ -86,4 +87,5 @@ def held_title_cue(message: str, titles: Sequence[str]) -> DocumentCue | None:
         if query
         else frozenset(),
         outline=not query,
+        term=defined_term(message),
     )

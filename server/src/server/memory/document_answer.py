@@ -27,7 +27,7 @@ from dataclasses import dataclass
 import re
 from typing import TYPE_CHECKING, Final
 
-from server.cognition.definition_cues import QUESTION_VERBS, defined_term, defines
+from server.cognition.definition_cues import defined_term, defines
 from server.cognition.document_cues import FRAMING_WORDS, NUMBER_WORDS
 from server.cognition.recall_cues import content_words
 from server.cognition.response_plan import (
@@ -586,13 +586,11 @@ def _tied(
 
 
 def _definition(
-    found: Sequence[_Found],
-    words: frozenset[str],
-    wanted: Language | None,
-    term: tuple[str, ...],
+    found: Sequence[_Found], wanted: Language | None, term: tuple[str, ...]
 ) -> _Pick | None:
-    """The first sentence of the top score that defines *term*, the question's verb not counted."""
-    for si, ui in _tied(found, _scored(found, words - QUESTION_VERBS), wanted):
+    """The first sentence that defines *term*, those of the *wanted* language first, then in the
+    hit order. The search put a defining section first by the same test, so this quotes it."""
+    for si, ui in _tied(found, _scored(found, frozenset()), wanted):
         if defines(found[si].units[ui].text, term):
             return si, ui
     return None
@@ -608,13 +606,13 @@ def _best_picks(
 
     Among sentences of the same score those of the *wanted* language (the question's) come
     first, so a bilingual document answers from its Spanish sections first (ADR 0043 decision 5);
-    otherwise the hit order stands. For a definition question (*term*), the first of them that
-    defines it is the answer, alone (Plan 0094).
+    otherwise the hit order stands. For a definition question (*term*), the first sentence that
+    defines it is the answer, alone, whatever its score (Plan 0094).
 
     Empty when the question shares no word with any sentence (and had words to share); with no
     word to match (the title held them all) the first sentence is the answer.
     """
-    if term is not None and (defining := _definition(found, words, wanted, term)) is not None:
+    if term is not None and (defining := _definition(found, wanted, term)) is not None:
         return [defining]
     scored = _scored(found, words)
     if max(score for score, _, _ in scored) == 0:
