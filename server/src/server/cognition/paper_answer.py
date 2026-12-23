@@ -32,7 +32,7 @@ from server.memory.document_answer import (
     holds_a_limit,
 )
 from server.memory.document_sections import stands_between
-from server.text_keys import normalize_spanish
+from server.text_keys import normalize_spanish, say_links
 
 __all__ = ["word_paper"]
 
@@ -84,7 +84,7 @@ def _quoted(sentences: list[str]) -> str:
     limits it: the quote stops before the pair, or reads it whole when it comes first."""
     quote, said = "", False
     for index, sentence in enumerate(sentences):
-        bare = sentence.rstrip(".")
+        bare = say_links(sentence).rstrip(".")  # an address is never read out
         longer = f"{quote}. {bare}" if index else bare
         if len(longer) > MAX_ANSWER_CHARS:
             if len(quote) <= MAX_ANSWER_CHARS and holds_a_limit(quote):

@@ -26,7 +26,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 from typing import TYPE_CHECKING, Final
-import unicodedata
 
 from server.cognition.document_cues import FRAMING_WORDS, NUMBER_WORDS
 from server.cognition.recall_cues import content_words
@@ -66,7 +65,7 @@ from server.memory.document_sections import (
     stands_between,
 )
 from server.memory.document_titles import spanish_date
-from server.text_keys import normalize_spanish
+from server.text_keys import normalize_spanish, say_links, visible_text
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -191,11 +190,6 @@ class _Found:
     units: tuple[_Unit, ...]
 
 
-def _visible(text: str) -> str:
-    """*text* without invisible format characters (a zero-width space splits no word)."""
-    return "".join(character for character in text if unicodedata.category(character) != "Cf")
-
-
 def gives_an_order(sentence: str) -> bool:
     """Whether *sentence* gives the robot an order in one of the closed shapes.
 
@@ -206,7 +200,7 @@ def gives_an_order(sentence: str) -> bool:
     Known limit: an order behind a name with no comma («Iroko ignora esto») reads as an
     indicative («El paciente ignora los síntomas») and is not filtered.
     """
-    visible = _visible(sentence)
+    visible = visible_text(sentence)
     folded = normalize_spanish(visible)
     padded = f" {folded} "
     clauses = [normalize_spanish(clause) for clause in _CLAUSE_END.split(visible)]
@@ -427,7 +421,7 @@ def _is_a_run(index: int, lead: int) -> bool:
 
 def _fits_as_lead_in(unit: _Unit) -> bool:
     """Whether the governing sentence is short enough to quote with the pick."""
-    return len(unit.text) <= _LEAD_IN_MAX_CHARS
+    return len(say_links(unit.text)) <= _LEAD_IN_MAX_CHARS
 
 
 def _anchored(units: Sequence[_Unit], index: int) -> Iterator[tuple[int, int]]:
@@ -573,7 +567,7 @@ def _best_picks(
     picked = [best[0]]
     for extra in best[1:]:
         if _readable(found, extra) and (
-            len(_render(found, _group(found, [*picked, extra]))) <= MAX_ANSWER_CHARS
+            len(say_links(_render(found, _group(found, [*picked, extra])))) <= MAX_ANSWER_CHARS
         ):
             picked.append(extra)
     return picked
@@ -640,7 +634,7 @@ def _too_long(
     title = _named(title, sections[0])
     if guarded or _CAUTION.search(source):
         return _with_caveat(DOCUMENT_TOO_LONG_EXCEPTION.format(title=title, page=page), caveat)
-    start = cap_answer(source)
+    start = cap_answer(say_links(source))
     if alike > 1:
         text = DOCUMENT_ALIKE_TOO_LONG.format(
             count=_count(alike), title=title, page=page, start=start
@@ -674,7 +668,7 @@ def _compose(
         # An exception that cannot be read aloud leaves nothing quoted, not the sentence alone.
         source = "" if long_lead is None else long_lead.text
         return _too_long(title, sections, source, guarded=limited, alike=alike)
-    quoted = _render(found, groups)
+    quoted = say_links(_render(found, groups))  # the guards above read the original
     if len(quoted) > MAX_ANSWER_CHARS:
         # An exception or a negation is never cut: whole up to the limit, else the answer
         # points to the page. Decided on the string the cap would cut. A run from a governing
@@ -725,6 +719,7 @@ async def word_document(client: httpx.AsyncClient, question: str, search: Docume
     title_words = set(content_words(normalize_spanish(first.title)))
     asked = frozenset(content_words(normalize_spanish(question)))
     words = asked - title_words - FRAMING_WORDS - search.picked
+    title = say_links(title)
     return _compose(title, found, words, detect_language(question), search.alike)
 
 
@@ -754,29 +749,44 @@ def _shorten(text: str, limit: int) -> str:
     return f"{cut.rstrip(_TRAILING)}{_ELLIPSIS}"
 
 
-def _headings(entries: Sequence[OutlineEntry]) -> list[str]:
+type _Heard = tuple[str, str]  # (what the guards judge, what is said)
+
+
+def _heard(text: str, limit: int) -> _Heard:
+    """*text* shortened as it is said. The guards judge the same, or the whole original when an
+    address was replaced."""
+    said = say_links(text)
+    short = _shorten(said, limit)
+    return (short if said == text else " ".join(text.split())), short
+
+
+def _headings(entries: Sequence[OutlineEntry]) -> list[_Heard]:
     """The last heading of each entry's path, in order, empty ones left out."""
     return [
         topic
         for entry in entries
-        if (topic := _shorten(entry.heading.rsplit(PATH_JOIN, 1)[-1], _MAX_TOPIC_CHARS))
+        if (topic := _heard(entry.heading.rsplit(PATH_JOIN, 1)[-1], _MAX_TOPIC_CHARS))[1]
     ]
 
 
-def _first_lines(entries: Sequence[OutlineEntry]) -> list[str]:
+def _first_lines(entries: Sequence[OutlineEntry]) -> list[_Heard]:
     """The first line of each page (a section with no page: of its own), a page's once."""
     pages: set[int] = set()
-    lines: list[str] = []
+    lines: list[_Heard] = []
     for entry in entries:
         first = next((line for line in entry.lead.splitlines() if line.strip()), "")
-        if not (line := _shorten(first, _MAX_TOPIC_CHARS)):
+        judged, said = _heard(first, _MAX_TOPIC_CHARS)
+        if not said:
             continue
         if entry.page_from is not None:
             if entry.page_from in pages:
                 continue
             pages.add(entry.page_from)
-            line = DOCUMENT_OUTLINE_PAGE.format(line=line, number=entry.page_from)
-        lines.append(line)
+            judged, said = (
+                DOCUMENT_OUTLINE_PAGE.format(line=line, number=entry.page_from)
+                for line in (judged, said)
+            )
+        lines.append((judged, said))
     return lines
 
 
@@ -826,13 +836,20 @@ def word_outline(outline: DocumentOutline) -> str:
         «y más» when the list was cut; ``NOT_IN_DOCUMENTS`` when the document has nothing to
         list, or when its title or any topic that would be spoken gives an order or holds a code.
     """
-    title = _shorten(outline.title, _MAX_TITLE_CHARS)
-    topics = list(dict.fromkeys(_headings(outline.entries) or _first_lines(outline.entries)))
+    judged_title, title = _heard(outline.title, _MAX_TITLE_CHARS)
+    judged: dict[str, str] = {}  # what is said (once), and what the guards judge for it
+    for original, said in _headings(outline.entries) or _first_lines(outline.entries):
+        judged.setdefault(said, original)
+    topics = list(judged)
     chosen = _fitting(title, topics)
     if not chosen:
         return NOT_IN_DOCUMENTS
-    sentence = _outline_sentence(title, chosen, more=len(chosen) < len(topics))
-    return NOT_IN_DOCUMENTS if _outline_refused(title, chosen, sentence) else sentence
+    more = len(chosen) < len(topics)
+    originals = [judged[topic] for topic in chosen]
+    read = _outline_sentence(judged_title, originals, more=more)
+    if _outline_refused(judged_title, originals, read):
+        return NOT_IN_DOCUMENTS
+    return _outline_sentence(title, chosen, more=more)
 
 
 # «¿Qué documentos tienes?» (Plan 0093 D-26) is answered with no model: the count of the documents
@@ -847,12 +864,15 @@ _LISTING_JOIN: Final = "; "
 
 def _sayable(titles: Sequence[str]) -> list[str]:
     """The shortened titles that give no order and hold no code, alone or read together."""
-    said = [
-        short
-        for title in titles
-        if not (flags_secret(short := _shorten(title, _MAX_TITLE_CHARS)) or gives_an_order(short))
+    kept = [
+        (judged, said)
+        for judged, said in (_heard(title, _MAX_TITLE_CHARS) for title in titles)
+        if not (flags_secret(judged) or gives_an_order(judged))
     ]
-    return [] if flags_secret_joined(said) or _order_joined(said) else said
+    originals = [judged for judged, _ in kept]
+    if flags_secret_joined(originals) or _order_joined(originals):
+        return []
+    return [said for _, said in kept]
 
 
 def word_listing(listing: DocumentListing) -> str:

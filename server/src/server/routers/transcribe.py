@@ -142,6 +142,7 @@ from server.streaming import (
     stream_response_plan,
 )
 from server.stt import SHORT_REPLY_HOTWORDS
+from server.text_keys import say_links
 from server.text_turn import (
     ProfileCardProvider,
     ProposalScheduler,
@@ -813,8 +814,9 @@ def _reading_on() -> bool:
 
 
 def _cap_reading(text: str) -> str:
-    """The read text as it is spoken: at most ``_MAX_READING_CHARS`` (about 25 s of speech)."""
-    flat = " ".join(text.split())
+    """The read text as it is spoken: a web address said as a link, at most
+    ``_MAX_READING_CHARS`` (about 25 s of speech)."""
+    flat = say_links(" ".join(text.split()))
     if len(flat) <= _MAX_READING_CHARS:
         return flat
     return flat[: _MAX_READING_CHARS - 1].rsplit(" ", 1)[0] + "…"
