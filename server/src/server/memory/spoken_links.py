@@ -30,8 +30,9 @@ _DOMAIN_ENDINGS: Final = frozenset({"com", "net", "org", "info", "edu", "gov", "
 _AFTER_ADDRESS: Final = ".,;:!?…)]}'\u2019»\u201d\""
 _IPV4: Final = re.compile(r"(?:\d{1,3}\.){3}\d{1,3}")
 
-# A word followed by none of these stands on its own: it is not a piece of an address.
-_WHOLE: Final = r"(?![\w/=&%@#_+~-]|\.\w)"
+# A word followed by none of these (a port and a query too) stands on its own: it is no piece
+# of an address («estafa.no:8080»).
+_WHOLE: Final = r"(?![\w/=&%@#_+~-]|\.\w|:\d|\?[\w%-]+=)"
 _ACCENTED: Final = {"a": "á", "e": "é", "i": "í", "o": "ó", "u": "ú"}
 
 
@@ -68,9 +69,9 @@ _NEW_SENTENCE: Final = (
 _CLOSING: Final = r"[.,;:!?…)]"
 _OTHER_SIGN: Final = r"[^\s\w/=&%@#_+~\-.,;:!?…)]"
 _STOP: Final = (
-    rf"(?:{_CLOSING}(?={_NEW_SENTENCE}|{_CAUTION_PHRASE})|{_OTHER_SIGN}(?={_CAUTION_PHRASE}))"
+    rf"(?:{_CLOSING}(?={_NEW_SENTENCE}|{_CAUTION_PHRASE})|(?={_OTHER_SIGN}{_CAUTION_PHRASE}))"
 )
-_GLUE: Final = rf"(?P<glue>{_CLOSING}(?={_NEW_SENTENCE}|{_CAUTION_PHRASE})|(?={_OTHER_SIGN}{_CAUTION_PHRASE}))?"
+_GLUE: Final = rf"(?P<glue>{_STOP})?"
 _BODY: Final = rf"(?:(?!{_STOP})[^\s<>«»\"“”])"
 # A dot of the name itself ends it only before a caution phrase, or after a known ending before a
 # new sentence («x.com.Además»): a capital label («www.Canario.Example») is still the address.

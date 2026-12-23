@@ -847,7 +847,10 @@ def _text_reader(
         except VisionError as exc:
             logger.warning("Reading failed (%s)", type(exc).__name__)
             return ReadingReply(outcome=ReadingOutcome.FAILED)
-        if flags_secret(paper):
+        # Also as it is spoken: a link said apart from a code glued to it leaves it in the clear.
+        flat = " ".join(paper.split())
+        said = say_links(flat)
+        if flags_secret(paper) or (said != flat and flags_secret(said)):
             return ReadingReply(outcome=ReadingOutcome.SECRET)
         spoken = _cap_reading(paper)
         try:

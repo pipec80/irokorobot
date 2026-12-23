@@ -215,9 +215,22 @@ def gives_an_order(sentence: str) -> bool:
     )
 
 
+def _withheld(text: str) -> bool:
+    """Whether *text* holds a code or gives an order, as written or as it is spoken: a link said
+    apart from «Contraseña:…» glued to it leaves that in the clear."""
+    return any(flags_secret(view) or gives_an_order(view) for view in (text, say_links(text)))
+
+
+def _code_together(pieces: Sequence[str]) -> bool:
+    """Whether *pieces* read together hold a code, as written or as spoken."""
+    return any(flags_secret_joined(v) for v in (pieces, [say_links(p) for p in pieces]))
+
+
 def _order_joined(pieces: Sequence[str]) -> bool:
-    """Whether *pieces* read together (joined by a space, or by a line break) give an order."""
-    return any(gives_an_order(glue.join(pieces)) for glue in PIECE_JOINS)
+    """Whether *pieces* read together (joined by a space, or by a line break) give an order, as
+    written or as spoken."""
+    views = (pieces, [say_links(p) for p in pieces])
+    return any(gives_an_order(glue.join(v)) for v in views for glue in PIECE_JOINS)
 
 
 def _signs_said(match: re.Match[str]) -> str:
@@ -246,7 +259,7 @@ def _units(body: str) -> list[_Unit]:
             if not sentence:
                 continue
             checked = f"{sentence}." if heading else sentence
-            kept = not gives_an_order(checked) and not flags_secret(checked)
+            kept = not _withheld(checked)
             units.append(_Unit(sentence, heading, kept, len(units), number))
     return units
 
@@ -331,8 +344,7 @@ def body_sentences(body: str) -> list[BodySentence]:
         parts = [f"{u.text}." if u.heading else u.text for u in units[span.start : span.stop]]
         whole = " ".join(parts)
         readable = all(units[i].kept for i in span) and not (
-            len(parts) > 1
-            and (flags_secret(whole) or gives_an_order(whole) or flags_secret_joined(parts))
+            len(parts) > 1 and (_withheld(whole) or _code_together(parts))
         )
         if readable or holds_a_limit(whole):
             sentences.append(BodySentence(whole, _apart(whole), readable))
@@ -527,12 +539,7 @@ def _quotable(found: Sequence[_Found], groups: Sequence[tuple[int, list[_Unit]]]
     """
     parts = [unit.text for _, units in groups for unit in units]
     rendered = _render(found, groups)
-    return not (
-        flags_secret(rendered)
-        or gives_an_order(rendered)
-        or flags_secret_joined(parts)
-        or _order_joined(parts)
-    )
+    return not (_withheld(rendered) or _code_together(parts) or _order_joined(parts))
 
 
 def _render(found: Sequence[_Found], groups: Sequence[tuple[int, list[_Unit]]]) -> str:
@@ -760,7 +767,7 @@ async def word_document(client: httpx.AsyncClient, question: str, search: Docume
     del client  # the seam's signature; a later model may word the answer through it
     first = search.hits[0].section
     title = first.title
-    if gives_an_order(title) or flags_secret(title):
+    if _withheld(title):
         title = _UNNAMED
     # The answer names one document and stays inside it: only that source's sections are quoted.
     found = [
@@ -874,9 +881,7 @@ def _outline_refused(title: str, chosen: Sequence[str], sentence: str) -> bool:
     """Whether the title, a topic, or the pieces read together hold a code or give an order."""
     pieces = [title, *chosen]
     return (
-        any(flags_secret(text) or gives_an_order(text) for text in (*pieces, sentence))
-        or flags_secret_joined(pieces)
-        or _order_joined(pieces)
+        any(map(_withheld, (*pieces, sentence))) or _code_together(pieces) or _order_joined(pieces)
     )
 
 
@@ -922,10 +927,10 @@ def _sayable(titles: Sequence[str]) -> list[str]:
     kept = [
         (judged, said)
         for judged, said in (_heard(title, _MAX_TITLE_CHARS) for title in titles)
-        if not (flags_secret(judged) or gives_an_order(judged))
+        if not _withheld(judged)
     ]
     originals = [judged for judged, _ in kept]
-    if flags_secret_joined(originals) or _order_joined(originals):
+    if _code_together(originals) or _order_joined(originals):
         return []
     return [said for _, said in kept]
 
