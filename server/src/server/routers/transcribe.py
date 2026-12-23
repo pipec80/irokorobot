@@ -124,6 +124,7 @@ from server.memory.reading_offer import READING_SLOT, keep_reading
 from server.memory.recall_access import recall_reply
 from server.memory.recall_store import occurred_time_on
 from server.memory.sensitive_access import sensitive_reply
+from server.memory.spoken_links import say_links
 from server.memory.write_types import WriteChannel
 from server.pipeline import (
     _elapsed_ms,
@@ -142,7 +143,6 @@ from server.streaming import (
     stream_response_plan,
 )
 from server.stt import SHORT_REPLY_HOTWORDS
-from server.text_keys import say_links
 from server.text_turn import (
     ProfileCardProvider,
     ProposalScheduler,

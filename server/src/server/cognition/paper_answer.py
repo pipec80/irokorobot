@@ -32,7 +32,8 @@ from server.memory.document_answer import (
     holds_a_limit,
 )
 from server.memory.document_sections import stands_between
-from server.text_keys import normalize_spanish, say_links
+from server.memory.spoken_links import keeps_cautions, say_links
+from server.text_keys import normalize_spanish
 
 __all__ = ["word_paper"]
 
@@ -82,6 +83,8 @@ def _best(
 def _quoted(sentences: list[str]) -> str:
     """The answer quoting *sentences*, capped. The cap never cuts a sentence from the one that
     limits it: the quote stops before the pair, or reads it whole when it comes first."""
+    if not all(keeps_cautions(sentence, say_links(sentence)) for sentence in sentences):
+        return NOT_IN_PAPER  # a link swallowed an exception: quote nothing
     quote, said = "", False
     for index, sentence in enumerate(sentences):
         bare = say_links(sentence).rstrip(".")  # an address is never read out

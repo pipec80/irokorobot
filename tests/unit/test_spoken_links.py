@@ -7,13 +7,15 @@ the guards keep the original. Invented canaries only.
 from __future__ import annotations
 
 import random
+import re
+import time
 from typing import TYPE_CHECKING
 
 import httpx
 import pytest
 from server.cognition.document_cues import PaperAsk
 from server.cognition.paper_answer import word_paper
-from server.cognition.response_plan import NOT_IN_DOCUMENTS, ReadingOutcome
+from server.cognition.response_plan import NOT_IN_DOCUMENTS, NOT_IN_PAPER, ReadingOutcome
 from server.memory.document_answer import word_document, word_listing, word_outline
 from server.memory.document_store import (
     DocumentHit,
@@ -23,8 +25,8 @@ from server.memory.document_store import (
     DocumentSection,
     OutlineEntry,
 )
+from server.memory.spoken_links import say_links
 from server.routers import transcribe
-from server.text_keys import say_links
 
 if TYPE_CHECKING:
     from typing import Any
@@ -57,6 +59,15 @@ _ADDRESSES = (
     "cana\u200brio.com",
     "www\u00ad.canario.net",
     "http:\u2060//canario.example",
+    "estafa.xyz?id=1",
+    "estafa.xyz#a",
+    "WWW.Estafa.Example",
+    "estafa.xyz:8080",
+    "192.168.1.5/panel",
+    "192.168.1.5:80",
+    "yo@estafa.com/premio",
+    "yo@estafa.com?id=1",
+    "estafa.xn--p1ai/premio",
 )
 #: Text with a dot that is no web address.
 _NOT_ADDRESSES = (
@@ -77,15 +88,26 @@ _NOT_ADDRESSES = (
     "persona@correo.com.ar",
     "canaria+premios@sub.correo.cl",
     "@canario.com",
+    "1.5/2",
+    "v1.2.3.4",
+    "10:30",
+    "art.5:2",
+    "192.168.1.5",
+    "192.168.1.5?x=1",
+    "estafa.shop",
+    "Node.js.Además",
+    "fiebre.Entonces?Llame",
 )
 
 
-def _answer(question: str, body: str, *, title: str = _TITLE) -> str:
+def _answer(
+    question: str, body: str, *, title: str = _TITLE, client: httpx.AsyncClient | None = None
+) -> str:
     section = DocumentSection(
         id=1, source_id=1, position=0, title=title, heading="", body=body, page_from=2
     )
     search = DocumentSearch(scope_found=True, hits=(DocumentHit(section, 0.2),))
-    coroutine = word_document(httpx.AsyncClient(), question, search)
+    coroutine = word_document(client or httpx.AsyncClient(), question, search)
     try:
         coroutine.send(None)
     except StopIteration as done:
@@ -359,3 +381,171 @@ async def _read_aloud(paper: str, monkeypatch: pytest.MonkeyPatch) -> Any:
     assert reader is not None
     event: Any = None
     return await reader(event)
+
+
+# --- a link never swallows the words after it -----------------------------------------------------
+
+#: An address glued by punctuation to the words after it, and what is said.
+_GLUED = (
+    (
+        "Dale dos, ver https://x.example/a.Salvo si tiene fiebre.",
+        "Dale dos, ver un enlace. Salvo si tiene fiebre.",
+    ),
+    ("Ver www.x.com/a,pero no si llueve.", "Ver un enlace, pero no si llueve."),
+    ("Ver x.com.Salvo si llueve.", "Ver un enlace. Salvo si llueve."),
+    ("Ver www.canario.cl.salvo si llueve.", "Ver un enlace. salvo si llueve."),
+    ("Ver http://x.example/a)Nunca de noche.", "Ver un enlace) Nunca de noche."),
+    ("Ver www.x.com/a…Llame antes.", "Ver un enlace… Llame antes."),
+    ("Ver www.x.com/a;y salvo el lunes.", "Ver un enlace; y salvo el lunes."),
+    ("Ver www.x.com/a:Jamás en ayunas.", "Ver un enlace: Jamás en ayunas."),
+    ("Ver www.x.com/a?No si llueve.", "Ver un enlace? No si llueve."),
+    ("Ver www.x.com/a!A menos que llueva.", "Ver un enlace! A menos que llueva."),
+    ("Ver x.com/a(salvo si llueve).", "Ver un enlace (salvo si llueve)."),
+    ("Ver x.com/a|sin comida.", "Ver un enlace |sin comida."),
+    ("Ver x.com/a—excepto hoy.", "Ver un enlace —excepto hoy."),
+    ("Ver www.x.com.Además llame.", "Ver un enlace. Además llame."),
+    ("Ver yo@estafa.com/premio.Salvo hoy.", "Ver un enlace. Salvo hoy."),
+    ("Ver estafa.xyz?id=1.Nunca de noche.", "Ver un enlace. Nunca de noche."),
+)
+
+
+def test_an_ip_with_a_path_the_guards_flag_is_still_a_link() -> None:
+    assert say_links("Entra en 192.168.1.5/clave hoy.") == f"Entra en {_SAID} hoy."
+
+
+@pytest.mark.parametrize("written, said", _GLUED)
+def test_what_is_glued_after_an_address_is_still_said(written: str, said: str) -> None:
+    assert say_links(written) == said
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "https://x.example/no-lo-tomes",
+        "https://x.example/a.no-lo-tomes",
+        "https://x.example/salvo",
+        "https://x.example/p?sin=1&ni=2",
+        "www.sin.example",
+        "www.no.com",
+        "WWW.Canario.Com",
+        "http://canario.example/Manual_Sin_Sal",
+    ],
+)
+def test_words_inside_an_address_are_the_address(address: str) -> None:
+    assert say_links(f"Entra en {address} hoy.") == f"Entra en {_SAID} hoy."
+    text = _answer(_ASK, f"El premio se cobra en {address}.")
+    assert text == f"Según {_TITLE}, página 2: El premio se cobra en {_SAID}."
+
+
+@pytest.mark.parametrize("written, said", _GLUED[:3])
+def test_each_spoken_route_keeps_what_follows_an_address(written: str, said: str) -> None:
+    assert _answer("Según mis documentos, ¿qué hay que ver?", written).endswith(said)
+    paper = word_paper(f"Total a pagar hasta el 15-12-2026: $12.345. {written}", PaperAsk.CONTENT)
+    assert all(word in paper for word in said.split() if word.isalpha())
+
+
+@pytest.mark.parametrize("written, said", _GLUED[:3])
+async def test_the_read_aloud_keeps_what_follows_an_address(
+    written: str, said: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reply = await _read_aloud(written, monkeypatch)
+
+    assert reply.text == said
+
+
+def _swallows(text: str) -> str:
+    """A helper gone wrong: it drops the exception."""
+    return text.replace("Salvo ", "")
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["Dale dos al día. Salvo con fiebre.", f"Dale dos {'muy despacio ' * 30}Salvo con fiebre."],
+    ids=["short", "too_long"],
+)
+def test_an_answer_that_lost_a_caution_word_quotes_nothing(
+    body: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("server.memory.document_answer.say_links", _swallows)
+
+    text = _answer("Según mis documentos, ¿cuánto dale?", body)
+
+    assert "fiebre" not in text
+    assert "Dale dos" not in text
+    assert _TITLE in text
+
+
+def test_a_paper_answer_that_lost_a_caution_word_quotes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("server.cognition.paper_answer.say_links", _swallows)
+
+    text = word_paper("Paga el viernes. Salvo feriado.", PaperAsk.CONTENT)
+
+    assert text == NOT_IN_PAPER
+
+
+_EXCEPTIONS = (
+    "Salvo si tiene fiebre.",
+    "salvo si llueve.",
+    "pero no si llueve.",
+    "Pero nunca de noche.",
+    "no si llueve.",
+    "Nunca de noche.",
+    "a menos que llueva.",
+    "A no ser que llueva.",
+    "Jamás en ayunas.",
+    "sin comida.",
+    "Excepto hoy.",
+    "y salvo el lunes.",
+    "ni mañana.",
+    "Tampoco hoy.",
+    "solo si hace sol.",
+)
+_GLUE_MARKS = (*".,;:!?…)", "(", "|", "—", "'", "[", '"', ").", "...", "?)")
+_CAUTIONS = re.compile(
+    r"\b(?:no|nunca|jam[aá]s|tampoco|ni|sin|excepto|salvo|a menos que|solo si)\b", re.IGNORECASE
+)
+
+
+def test_no_caution_word_is_ever_swallowed_by_a_link() -> None:
+    addresses = [a for a in _ADDRESSES if a.isprintable() and "#fin" not in a]
+    client = httpx.AsyncClient()  # one for all: making one takes most of the time
+    for seed in range(3000):
+        rng = random.Random(seed)  # noqa: S311 - a reproducible canary, not a secret
+        sentence = (
+            f"El premio se cobra en {rng.choice(addresses)}{rng.choice(_GLUE_MARKS)}"
+            f"{rng.choice(_EXCEPTIONS)}"
+        )
+        cautions = [word.casefold() for word in _CAUTIONS.findall(sentence)]
+
+        said = say_links(sentence)
+        answer = _answer(_ASK, sentence, client=client)
+
+        assert _SAID in said, (seed, sentence, said)
+        assert all(word in said.casefold() for word in cautions), (seed, sentence, said)
+        # «|» is a markdown sign, removed before anything is said.
+        quoted = "premio se cobra" in answer and "|" not in sentence
+        assert not quoted or all(w in answer.casefold() for w in cautions), (seed, sentence, answer)
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "a" * 100_000,
+        "a." * 50_000,
+        "a-" * 50_000,
+        "a@" * 50_000,
+        "x.com/" + ".No" * 33_000,
+        "www.x.com/" + "(salvo" * 16_000,
+        "x.com." * 16_000,
+        "a.b/" + "a." * 50_000,
+    ],
+    ids=["letters", "dots", "hyphens", "ats", "stops", "openings", "hosts", "path"],
+)
+def test_the_matching_stays_linear_on_a_long_token(token: str) -> None:
+    start = time.perf_counter()
+
+    say_links(token)
+
+    assert time.perf_counter() - start < 2.0
