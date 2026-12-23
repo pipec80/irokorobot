@@ -17,12 +17,14 @@ __all__ = ["LINK_SPOKEN", "say_links"]
 
 #: What is said in place of a web address.
 LINK_SPOKEN: Final = "un enlace"
-# The endings that make a bare name an address: none is a Spanish word or a unit («.es», «.de»,
-# «.no», «.co», «.cc» are left out on purpose). Punycode («xn--…») counts too.
+# The endings that make a bare name an address: none is a Spanish word or a unit. Punycode
+# («xn--…») counts too.
 _ENDINGS: Final = frozenset(
-    {"com", "net", "org", "info", "edu", "gov", "gob", "cl", "ar", "mx", "pe", "br", "uy", "ru",
-     "xyz", "shop", "online", "site", "ly", "app", "io", "tk", "icu", "biz"}
+    {"com", "net", "org", "edu", "gov", "gob", "cl", "ar", "mx", "pe", "br", "uy", "ru",
+     "xyz", "shop", "site", "ly", "io", "tk", "icu", "biz"}
 )  # fmt: skip
+# These are everyday words or units too, so they end only a name led by «scheme://» or «www.».
+_LED_ENDINGS: Final = _ENDINGS | {"info", "online", "app", "es", "co", "eu", "us", "tv", "me"}
 # A label that is one of these is a word of the text, not of a name with no listed ending.
 _CAUTION_LABELS: Final = frozenset({"no", "ni", "sin", "salvo", "nunca", "excepto", "solo"})
 
@@ -30,7 +32,7 @@ _CAUTION_LABELS: Final = frozenset({"no", "ni", "sin", "salvo", "nunca", "except
 # The bounds keep the search linear on a long token.
 _START: Final = re.compile(
     r"(?<![\w@-])"
-    r"(?:(?P<mail>[\w.+-]{1,64}@)|(?P<scheme>[a-z][a-z0-9+.-]{0,30}://(?:[^\s/@<>]{0,100}@)?))?"
+    r"(?:(?P<mail>[\w.+-]{1,64}@)|(?P<scheme>[a-z][a-z0-9+.-]{0,30}://(?:[^\s/@<>,;]{0,100}@)?))?"
     r"(?P<name>[\w-]+(?:\.(?!www\.)[\w-]+){0,20})",  # «antes.www.…» starts at «www»
     re.IGNORECASE,
 )
@@ -41,7 +43,7 @@ _PATH: Final = re.compile(
     r"(?:[/#]|\?(?=[\w%-]+=))"
     r"(?:[\w\-~%&=+@$#/]|\?(?=[\w%-]+=)"
     r"|\.(?=(?:html?|php|aspx|pdf|jpe?g|png|gif)(?![^\W_]))"
-    r"|[.,;:!?…)\]](?![^\W_]))*",
+    r"|[.,;:!?…)\]](?![-_]*[^\W_]))*",
     re.IGNORECASE,
 )
 _IPV4: Final = re.compile(r"(?:\d{1,3}\.){3}\d{1,3}")
@@ -52,32 +54,44 @@ _AFTER_ADDRESS: Final = ".,;:!?…)]}'\u2019»\u201d\""
 _CLOSERS: Final = "'\u2019»\u201d\""
 
 
-def _listed(label: str) -> bool:
+def _ends_host(labels: list[str], index: int, endings: frozenset[str]) -> bool:
+    """Whether ``labels[index]`` ends a host. A capital after a label that is not all in capitals
+    opens a sentence («50 mg.Info»)."""
+    label = labels[index]
+    if label[0].isupper() and not labels[index - 1].isupper():
+        return False
     name = label.casefold()
-    return name in _ENDINGS or name.startswith("xn--")
+    return name in endings or name.startswith("xn--")
 
 
-def _host_labels(labels: list[str], *, led: bool) -> int:
-    """How many of *labels* are the host; ``0`` when they are no address.
+def _host_length(name: str, *, led: bool) -> int:
+    """How many characters of *name* are the host; ``0`` when it is no address.
 
     It ends at a listed ending, or at the last of several («gob.cl», «com.ar»). With none, only a
     name *led* by «scheme://» or «www.» is a host, up to a caution word or a label that starts
-    with a capital after a lower-case one.
+    with a capital after a lower-case one. A last label holds no «-»: what follows it is text.
     """
-    listed = [index for index in range(1, len(labels)) if _listed(labels[index])]
-    if listed:
-        end = listed[0] + 1
-        while end in listed:
-            end += 1
-        return end
-    if not led:
-        return 0
+    labels = name.split(".")
+    if led:  # «x.cl-No» ends as «x.cl» does
+        last, sign, _ = labels[-1].partition("-")
+        if len(labels) > 1 and sign and last and last.casefold() != "xn":
+            labels[-1] = last
+    endings = _LED_ENDINGS if led else _ENDINGS
     first_free = 2 if labels[0].casefold() == "www" else 1  # the name itself is never a word
-    for index in range(first_free, len(labels)):
+    count = 0
+    for index in range(1, len(labels)):
+        if _ends_host(labels, index, endings):
+            count = index + 1
+            break
         new_sentence = labels[index][0].isupper() and labels[index - 1].islower()
-        if new_sentence or labels[index].casefold() in _CAUTION_LABELS:
-            return index
-    return len(labels)
+        if (new_sentence or labels[index].casefold() in _CAUTION_LABELS) and index >= first_free:
+            count = index if led else 0
+            break
+    else:
+        count = len(labels) if led else 0
+    while 0 < count < len(labels) and _ends_host(labels, count, _ENDINGS):
+        count += 1
+    return len(".".join(labels[:count]))
 
 
 def _address_end(text: str, found: re.Match[str]) -> int | None:
@@ -86,12 +100,11 @@ def _address_end(text: str, found: re.Match[str]) -> int | None:
     if found["mail"]:  # an e-mail is left as written unless a path or a query follows it
         path = _PATH.match(text, found.end())
         return path.end() if path else None
-    labels = name.split(".")
-    led = found["scheme"] is not None or (len(labels) > 1 and labels[0].casefold() == "www")
-    kept = _host_labels(labels, led=led)
+    led = found["scheme"] is not None or name.casefold().startswith("www.")
+    kept = _host_length(name, led=led)
     if not kept and not _IPV4.fullmatch(name):
         return None
-    end = found.start("name") + len(".".join(labels[: kept or len(labels)]))
+    end = found.start("name") + (kept or len(name))
     port = _PORT.match(text, end)
     path = _PATH.match(text, port.end() if port else end)
     if not kept and not (port or (path and path[0].startswith("/"))):

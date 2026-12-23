@@ -235,17 +235,16 @@ def _order_joined(pieces: Sequence[str]) -> bool:
     return any(gives_an_order(glue.join(v)) for v in views for glue in PIECE_JOINS)
 
 
-def _clean(sentence: str) -> str:
-    """The sentence without Markdown marks or a list bullet, whitespace collapsed.
-
-    With an address in it, a sign between two words becomes a space: removed, it would join the
-    next word to the address («…/a**No tome»), and that word would never be said.
-    """
-    text = _BULLET.sub("", sentence)
-    spaced = _GLUED_SIGNS.sub(" ", text)
-    if say_links(spaced) != spaced:
-        text = spaced
+def _unmarked(text: str) -> str:
+    """*text* without Markdown marks, whitespace collapsed."""
     return " ".join(_MARKDOWN.sub("", text).split())
+
+
+def _apart_from_a_link(word: str) -> str:
+    """*word* (no whitespace in it) with a space for each glued sign when it holds an address:
+    removed, the sign would join the next word to it («…/a**No») and that word be never said."""
+    spaced = _GLUED_SIGNS.sub(" ", word)
+    return spaced if spaced != word and say_links(spaced) != spaced else word
 
 
 def _units(body: str) -> list[_Unit]:
@@ -261,11 +260,14 @@ def _units(body: str) -> list[_Unit]:
         flat = " ".join(_HEADING_LINE_END.sub(f"{_HEADING_MARK}\n", paragraph).split())
         for raw in _SENTENCE_END.split(flat):
             heading = raw.endswith(_HEADING_MARK)
-            sentence = _clean(raw.replace(_HEADING_MARK, ""))
+            written = _BULLET.sub("", raw.replace(_HEADING_MARK, ""))
+            sentence = _unmarked(" ".join(map(_apart_from_a_link, written.split())))
             if not sentence:
                 continue
             checked = f"{sentence}." if heading else sentence
-            kept = not _withheld(checked)
+            # Also with the signs simply removed: the space beside a link may split a word.
+            plain = _unmarked(written)
+            kept = not (_withheld(checked) or (plain != sentence and _withheld(plain)))
             units.append(_Unit(sentence, heading, kept, len(units), number))
     return units
 
