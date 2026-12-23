@@ -25,6 +25,8 @@ _ENDINGS: Final = frozenset(
 )  # fmt: skip
 # These are everyday words or units too, so they end only a name led by «scheme://» or «www.».
 _LED_ENDINGS: Final = _ENDINGS | {"info", "online", "app", "es", "co", "eu", "us", "tv", "me"}
+# Potassium and sodium chloride, not sites.
+_SALTS: Final = frozenset({"k.cl", "na.cl"})
 # A label that is one of these is a word of the text, not of a name with no listed ending.
 _CAUTION_LABELS: Final = frozenset({"no", "ni", "sin", "salvo", "nunca", "excepto", "solo"})
 
@@ -55,10 +57,10 @@ _CLOSERS: Final = "'\u2019»\u201d\""
 
 
 def _ends_host(labels: list[str], index: int, endings: frozenset[str]) -> bool:
-    """Whether ``labels[index]`` ends a host. A capital after a label that is not all in capitals
-    opens a sentence («50 mg.Info»)."""
+    """Whether ``labels[index]`` ends a host. A capital opens a sentence («50 mg.Info»)
+    unless the name is all in capitals."""
     label = labels[index]
-    if label[0].isupper() and not labels[index - 1].isupper():
+    if label[0].isupper() and not (label.isupper() and labels[index - 1].isupper()):
         return False
     name = label.casefold()
     return name in endings or name.startswith("xn--")
@@ -76,6 +78,8 @@ def _host_length(name: str, *, led: bool) -> int:
         last, sign, _ = labels[-1].partition("-")
         if len(labels) > 1 and sign and last and last.casefold() != "xn":
             labels[-1] = last
+    if not led and name.casefold() in _SALTS:
+        return 0
     endings = _LED_ENDINGS if led else _ENDINGS
     first_free = 2 if labels[0].casefold() == "www" else 1  # the name itself is never a word
     count = 0

@@ -733,6 +733,9 @@ def test_a_sign_away_from_the_address_splits_no_word() -> None:
         "Jarabe tome 5 ml.Online hay más.",
         "Baje la aplicación.App gratis.",
         "Sodio 140 mEq.Cl 102 normal.",
+        "Jarabe con K.Cl 10 mEq.",
+        "JARABE CON K.CL 10 MEQ.",
+        "SUERO CON NA.CL AL 0,9 %.",
     ],
 )
 def test_an_everyday_word_after_a_full_stop_is_no_address(written: str) -> None:
