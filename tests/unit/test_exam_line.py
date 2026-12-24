@@ -32,6 +32,7 @@ _READ = [
     ),
     ("Colesterol HDL 45 mg/dL > 40", "Colesterol HDL: 45 mg/dL; el examen indica más de 40"),
     ("Creatinina 0,87 mg/dL", "Creatinina: 0,87 mg/dL"),
+    ("Creatinina:0,87 mg/dL", "Creatinina: 0,87 mg/dL"),
     ("Insulina 8 µU/mL", "Insulina: 8 µU/mL"),
     ("Glucosa 105 mg/dL 70-99 Alto", "Glucosa: 105 mg/dL; el examen indica de 70 a 99"),
     ("Glucosa 105 mg/dL 70 - 99 mg/dL", "Glucosa: 105 mg/dL; el examen indica de 70 a 99"),
@@ -59,6 +60,9 @@ _AS_WRITTEN = [
     "Valores normales 70 mg/dL",
     "Colesterol alto 240 mg/dL",
     "TSH < 0,01 mUI/L",
+    "Glucosa105 mg/dL 70 - 99",  # glued: never «Glucosa10: 5 mg/dL»
+    "HDL45 mg/dL",
+    "HbA1c5,6 %",
     "",
 ]
 

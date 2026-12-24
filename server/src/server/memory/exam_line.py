@@ -42,8 +42,9 @@ _LIMITS: Final = (
     rf"|(?:>|(?i:m[aá]s de)) ?(?P<above>{_NUMBER}))"
 )
 # The words of a name begin with a letter («Vitamina B12»), so a second value is never one.
+# A space or «:» stands before the value: «Glucosa105» would be split into «Glucosa10» and «5».
 _ROW: Final = re.compile(
-    rf"(?P<name>[^\W\d_][\w-]*(?: \(?[^\W\d_][\w-]*\)?)*) ?:? (?P<value>{_NUMBER}) ?(?P<unit>{_UNIT})"
+    rf"(?P<name>[^\W\d_][\w-]*(?: \(?[^\W\d_][\w-]*\)?)*)(?: ?: ?| )(?P<value>{_NUMBER}) ?(?P<unit>{_UNIT})"
     rf"(?: {_MARK})?(?: [(\[]?{_LIMITS}(?: ?(?P<unit_again>{_UNIT}))?[)\]]?)?(?: {_MARK})?\.?"
 )
 # A name with one of these is a sentence («No superar 200 mg/dL», «su glucosa es 95 mg/dL») or
