@@ -20,10 +20,9 @@ import pytest
 from server.memory.document_gate import rule_for
 from server.memory.document_media import media_pages, wav_bytes
 from server.memory.document_range_media import read_recording_range
-from server.settings import settings
 
 from server import stt, tts
-from tests.slow.whisper_cache import whisper_is_cached
+from tests.slow.whisper_cache import skip_without_whisper
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -38,8 +37,7 @@ _RATE = 16_000
 @pytest.fixture
 def speech(piper_voice_path: object) -> np.ndarray:
     """The canary sentence as int16 samples at 16 kHz mono (Piper, resampled to the contract)."""
-    if not whisper_is_cached():
-        pytest.skip(f"Whisper model {settings.whisper_model!r} not cached on this machine")
+    skip_without_whisper()
     wav, _duration_ms = tts._synthesize_sync(_SENTENCE)
     with wave.open(io.BytesIO(wav), "rb") as handle:
         assert (handle.getframerate(), handle.getnchannels(), handle.getsampwidth()) == (
@@ -147,8 +145,7 @@ async def test_a_tail_window_of_a_few_hundred_samples_does_not_raise_in_the_real
 
     Audio contract: the window is a WAV, 16 kHz, mono, int16, as ``wav_bytes`` writes it.
     """
-    if not whisper_is_cached():
-        pytest.skip(f"Whisper model {settings.whisper_model!r} not cached on this machine")
+    skip_without_whisper()
     wave_form = np.arange(samples) if kind == "tone" else np.zeros(samples)
     pcm = (np.sin(2 * np.pi * 441.37 * wave_form / _RATE) * 8000).astype(np.int16).tobytes()
 
