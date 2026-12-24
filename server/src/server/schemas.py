@@ -89,6 +89,9 @@ class HealthResponse(BaseModel):
     """Response from GET /health."""
 
     status: str = Field(default="ok")
+    ollama: Literal["up", "down"] = Field(
+        description="Whether Ollama answered when this response was made"
+    )
     # Additive field: reports whether this server has vision on, through the API,
     # instead of reading server config across the hard client/server boundary.
     # The robot's start-time guard that read it is gone (Plan 0089: streaming

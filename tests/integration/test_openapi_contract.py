@@ -58,3 +58,12 @@ def test_transcribe_stream_documents_the_optional_short_reply_field() -> None:
     assert "short_reply" in stream_body["properties"]
     assert "short_reply" not in stream_body.get("required", [])
     assert "short_reply" not in classic_body["properties"]
+
+
+@pytest.mark.api
+def test_health_documents_whether_ollama_answers() -> None:
+    """Plan 0097: an additive response field with a closed set of words."""
+    schema = app.openapi()["components"]["schemas"]["HealthResponse"]
+
+    assert schema["properties"]["ollama"]["enum"] == ["up", "down"]
+    assert "ollama" in schema["required"]

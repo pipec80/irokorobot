@@ -21,6 +21,7 @@ from server.cognition.owner_authentication import owner_unlock_service
 from server.db import close_db, open_db, run_migrations
 from server.exceptions import VisionError
 from server.idle_gate import InFlightMiddleware, idle_gate
+from server.llm_transport import ollama_address
 from server.logging_setup import configure_logging
 from server.memory import (
     candidates,
@@ -128,7 +129,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if cfg.speaker_authentication_enabled:
             await _warm_up("Speaker model", speaker_embedding.warm_up)
         # Only warns: a server that starts before Ollama still starts (Plan 0064).
-        await probe_ollama(http_client)
+        ollama_answers = await probe_ollama(http_client)
         # Arm the idle gate before any background job starts: the first tick runs as soon as its
         # job does, and an unarmed gate would let it call the model (D-29, pinned by a test).
         # The quiet period counts from this instant, not from the server being ready.
@@ -171,13 +172,23 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             logger.info("Memory disabled via MEMORY_ENABLED")
 
         _app.state.ready = True
-        logger.info(
+        # The last line an operator reads: it repeats that Ollama did not answer the probe.
+        level, ollama_note = logging.INFO, ""
+        if not ollama_answers:
+            level = logging.WARNING
+            ollama_note = (
+                f" | Ollama no responde en {ollama_address()}: "
+                "levanta los servicios con «just services»"
+            )
+        logger.log(
+            level,
             "OMNiBot server ONLINE ✅ — listening on http://%s:%d "
-            "| health: GET /health | memory: %s | LLM: %s",
+            "| health: GET /health | memory: %s | LLM: %s%s",
             cfg.server_host,
             cfg.server_port,
             "on" if cfg.memory_enabled else "off",
             cfg.llm_provider,
+            ollama_note,
         )
         yield
         _app.state.ready = False

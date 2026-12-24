@@ -1,7 +1,7 @@
 """Shared Ollama transport: the one place that talks HTTP to Ollama.
 
 Chat (``/api/chat``, plain and streaming), embeddings (``/api/embed``) and the
-start-up reachability check (``/api/tags``) live here; llm.py, llm_streaming.py, memory/consolidation.py,
+reachability check (``/api/tags``) live here; llm.py, llm_streaming.py, memory/consolidation.py,
 memory/candidate_extraction.py, the recall index and search (``memory/recall_index.py``,
 ``memory/recall_search.py``) and vision/describe.py all reach Ollama through these helpers, and
 ``tests/unit/test_ollama_seam.py`` keeps it that way. Every caller
@@ -491,6 +491,20 @@ async def _embed_body(
         return resp.json()
     except ValueError as exc:
         raise LLMError("Ollama returned a non-JSON response") from exc
+
+
+def ollama_address() -> str:
+    """Name where Ollama is expected, for a message to the operator.
+
+    Returns:
+        ``host:port`` of ``OLLAMA_URL``, never its credentials, path or query; the variable's
+        name when its value holds no host.
+    """
+    try:
+        address = httpx.URL(settings.ollama_url).netloc.decode("ascii")
+    except httpx.InvalidURL:
+        address = ""
+    return address or "OLLAMA_URL"
 
 
 async def check_reachable(client: httpx.AsyncClient) -> None:
