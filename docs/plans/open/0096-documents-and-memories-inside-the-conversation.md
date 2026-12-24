@@ -70,26 +70,26 @@ today's slot. Any interpretation of a value. A new model, a new table, the chat 
 **Files:** as in the table. **Produces:** the value of `DOCUMENT_UNCUED_MAX_DISTANCE`, and whether
 the switch may be recommended on.
 
-- [ ] **Step 1:** Write `uncued.json`: at least 12 invented documents (prescription, exam, discharge
+- [x] **Step 1:** Write `uncued.json`: at least 12 invented documents (prescription, exam, discharge
   note, manual, letter, contract, story, school text) and two disjoint sets, `calibration` and
   `acceptance`, each with 30 questions a document answers (with the document's key) and 60 ordinary
   ones, a third of them sharing a word with a document.
-- [ ] **Step 2: Write the failing tests** of the pure part:
+- [x] **Step 2: Write the failing tests** of the pure part:
   `test_the_two_sets_share_no_question`,
   `test_choose_limit_takes_the_largest_with_no_more_intruders_than_allowed` —
   `choose_limit([(0.20, True), (0.30, False), (0.33, True), (0.36, False)], max_intruders=1)` is
   `0.33`; `test_there_is_no_limit_when_the_nearest_is_an_intruder` —
   `choose_limit([(0.20, False), (0.30, True)], max_intruders=0)` is `None`.
-- [ ] **Step 3:** Run them. Expected: FAIL, the module does not exist.
-- [ ] **Step 4:** Implement `choose_limit(rows: Sequence[tuple[float, bool]], *, max_intruders: int)
+- [x] **Step 3:** Run them. Expected: FAIL, the module does not exist.
+- [x] **Step 4:** Implement `choose_limit(rows: Sequence[tuple[float, bool]], *, max_intruders: int)
   -> float | None` (a row is the nearest distance and whether the document was the right one; a
   question is accepted when its distance is **at or under** the limit) and the bench: the real
   pipeline (`search_documents`) on a temporary database, over `uncued.json`, printing right, wrong
   document and intruders per set, and the added milliseconds per question.
-- [ ] **Step 5:** Run the tests (PASS), then the bench: choose on `calibration` with `max_intruders=1`,
+- [x] **Step 5:** Run the tests (PASS), then the bench: choose on `calibration` with `max_intruders=1`,
   apply **once** to `acceptance`. Accepted when `acceptance` has at most 1 intruder in 60 and no
   wrong document. Otherwise the switch stays off, the record says so, and the other tasks go on.
-- [ ] **Step 6:** Commit `test(documents): the limit of an uncued question, measured (0096)`.
+- [x] **Step 6:** Commit `test(documents): the limit of an uncued question, measured (0096)`.
 
 ### Task 2: The uncued step
 

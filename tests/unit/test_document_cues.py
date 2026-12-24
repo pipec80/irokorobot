@@ -14,6 +14,7 @@ from server.cognition.document_cues import (
     NamedDate,
     classify_document_cue,
     is_reading_request,
+    uncued_cue,
 )
 from server.cognition.intent_resolution import resolve_information_need
 from server.cognition.recall_cues import CueStrength
@@ -585,3 +586,61 @@ def test_a_follow_up_resolves_to_the_document_need_only_with_documents_on() -> N
 
     assert on.need is InformationNeed.DOCUMENT
     assert off.need is InformationNeed.GENERIC_CONVERSATION
+
+
+# --- a question with no cue (Plan 0096, ADR 0044 decision 1) ------------------------------------
+
+
+def test_a_question_with_no_cue_builds_the_uncued_cue() -> None:
+    cue = uncued_cue("Oye Iroko, ¿para qué sirve el losartán?")
+
+    assert cue is not None
+    assert cue.uncued
+    assert cue.strength is CueStrength.WEAK
+    assert cue.named == ()
+    assert "losartan" in cue.query
+    assert "iroko" not in cue.query
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Para qué sirve el losartán.",
+        "Cuánto dura el losartán.",
+        "Dime cada cuánto me tomo el losartán.",
+    ],
+)
+def test_a_question_whisper_left_without_its_mark_is_still_one(message: str) -> None:
+    assert uncued_cue(message) is not None
+
+
+def test_an_uncued_question_keeps_its_specific_words() -> None:
+    cue = uncued_cue("¿Qué significa el código E4?")
+
+    assert cue is not None
+    assert cue.specific == frozenset({"e4"})
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Cuéntame un chiste.",  # no question
+        "Me tomé el losartán.",
+        "No sé cómo se limpia el filtro.",
+        "Cuando llegué a casa la lavadora estaba andando.",  # a story, with no mark nor accent
+        "¿Cómo estás?",  # no content word
+        "¿Qué tal estás hoy?",
+        "¿Quién eres tú?",
+        "¿Qué puedes hacer?",
+        "¿Y tú?",
+    ],
+)
+def test_a_statement_or_a_question_about_nothing_is_no_uncued_cue(message: str) -> None:
+    assert uncued_cue(message) is None
+
+
+def test_no_cue_of_before_is_uncued() -> None:
+    cue = classify_document_cue("¿Qué dice el manual de la lavadora sobre el filtro?")
+
+    assert cue is not None
+    assert not cue.uncued

@@ -8,7 +8,8 @@ also «¿qué dice mi {tipo} de {nombre} sobre …?» and «en mi {tipo} de {nom
 a closed list. The cue's ``named`` words find the document by its title; ``query`` is what to
 look for inside it. A closed outline question («¿qué temas trae el {tipo} de {nombre}?», «¿de qué
 trata …?», «¿qué contiene …?») has no query: its cue sets ``outline`` and asks for the document's
-outline (Plan 0092). Pure: no I/O.
+outline (Plan 0092). ``uncued_cue`` is apart: any other question, asked with no cue, which the
+controller consults last and strictly (ADR 0044 decision 1). Pure: no I/O.
 """
 
 from __future__ import annotations
@@ -19,10 +20,15 @@ from datetime import date
 from enum import StrEnum
 import re
 from typing import Final
+import unicodedata
 
 from server.cognition.definition_cues import defined_term
 from server.cognition.document_types import DOCUMENT_TYPES
-from server.cognition.household_request import has_question_mark, states_a_request
+from server.cognition.household_request import (
+    has_question_mark,
+    states_a_request,
+    without_leading_fillers,
+)
 from server.cognition.recall_cues import CueStrength, content_words, specific_words
 from server.cognition.spoken_dates import day_month_label
 from server.text_keys import normalize_spanish
@@ -41,6 +47,7 @@ __all__ = [
     "is_keep_phrase",
     "is_reading_request",
     "number_tokens",
+    "uncued_cue",
 ]
 
 _TYPES: Final = "|".join(DOCUMENT_TYPES)
@@ -60,6 +67,21 @@ COUNT_ONLY_FRAMING_WORDS: Final = frozenset(
         "the", "of", "an", "in", "on", "to", "is", "and",
     }
 )  # fmt: skip
+# What a question about nothing in particular is made of («¿cómo estás?», «¿quién eres?», «¿qué
+# puedes hacer?»), folded: with nothing else said there is nothing to look for in a document.
+_SMALL_TALK_WORDS: Final = frozenset(
+    {
+        "estas", "estan", "estoy", "eres", "soy", "tal", "ti", "hoy", "ahora",
+        "puedes", "puedo", "sabes", "haces", "hacer", "hago", "dices",
+    }
+)  # fmt: skip
+# The asking words as Whisper writes them in a question it left with no mark (about 3 in 10).
+_ACCENTED_ASKING: Final = re.compile(
+    r"\b(?:qué|cuál(?:es)?|quién(?:es)?|cuándo|cuánt[oa]s?|cómo|dónde)\b"
+)
+_ASKING_AFTER_A_LINK: Final = re.compile(
+    r"(?:para|en|de|con|cada|desde|hasta) (?:que|cual|quien|cuando|cuant[oa]s?|donde)\b"
+)
 _COLLECTION: Final = r"(?:mis? (?:documentos?|documentacion)|mis papeles)"
 _ALL_SOURCES: Final = (
     re.compile(rf"(?:^| )segun {_COLLECTION} (?P<query>.+)$"),
@@ -183,6 +205,9 @@ class DocumentCue:
             whole message, as the answer reads it), else ``None``.
         followup: ``True`` for «¿y qué dice el informe sobre …?»: no document is named, so the
             route reads the one of its follow-up slot, or nothing (Plan 0093 D-27).
+        uncued: ``True`` for a question that asked for no document (``uncued_cue``): only
+            ``normal`` documents are read, under a stricter distance, and a question that finds
+            nothing is ordinary conversation (ADR 0044 decisions 1 to 3).
     """
 
     strength: CueStrength
@@ -196,6 +221,7 @@ class DocumentCue:
     listing: bool = False
     followup: bool = False
     term: tuple[str, ...] | None = None
+    uncued: bool = False
 
 
 @dataclass(frozen=True)
@@ -412,6 +438,46 @@ def classify_document_cue(message: str) -> DocumentCue | None:
         return None
     strength = CueStrength.STRONG if det == "mi" else CueStrength.WEAK
     return _cue(message, strength, kind, name, query)
+
+
+def _surely_asks(message: str) -> bool:
+    """Whether *message* is a question and not a story or a request with no mark: «Cuando llegué a
+    casa…» and «cuéntame un chiste» carry neither a question mark nor an accented asking word."""
+    if has_question_mark(message):
+        return True
+    if not _ACCENTED_ASKING.search(unicodedata.normalize("NFC", message).lower()):
+        return False
+    body = without_leading_fillers(normalize_spanish(message))
+    return asks_a_question(message) or bool(_ASKING_AFTER_A_LINK.match(body))
+
+
+def uncued_cue(message: str) -> DocumentCue | None:
+    """Return the cue of a question that asks for no document, or ``None`` (ADR 0044 decision 1).
+
+    The caller has already ruled out every closed branch and ``classify_document_cue``.
+
+    Args:
+        message: Raw transcript or chat text in Spanish.
+
+    Returns:
+        A weak cue with no name, ``uncued`` set and the whole question as its query; ``None`` for
+        a statement or a request («cuéntame un chiste»), and for a question with no word to look
+        for («¿cómo estás?»).
+    """
+    if not _surely_asks(message):
+        return None
+    query = without_leading_fillers(normalize_spanish(message))
+    aside = FRAMING_WORDS | COUNT_ONLY_FRAMING_WORDS | _SMALL_TALK_WORDS
+    if not set(content_words(query)) - aside:
+        return None
+    return DocumentCue(
+        strength=CueStrength.WEAK,
+        named=(),
+        query=query,
+        specific=specific_words(message),
+        term=defined_term(message),
+        uncued=True,
+    )
 
 
 # «Iroko, lee esto» (Plan 0088 D-17): the closed shapes, folded, with the robot's name, a filler
