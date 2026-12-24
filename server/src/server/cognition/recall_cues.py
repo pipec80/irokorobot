@@ -41,10 +41,12 @@ __all__ = [
     "CueStrength",
     "RecallCue",
     "WhenKind",
+    "asked_relative",
     "classify_recall_cue",
     "content_words",
     "names_both_children",
     "relation_of",
+    "same_relative",
     "specific_words",
 ]
 
@@ -481,17 +483,39 @@ def _names_both_children(padded: str) -> bool:
     return all(f" {word} " in padded for word in _CHILD_WORDS)
 
 
-def _asked_predicate(normalized: str, padded: str) -> str | None:
-    """Return the predicate of the first relative shape and relation word the message holds."""
+def _asked_word(normalized: str, padded: str) -> str | None:
+    """Return the relation word after the first relative shape the message holds."""
     for shape in _RELATIVE_SHAPES:
-        for word, predicate in _ASKED_WORDS.items():
+        for word in _ASKED_WORDS:
             if f" {shape} {word} " in padded:
-                return predicate
+                return word
     for shape in _RELATIVE_REQUEST_SHAPES:
-        for word, predicate in _ASKED_WORDS.items():
+        for word in _ASKED_WORDS:
             if opens_with(normalized, f"{shape} {word}"):
-                return predicate
+                return word
     return None
+
+
+def _asked_predicate(normalized: str, padded: str) -> str | None:
+    """Return the predicate of the relation word the message asks about."""
+    word = _asked_word(normalized, padded)
+    return None if word is None else _ASKED_WORDS[word]
+
+
+def asked_relative(message: str) -> str | None:
+    """Return the folded word a relatives question names them with («hija»), or ``None``.
+
+    Args:
+        message: Raw transcript or chat text in Spanish.
+    """
+    normalized = normalize_spanish(message)
+    return _asked_word(normalized, f" {normalized} ")
+
+
+def same_relative(word: str) -> tuple[str, ...]:
+    """Return the folded words that name the same relative as *word*: a parent has two («mama» and
+    «madre»); any other relative is only the word said (a «hermana» is not a «hermano»)."""
+    return next((words for words in (_MOTHER_WORDS, _FATHER_WORDS) if word in words), (word,))
 
 
 def relation_of(message: str) -> str | None:

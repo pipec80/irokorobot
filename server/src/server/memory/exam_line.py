@@ -1,7 +1,7 @@
 """Read a laboratory result line: its value and the range printed beside it (Plan 0096, ADR 0044).
 
-«Glucosa 92 mg/dL 70 - 99» is said «Glucosa: 92 mg/dL; el examen indica de 70 a 99». The robot
-never says whether a value is good, bad, high or low: the mark the laboratory printed («*», «H»,
+«Glucosa 92 mg/dL 70 - 99» is said «Glucosa: 92 mg/dL; el examen indica de 70 a 99»
+(``document_answer.read_result``). The robot never says whether a value is good, bad, high or low: the mark the laboratory printed («*», «H»,
 «Alto») is left out and nothing takes its place. The row is closed (a name, one value, a unit of
 laboratories, one mark at most, one range at most), so a line with anything else, such as the
 previous result beside the new one («Glucosa 92 88 70-99»), is no result and stays as written.
@@ -10,20 +10,13 @@ Pure: no I/O, no model, nothing logged; every number said is a substring of the 
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import re
 from typing import Final
 
-from server.cognition.response_plan import (
-    EXAM_RANGE,
-    EXAM_RANGE_ABOVE,
-    EXAM_RANGE_BELOW,
-    EXAM_RANGE_BETWEEN,
-    EXAM_RANGE_UP_TO,
-    EXAM_RESULT,
-)
 from server.text_keys import normalize_spanish
 
-__all__ = ["read_result"]
+__all__ = ["ExamResult", "parse_result"]
 
 _NAME_MAX_CHARS: Final = 60
 _NUMBER: Final = r"\d+(?:[.,]\d+)?"
@@ -99,6 +92,9 @@ _NOT_AT_ITS_END: Final = frozenset(
 )
 
 
+_FIELDS: Final = ("name", "value", "unit", "low", "high", "up_to", "below", "above")
+
+
 def _is_a_name(name: str) -> bool:
     """Whether *name* names what was measured: short, no word of a sentence nor of a judgment."""
     words = normalize_spanish(name).split()
@@ -114,27 +110,41 @@ def _amount(number: str) -> float:
     return float(number.replace(",", "."))
 
 
-def _limits(row: re.Match[str]) -> str:
-    """The range as it is said, or ``""`` when the line prints none."""
-    if row["low"]:
-        return EXAM_RANGE_BETWEEN.format(low=row["low"], high=row["high"])
-    if row["up_to"]:
-        return EXAM_RANGE_UP_TO.format(limit=row["up_to"])
-    if row["below"]:
-        return EXAM_RANGE_BELOW.format(limit=row["below"])
-    return EXAM_RANGE_ABOVE.format(limit=row["above"]) if row["above"] else ""
+@dataclass(frozen=True)
+class ExamResult:
+    """One result as printed; the words around its numbers are ``document_answer.read_result``'s.
+
+    Attributes:
+        name: What was measured. Hidden from ``repr``, like every value: it is health data.
+        value: The value, as written.
+        unit: Its unit, as written.
+        low: The lower limit of a range «a - b», with ``high``.
+        high: The upper limit of a range «a - b».
+        up_to: The limit of «hasta b».
+        below: The limit of «< b».
+        above: The limit of «> a».
+    """
+
+    name: str = field(repr=False)
+    value: str = field(repr=False)
+    unit: str = field(repr=False)
+    low: str | None = field(default=None, repr=False)
+    high: str | None = field(default=None, repr=False)
+    up_to: str | None = field(default=None, repr=False)
+    below: str | None = field(default=None, repr=False)
+    above: str | None = field(default=None, repr=False)
 
 
-def read_result(line: str) -> str | None:
-    """Say a laboratory result with the range printed on its own line.
+def parse_result(line: str) -> ExamResult | None:
+    """Read a laboratory result and the range printed on its own line.
 
     Args:
         line: One line of a document, as written.
 
     Returns:
-        «Glucosa: 92 mg/dL; el examen indica de 70 a 99» (no range when the line prints none), or
-        ``None`` when the line is anything but one result: no unit of a laboratory, a second
-        value, a range in another unit, or two numbers that do not grow («12-03» is a date).
+        The result (no limit when the line prints no range), or ``None`` when the line is
+        anything but one result: no unit of a laboratory, a second value, a range in another
+        unit, or two numbers that do not grow («12-03» is a date).
     """
     row = _ROW.fullmatch(" ".join(line.split()))
     if row is None or not _is_a_name(row["name"]):
@@ -143,6 +153,4 @@ def read_result(line: str) -> str | None:
         return None
     if row["low"] and _amount(row["low"]) >= _amount(row["high"]):
         return None
-    limits = _limits(row)
-    said = EXAM_RESULT.format(name=row["name"], value=row["value"], unit=row["unit"])
-    return f"{said}{EXAM_RANGE.format(range=limits)}" if limits else said
+    return ExamResult(**{key: row[key] for key in _FIELDS})

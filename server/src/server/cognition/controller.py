@@ -46,6 +46,7 @@ from server.cognition.models import (
 from server.cognition.recall_cues import (
     CueStrength,
     RecallCue,
+    asked_relative,
     classify_recall_cue,
     relation_of,
 )
@@ -135,6 +136,11 @@ type ProfileSummarizer = Callable[
 #: and the wording, and never raises. Only the voice routes inject one, with RECALL_ENABLED on.
 type RecallAnswerer = Callable[
     [ActivePersonContext, RecallCue, CognitiveEvent[TextTurnPayload]], Awaitable[RecallReply]
+]
+#: Tells what the owner told about the one relative just named (Plan 0096, ADR 0044): the actor,
+#: the name and the word they were asked with when they are the only one. It never raises.
+type PersonContext = Callable[
+    [ActivePersonContext, str, str | None, CognitiveEvent[TextTurnPayload]], Awaitable[str | None]
 ]
 #: Answers a document question (Plan 0088, ADR 0034): it owns the policy, the audit row, the title
 #: step, the search and the wording, and never raises. Only the voice routes inject one, with
@@ -245,6 +251,7 @@ class CognitiveController:
         profile_summarizer: ProfileSummarizer | None = None,
         household_names: HouseholdNameReader | None = None,
         recall_answerer: RecallAnswerer | None = None,
+        person_context: PersonContext | None = None,
         sensitive_reader: SensitiveReader | None = None,
         secret_guard: bool = False,
         alta_read: bool = False,
@@ -288,6 +295,8 @@ class CognitiveController:
             recall_answerer: Answers «¿qué te conté ayer?» from the owner's diary (Plan 0078);
                 injected only by the voice routes with the recall switch on. When absent the
                 recall and relatives rules never run, so every message resolves as before.
+            person_context: Adds what the owner told about a relative after the fixed sentence
+                that names exactly one (Plan 0096); when absent the sentence stands alone.
             sensitive_reader: Reads the owner's own sensitive data for a recognized question
                 (Plan 0079); injected only by the voice routes with the read switch on. When
                 absent such a question is ordinary conversation, byte for byte.
@@ -336,6 +345,9 @@ class CognitiveController:
         self._profile_summarizer = profile_summarizer
         self._household_names = household_names
         self._recall_answerer = recall_answerer
+        self._person_context = person_context
+        # One context per event (the classic route decides twice).
+        self._contexts: dict[UUID, str | None] = {}
         self._sensitive_reader = sensitive_reader
         self._secret_guard = secret_guard
         self._alta_read = alta_read
@@ -916,7 +928,33 @@ class CognitiveController:
             return _unknown_plan(InformationNeed.RELATIVES_NAMES, _PROFILE_SUMMARY_UNKNOWN_RESPONSE)
         if result.status is not KnowledgeStatus.KNOWN or not isinstance(result.value, tuple):
             return _unknown_plan(InformationNeed.RELATIVES_NAMES, NOT_REGISTERED)
-        return _relatives_plan_of(relatives_sentence(predicate, result.value))
+        plan = _relatives_plan_of(relatives_sentence(predicate, result.value))
+        only = (result.value[0], True) if len(result.value) == 1 else None
+        return await self._with_context(event, actor, plan, only)
+
+    async def _with_context(
+        self,
+        event: CognitiveEvent[TextTurnPayload],
+        actor: ActivePersonContext,
+        plan: ResponsePlan,
+        only: tuple[str, bool] | None,
+    ) -> ResponsePlan:
+        """Add what the owner told about the one relative *plan* names (ADR 0044 decision 5).
+
+        *only* is their name and whether nobody else of that kind is registered (then «mi hija»
+        is them too); ``None`` when the plan names nobody or several. The fixed sentence comes
+        first and unchanged, and stands alone when nothing is found.
+        """
+        if self._person_context is None or only is None or plan.status is not KnowledgeStatus.KNOWN:
+            return plan
+        if event.event_id not in self._contexts:
+            name, alone = only
+            relative = asked_relative(event.payload.message) if alone else None
+            self._contexts[event.event_id] = await self._person_context(
+                actor, name, relative, event
+            )
+        context = self._contexts[event.event_id]
+        return _relatives_plan_of(f"{plan.response} {context}") if context else plan
 
     async def _sided_relatives_plan(
         self,
@@ -941,7 +979,9 @@ class CognitiveController:
                 correlation_id=event.correlation_id,
                 requested_at=event.recorded_at,
             )
-            return _sided_plan(SideGroup.PARENTS, parents, _PARENT_SIDES[predicate])
+            side = _PARENT_SIDES[predicate]
+            plan = _sided_plan(SideGroup.PARENTS, parents, side)
+            return await self._with_context(event, actor, plan, _the_only_one(parents, side))
         if predicate in _CHILD_SIDES:
             children = await tools.get_children_by_side(
                 parent_entity_id=actor.person_id,
@@ -950,7 +990,9 @@ class CognitiveController:
                 correlation_id=event.correlation_id,
                 requested_at=event.recorded_at,
             )
-            return _sided_plan(SideGroup.CHILDREN, children, _CHILD_SIDES[predicate])
+            asked = _CHILD_SIDES[predicate]
+            plan = _sided_plan(SideGroup.CHILDREN, children, asked)
+            return await self._with_context(event, actor, plan, _the_only_one(children, asked))
         return None
 
     async def _recall_decision(self, event: CognitiveEvent[TextTurnPayload]) -> ResponsePlan | None:
@@ -1283,6 +1325,17 @@ def _relatives_plan_of(sentence: str) -> ResponsePlan:
         source=ResponseSource.DETERMINISTIC,
         response=sentence,
     )
+
+
+def _the_only_one(names: SidedNames, asked: Side | None) -> tuple[str, bool] | None:
+    """The one name the sided sentence says, and whether nobody else can be of the asked side.
+
+    ``None`` when it says several. A relative with no recorded side may be of the asked one, so
+    with one of them registered the name alone tells who a memory is about.
+    """
+    recorded = {Side.FEMALE: names.female, Side.MALE: names.male, None: ()}[asked]
+    said = recorded or (*names.female, *names.male, *names.unlabelled)
+    return (said[0], bool(recorded) and not names.unlabelled) if len(said) == 1 else None
 
 
 def _sided_plan(group: SideGroup, names: SidedNames, asked: Side | None) -> ResponsePlan:

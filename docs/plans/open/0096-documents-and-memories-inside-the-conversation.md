@@ -196,18 +196,18 @@ other word said); `DOCUMENT_NEWEST = "El más reciente es {title}{date}."`,
 **Interfaces — Produces:** `person_context(actor, name, relation, *, question, correlation_id, now,
 client) -> str | None` in `memory/person_context.py`; `PERSON_PENDING = "Tienes pendiente: {topic}."`
 
-- [ ] **Step 1: Write the failing tests** with invented names: the fixed sentence comes first and
+- [x] **Step 1: Write the failing tests** with invented names: the fixed sentence comes first and
   unchanged; one memory that names the person follows; a memory of another person, or of the name inside
   another word, never does; with no memory by name, one that says «mi hija» counts only when a single
   daughter is registered; a normal pending topic naming the person is added, a `medical` one never;
   nothing found, two names in the answer, recall off, a stranger, a failing search or a failing model
   give today's answer or the template, never an error.
-- [ ] **Step 2:** Run them. Expected: FAIL.
-- [ ] **Step 3:** Implement with `recall_reply` (its policy, audit and wording), a strong `RecallCue`
+- [x] **Step 2:** Run them. Expected: FAIL.
+- [x] **Step 3:** Implement with `recall_reply` (its policy, audit and wording), a strong `RecallCue`
   whose `query` and `specific` hold the name, and `topic_texts` filtered by whole words. Called from
   `_relatives_plan` and `_sided_relatives_plan` for exactly one name.
-- [ ] **Step 4:** Run them, then the recall and controller tests. Expected: PASS.
-- [ ] **Step 5:** Commit `feat(memory): a relative is answered with what you told me (0096)`.
+- [x] **Step 4:** Run them, then the recall and controller tests. Expected: PASS.
+- [x] **Step 5:** Commit `feat(memory): a relative is answered with what you told me (0096)`.
 
 ### Task 8: Gate and close
 

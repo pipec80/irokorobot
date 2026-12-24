@@ -1,4 +1,4 @@
-"""A result line read with the range printed beside it (Plan 0096 Task 6, ADR 0044 decision 5).
+"""A result line read with the range printed beside it (Plan 0096 Task 6, ADR 0044 decision 6).
 
 The number and its printed range are said; the mark is never said nor judged. Canary lines only.
 """
@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 
 import pytest
-from server.memory.exam_line import read_result
+from server.memory.document_answer import read_result
 
 pytestmark = pytest.mark.unit
 

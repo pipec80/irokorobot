@@ -22,7 +22,7 @@ section the OCR read with doubt says so. The three invariants: each quoted sente
 substring of its section, no negation comes out inverted, no exception comes out cut.
 
 A line that is a laboratory's result is the one text not said as written (Plan 0096, ADR 0044
-decision 5): ``exam_line`` says its value and the range printed beside it, each number verbatim,
+decision 6): ``read_result`` says its value and the range printed beside it, each number verbatim,
 after every guard judged the line as written.
 """
 
@@ -58,6 +58,12 @@ from server.cognition.response_plan import (
     DOCUMENT_PAGE_RANGE,
     DOCUMENT_TOO_LONG,
     DOCUMENT_TOO_LONG_EXCEPTION,
+    EXAM_RANGE,
+    EXAM_RANGE_ABOVE,
+    EXAM_RANGE_BELOW,
+    EXAM_RANGE_BETWEEN,
+    EXAM_RANGE_UP_TO,
+    EXAM_RESULT,
     NOT_IN_DOCUMENTS,
 )
 from server.memory.document_extract import DOUBTFUL_OCR_BELOW
@@ -72,7 +78,7 @@ from server.memory.document_sections import (
     stands_between,
 )
 from server.memory.document_titles import spanish_date
-from server.memory.exam_line import read_result
+from server.memory.exam_line import parse_result
 from server.memory.spoken_links import say_links
 from server.text_keys import normalize_spanish, visible_text
 
@@ -102,6 +108,7 @@ __all__ = [
     "gives_an_order",
     "holds_a_definition",
     "holds_a_limit",
+    "read_result",
     "word_document",
     "word_listing",
     "word_newest",
@@ -246,6 +253,33 @@ def _order_joined(pieces: Sequence[str]) -> bool:
     written or as spoken."""
     views = (pieces, [say_links(p) for p in pieces])
     return any(gives_an_order(glue.join(v)) for v in views for glue in PIECE_JOINS)
+
+
+def read_result(line: str) -> str | None:
+    """Say a laboratory result with the range printed on its own line (ADR 0044 decision 6).
+
+    Args:
+        line: One line of a document, as written.
+
+    Returns:
+        «Glucosa: 92 mg/dL; el examen indica de 70 a 99», no range when the line prints none and
+        never a judgment; ``None`` when the line is not one result (``exam_line``).
+    """
+    result = parse_result(line)
+    if result is None:
+        return None
+    said = EXAM_RESULT.format(name=result.name, value=result.value, unit=result.unit)
+    if result.low:
+        limits = EXAM_RANGE_BETWEEN.format(low=result.low, high=result.high)
+    elif result.up_to:
+        limits = EXAM_RANGE_UP_TO.format(limit=result.up_to)
+    elif result.below:
+        limits = EXAM_RANGE_BELOW.format(limit=result.below)
+    elif result.above:
+        limits = EXAM_RANGE_ABOVE.format(limit=result.above)
+    else:
+        return said
+    return f"{said}{EXAM_RANGE.format(range=limits)}"
 
 
 def _unmarked(text: str) -> str:

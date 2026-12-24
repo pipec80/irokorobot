@@ -399,3 +399,105 @@ def test_the_opt_in_log_shows_the_marker() -> None:
     )
 
     assert spoken_log_text(plan) == RELATIVES_LOGGED_TEXT == "[parientes leídos]"
+
+
+# --- what the owner told about the one relative named (Plan 0096 Task 7, ADR 0044 decision 5) -----
+
+
+def _telling(
+    tools: Mock, text: str | None = "Zeta empezó a nadar."
+) -> tuple[CognitiveController, AsyncMock]:
+    context = AsyncMock(return_value=text)
+
+    async def observe(_event: CognitiveEvent[TextTurnPayload]) -> ActivePersonContext:
+        return _actor(7)
+
+    controller = CognitiveController(
+        today=lambda: date(2026, 11, 4),
+        legacy_turn=AsyncMock(),
+        observed_person_resolver=observe,
+        household_tools=tools,
+        recall_answerer=AsyncMock(return_value=RecallReply(text=None)),
+        person_context=context,
+    )
+    return controller, context
+
+
+@pytest.mark.parametrize(
+    "message, sides, name, relative",
+    [
+        ("¿Cómo se llama mi hija?", {"female": ("Zeta",), "male": ("Omega",)}, "Zeta", "hija"),
+        # another child with no side may be a daughter too: only her name tells her apart
+        ("¿Cómo se llama mi hija?", {"female": ("Zeta",), "unlabelled": ("Beta",)}, "Zeta", None),
+        ("¿Cómo se llama mi hija?", {"unlabelled": ("Zeta",)}, "Zeta", None),
+    ],
+)
+async def test_the_one_child_named_is_answered_with_context(
+    message: str, sides: dict[str, tuple[str, ...]], name: str, relative: str | None
+) -> None:
+    tools = _tools(KnowledgeStatus.KNOWN, children=_parents(**sides))  # type: ignore[arg-type]  # only the name groups
+    bare = await _controller(tools, _actor(7)).handle(_event(message))
+    controller, context = _telling(tools)
+
+    plan = await controller.handle(_event(message))
+
+    assert plan.response == f"{bare.response} Zeta empezó a nadar."
+    assert plan == bare.model_copy(update={"response": plan.response})
+    assert context.await_args is not None
+    assert context.await_args.args[1:3] == (name, relative)
+
+
+async def test_one_unsided_relative_is_answered_with_context() -> None:
+    controller, context = _telling(_tools(KnowledgeStatus.KNOWN, ("Zeta",)))
+
+    plan = await controller.handle(_event("¿Cómo se llama mi perro?"))
+
+    assert plan.response == "Tu mascota se llama Zeta. Zeta empezó a nadar."
+    assert spoken_log_text(plan) == RELATIVES_LOGGED_TEXT
+    assert context.await_args is not None
+    assert context.await_args.args[1:3] == ("Zeta", "perro")
+
+
+@pytest.mark.parametrize(
+    "message, tools",
+    [
+        ("¿Cómo se llaman mis mascotas?", _tools(KnowledgeStatus.KNOWN, ("Beta", "Zeta"))),
+        (
+            "¿Cómo se llama mi hija?",
+            _tools(KnowledgeStatus.KNOWN, children=_parents(female=("Beta", "Zeta"))),
+        ),
+        (
+            "¿Cómo se llama mi hija?",
+            _tools(KnowledgeStatus.KNOWN, children=_parents(unlabelled=("Beta", "Zeta"))),
+        ),
+        ("¿Cómo se llama mi hija?", _tools(KnowledgeStatus.UNAUTHORIZED)),
+        ("¿Cómo se llama mi perro?", _tools(KnowledgeStatus.UNKNOWN)),
+    ],
+    ids=["two", "two-daughters", "two-unclear", "refused", "none"],
+)
+async def test_any_other_relatives_answer_asks_no_context(message: str, tools: Mock) -> None:
+    bare = await _controller(tools, _actor(7)).handle(_event(message))
+    controller, context = _telling(tools)
+
+    assert await controller.handle(_event(message)) == bare
+    context.assert_not_awaited()
+
+
+async def test_no_context_found_is_todays_answer() -> None:
+    tools = _tools(KnowledgeStatus.KNOWN, ("Zeta",))
+    controller, _ = _telling(tools, None)
+
+    plan = await controller.handle(_event("¿Cómo se llama mi perro?"))
+
+    assert plan == await _controller(tools, _actor(7)).handle(_event("¿Cómo se llama mi perro?"))
+
+
+async def test_the_context_is_read_once_per_event() -> None:
+    """The classic route decides twice: one model call and one audit row."""
+    controller, context = _telling(_tools(KnowledgeStatus.KNOWN, ("Zeta",)))
+    event = _event("¿Cómo se llama mi perro?")
+
+    first = await controller.decide(event)
+
+    assert await controller.handle(event) == first
+    context.assert_awaited_once()

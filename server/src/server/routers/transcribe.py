@@ -30,6 +30,7 @@ from server.cognition.controller import (
     MemoryAnswerer,
     MemoryChanger,
     PaperAnswerer,
+    PersonContext,
     ProfileSummarizer,
     ReadingKeeper,
     RecallAnswerer,
@@ -115,6 +116,7 @@ from server.memory.pending_follow_up import (
     prepare_follow_up,
 )
 from server.memory.pending_store import pending_topics_on
+from server.memory.person_context import person_context
 from server.memory.policy_gated_v4_reader import PolicyGatedV4Reader
 from server.memory.profile_card import PromptCard
 from server.memory.profile_card_access import (
@@ -419,6 +421,7 @@ def _voice_controller(
         profile_summarizer=profile_summarizer,
         household_names=read_household_names if settings.memory_enabled else None,
         recall_answerer=recall_answerer,
+        person_context=_person_context(client),
         sensitive_reader=_sensitive_reader(request_identity, household_tools),
         secret_guard=settings.memory_enabled,
         # Plan 0082: the rest of the alta joins the sensitive read; inert without the reader.
@@ -688,6 +691,29 @@ def _recall_answerer(client: httpx.AsyncClient) -> RecallAnswerer | None:
         )
 
     return answer
+
+
+def _person_context(client: httpx.AsyncClient) -> PersonContext | None:
+    """Return what the owner told about a relative, or ``None`` with recall off (Plan 0096)."""
+    if not (settings.memory_enabled and settings.recall_enabled):
+        return None
+
+    async def tell(
+        actor: ActivePersonContext,
+        name: str,
+        relative: str | None,
+        event: CognitiveEvent[TextTurnPayload],
+    ) -> str | None:
+        return await person_context(
+            actor,
+            name,
+            relative,
+            correlation_id=event.correlation_id,
+            now=utc_now(),
+            client=client,
+        )
+
+    return tell
 
 
 def _document_answerer(

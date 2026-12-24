@@ -1792,7 +1792,7 @@ async def test_no_listed_answer_holds_a_sentence_without_its_exception(seed: int
             assert f"k{number}k" not in text or said_too, (sentence, following, text)
 
 
-# --- an exam's result with its printed range (Plan 0096 Task 6, ADR 0044 decision 5) --------------
+# --- an exam's result with its printed range (Plan 0096 Task 6, ADR 0044 decision 6) --------------
 
 _ROWS = (
     "Glucosa 92 mg/dL 70 - 99",

@@ -20,6 +20,7 @@ __all__ = [
     "get_person_label",
     "get_pet_label",
     "list_known_names",
+    "names_by_entity",
     "read_household_names",
 ]
 
@@ -87,16 +88,26 @@ async def list_known_names() -> frozenset[str]:
             a JSON list of strings. The list fails closed: a name silently left out would let
             a pet's alias be accepted as a taste.
     """
+    return frozenset(name for names in (await names_by_entity()).values() for name in names)
+
+
+async def names_by_entity() -> dict[int, frozenset[str]]:
+    """Return the name and aliases of each person and pet, by entity id.
+
+    A set of names cannot tell that two people carry the same one (Plan 0096); this can.
+
+    Raises:
+        BrainMemoryError: As ``list_known_names``.
+    """
     cursor = await get_conn().execute(
         "SELECT id, name, aliases FROM entities WHERE type IN ('person', 'other')"
     )
     rows = list(await cursor.fetchall())
     await cursor.close()
-    names: set[str] = set()
-    for entity_id, name, aliases in rows:
-        names.add(str(name))
-        names.update(_decode_aliases(int(entity_id), aliases))
-    return frozenset(names)
+    return {
+        int(entity_id): frozenset((str(name), *_decode_aliases(int(entity_id), aliases)))
+        for entity_id, name, aliases in rows
+    }
 
 
 async def read_household_names() -> frozenset[str]:

@@ -2139,6 +2139,8 @@ _MEMORY_MODULES_IMPORTING_COGNITION = frozenset(
         "memory/document_access.py",
         "memory/document_search.py",
         "memory/document_answer.py",
+        # Plan 0096 Task 7 (ADR 0044 decision 5): a relative's context asks recall with its cue.
+        "memory/person_context.py",
     }
 )
 

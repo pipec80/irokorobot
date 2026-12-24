@@ -246,7 +246,9 @@ DOCUMENT_LISTING_NONE: Final = "No tengo documentos tuyos para contarte."
 #: («, del 3 de marzo de 2026»), and what is said when none of that kind has one.
 DOCUMENT_NEWEST: Final = "El más reciente es {title}{date}."
 DOCUMENT_NEWEST_UNDATED: Final = "Tengo documentos de ese tipo, pero ninguno dice su fecha."
-#: A result of an exam and the range printed on its own line (Plan 0096, ADR 0044 decision 5). It is
+#: A pending topic that names the relative just asked about (Plan 0096, ADR 0044 decision 5).
+PERSON_PENDING: Final = "Tienes pendiente: {topic}."
+#: A result of an exam and the range printed on its own line (Plan 0096, ADR 0044 decision 6). It is
 #: never followed by a judgment: the robot does not say good, bad, high or low.
 EXAM_RESULT: Final = "{name}: {value} {unit}"
 EXAM_RANGE: Final = "; el examen indica {range}"
