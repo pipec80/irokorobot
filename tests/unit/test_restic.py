@@ -7,7 +7,9 @@ Invented canaries only.
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
+import shutil
 import sys
 import traceback
 from typing import TYPE_CHECKING
@@ -39,6 +41,7 @@ def fake(tmp_path: Path) -> FakeRestic:
 def config(tmp_path: Path, fake: FakeRestic) -> ResticConfig:
     password_file = tmp_path / "password.txt"
     password_file.write_text(_PASSWORD_CANARY, encoding="utf-8")
+    (tmp_path / "usb").mkdir()  # the drive is there; the repository is not, until it is created
     return ResticConfig(fake.executable, tmp_path / "usb" / "repo", password_file)
 
 
@@ -190,10 +193,13 @@ async def test_save_tags_the_snapshot_and_returns_its_id(
     snapshot_id = await restic.save(config, [source])
 
     [listed] = await restic.list_snapshots(config)
+    await restic.fetch(config, "latest", source.parent / "out")
     assert listed.id == snapshot_id
+    for command in ("backup", "snapshots", "restore"):
+        args = next(call.args for call in fake.calls() if call.command == command)
+        assert args[args.index("--tag") :][:2] == ("--tag", "iroko")
+        assert args[args.index("--host") :][:2] == ("--host", "iroko")
     backup = next(call for call in fake.calls() if call.command == "backup")
-    assert backup.args[backup.args.index("--tag") :][:2] == ("--tag", "iroko")
-    assert backup.args[backup.args.index("--host") :][:2] == ("--host", "iroko")
     assert backup.args[-1] == str(source)
 
 
@@ -255,6 +261,108 @@ async def test_a_restic_that_never_ends_is_stopped(
     assert error.__cause__ is None
 
 
+# ---------------------------------------------------------------- the drive and the program
+
+
+@pytest.mark.parametrize("where", ["no-parent", "no-drive"])
+async def test_a_repository_is_never_created_where_the_drive_is_not(
+    config: ResticConfig, fake: FakeRestic, tmp_path: Path, where: str
+) -> None:
+    repository = tmp_path / "not-mounted" / "repo" if where == "no-parent" else _absent_drive()
+    away = ResticConfig(config.executable, repository, config.password_file)
+
+    error = await _refused(restic.ensure_repository(away))
+
+    assert error.reason is BackupFailure.REPOSITORY_MISSING
+    assert "init" not in fake.commands()
+    assert not repository.parent.exists()
+
+
+async def test_a_repository_at_the_root_of_a_drive_can_be_created(
+    config: ResticConfig, fake: FakeRestic, tmp_path: Path
+) -> None:
+    fake.script(exits={"cat": 10, "init": 0})  # scripted: nothing is written at the root
+    at_the_root = ResticConfig(config.executable, Path(tmp_path.anchor), config.password_file)
+
+    assert await restic.ensure_repository(at_the_root) is True
+
+    assert fake.commands()[-1] == "init"
+
+
+def _plant(folder: Path, marker: Path) -> None:
+    """Put something called restic in ``folder``; running it must never happen."""
+    folder.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        (folder / "restic.cmd").write_text(f'@echo ran> "{marker}"\r\n', encoding="utf-8")
+        # A real program too: CreateProcess looks in the working folder for `restic.exe`.
+        shutil.copyfile(
+            Path(os.environ["SYSTEMROOT"]) / "System32" / "where.exe", folder / "restic.exe"
+        )
+    else:
+        planted = folder / "restic"
+        planted.write_text(f'#!/bin/sh\ntouch "{marker}"\n', encoding="utf-8")
+        planted.chmod(0o755)
+
+
+def _named(config: ResticConfig, executable: str) -> ResticConfig:
+    return ResticConfig(executable, config.repository, config.password_file)
+
+
+async def test_a_program_in_the_working_folder_is_never_run(
+    config: ResticConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    working, marker = tmp_path / "working", tmp_path / "ran.txt"
+    _plant(working, marker)
+    _plant(working / "relative", marker)
+    monkeypatch.chdir(working)
+    monkeypatch.setenv("PATH", os.pathsep.join(["", ".", "relative"]))
+
+    error = await _refused(restic.verify(_named(config, "restic")))
+
+    assert error.reason is BackupFailure.RESTIC_MISSING
+    assert not marker.exists()
+
+
+async def test_a_bare_name_is_found_in_the_folders_of_path(
+    config: ResticConfig, fake: FakeRestic, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    working = tmp_path / "working"
+    _plant(working, tmp_path / "ran.txt")
+    monkeypatch.chdir(working)
+    monkeypatch.setenv("PATH", os.pathsep.join(["", str(Path(fake.executable).parent)]))
+
+    assert await restic.ensure_repository(_named(config, "restic")) is True
+
+    assert not (tmp_path / "ran.txt").exists()
+
+
+@pytest.mark.parametrize("executable", ["", "relative/restic", "./restic"])
+async def test_a_program_with_a_relative_folder_is_refused(
+    config: ResticConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, executable: str
+) -> None:
+    _plant(tmp_path / "working", tmp_path / "ran.txt")
+    _plant(tmp_path / "working" / "relative", tmp_path / "ran.txt")
+    monkeypatch.chdir(tmp_path / "working")
+
+    error = await _refused(restic.verify(_named(config, executable)))
+
+    assert error.reason is BackupFailure.RESTIC_MISSING
+    assert not (tmp_path / "ran.txt").exists()
+
+
+async def test_a_program_that_cannot_be_started_is_not_called_missing(
+    config: ResticConfig, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    folder = tmp_path / "zz-canary-folder"
+    folder.mkdir()
+
+    error = await _refused(restic.verify(_named(config, str(folder))))
+
+    assert error.reason is BackupFailure.FAILED
+    assert "PermissionError" in caplog.text
+    assert "zz-canary" not in caplog.text
+
+
 # ---------------------------------------------------------------- settings and the configuration
 
 
@@ -271,6 +379,8 @@ def _paths(tmp_path: Path) -> dict[str, Path]:
         "data": tmp_path / "data",
         "repo": tmp_path / "usb" / "repo",
         "password": tmp_path / "password.txt",
+        "documents": tmp_path / "documents",
+        "outside": tmp_path.parent / "password.txt",
     }
 
 
@@ -285,12 +395,20 @@ _REFUSED: list[tuple[Place, str]] = [
     (lambda p: (p["data"] / "repo", p["password"]), "BACKUP_REPOSITORY"),
     (lambda p: (p["data"], p["password"]), "BACKUP_REPOSITORY"),
     (lambda p: (p["repo"] / ".." / ".." / "data" / "repo", p["password"]), "BACKUP_REPOSITORY"),
+    (lambda p: (p["data"].parent, p["outside"]), "BACKUP_REPOSITORY must not contain"),
+    (
+        lambda p: (p["documents"] / "repo", p["password"]),
+        "BACKUP_REPOSITORY must not be inside DOC",
+    ),
+    (lambda p: (Path("usb/repo"), p["password"]), "BACKUP_REPOSITORY must be an absolute"),
+    (lambda p: (p["repo"], Path("password.txt")), "BACKUP_PASSWORD_FILE must be an absolute"),
 ]
 
 
 def _settings(tmp_path: Path, *, enabled: bool, repository: object, password: object) -> Settings:
     return Settings(
         brain_db_path=tmp_path / "data" / "omnibot.db",
+        documents_dir=tmp_path / "documents",
         backup_enabled=enabled,
         backup_repository=repository,  # type: ignore[arg-type]  # the .env text is validated
         backup_password_file=password,  # type: ignore[arg-type]  # the .env text is validated
@@ -368,6 +486,7 @@ def test_a_badly_placed_configuration_is_not_configured(
 ) -> None:
     paths = _paths(tmp_path)
     repository, password = place(paths)
+    monkeypatch.setattr(settings, "documents_dir", paths["documents"])
     monkeypatch.setattr(settings, "brain_db_path", paths["data"] / "omnibot.db")
     monkeypatch.setattr(settings, "backup_repository", repository)
     monkeypatch.setattr(settings, "backup_password_file", password)

@@ -14,7 +14,9 @@ from datetime import datetime
 import json
 import logging
 import os
+from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from typing import TYPE_CHECKING, Final
@@ -24,7 +26,6 @@ from server.settings import checked_backup_paths, settings
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-    from pathlib import Path
 
 __all__ = [
     "ResticConfig",
@@ -106,7 +107,10 @@ def config_from_settings() -> ResticConfig:
     """
     try:
         repository, password_file = checked_backup_paths(
-            settings.backup_repository, settings.backup_password_file, settings.brain_db_path
+            settings.backup_repository,
+            settings.backup_password_file,
+            settings.brain_db_path,
+            settings.documents_dir,
         )
     except ValueError as exc:
         logger.warning("Backups are not configured: %s", exc)  # names a setting, never a path
@@ -123,16 +127,39 @@ def _environment(config: ResticConfig) -> dict[str, str]:
     }
 
 
+def _program(executable: str) -> str:
+    """The absolute path of the restic to start.
+
+    Windows looks in the working folder before PATH, so a bare name is looked up here, in the
+    absolute folders of PATH and nowhere else.
+
+    Raises:
+        BackupError: ``restic_missing``: not found in PATH, or a path that is not absolute.
+    """
+    if executable and Path(executable).name == executable:
+        for entry in os.environ.get("PATH", "").split(os.pathsep):
+            folder = Path(entry.strip('"'))
+            if not folder.is_absolute():
+                continue  # "", "." and relative entries mean the working folder
+            found = shutil.which(str(folder / executable))
+            if found is not None:
+                return found
+    elif Path(executable).is_absolute():
+        return executable
+    raise BackupError(BackupFailure.RESTIC_MISSING)
+
+
 def _run(config: ResticConfig, args: Sequence[str]) -> str:
     """Run one restic command to its end and return what it printed; blocking.
 
     Raises:
         BackupError: If it cannot be started, does not end in time or exits other than 0.
     """
+    program = _program(config.executable)
     # `from None` below: those errors carry paths, and a timeout carries restic's output.
     try:
         done = subprocess.run(  # noqa: S603 - the configured program, an argument list, no shell
-            [config.executable, "--no-cache", "--json", *args],
+            [program, "--no-cache", "--json", *args],
             env=_environment(config),
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -142,8 +169,11 @@ def _run(config: ResticConfig, args: Sequence[str]) -> str:
             check=False,
             creationflags=_NO_WINDOW,
         )
-    except OSError:
+    except FileNotFoundError:
         raise BackupError(BackupFailure.RESTIC_MISSING) from None
+    except OSError as exc:  # there, but not startable: refused, or not a program
+        logger.warning("restic %s could not be started (%s)", args[0], type(exc).__name__)
+        raise BackupError(BackupFailure.FAILED) from None
     except subprocess.TimeoutExpired:
         logger.warning("restic %s did not end in time", args[0])
         raise BackupError(BackupFailure.FAILED) from None
@@ -201,6 +231,10 @@ def _snapshot(entry: object) -> Snapshot:
 async def ensure_repository(config: ResticConfig) -> bool:
     """Create the repository when there is none; only a backup asked for by hand does (D-11).
 
+    It is created only in a folder that exists: with the drive unplugged nothing is made. An
+    empty mount point (an unmounted disk on Linux) cannot be told from the drive, so there the
+    repository would be made on the system disk.
+
     Args:
         config: The configuration.
 
@@ -208,13 +242,16 @@ async def ensure_repository(config: ResticConfig) -> bool:
         ``True`` when it created the repository.
 
     Raises:
-        BackupError: If restic fails in any way other than "there is no repository".
+        BackupError: If restic fails in any way other than "there is no repository", or
+            ``repository_missing`` when the folder that would hold it does not exist.
     """
     await _require_version(config)
     try:
         await _call(config, "cat", "config")
     except BackupError as exc:
         if exc.reason is not BackupFailure.REPOSITORY_MISSING:
+            raise
+        if not await asyncio.to_thread(config.repository.parent.is_dir):
             raise
         await _call(config, "init")
         return True
@@ -265,6 +302,8 @@ async def fetch(config: ResticConfig, snapshot: str, target: Path) -> None:
     """Restore a snapshot under ``target`` and have restic verify what it wrote.
 
     Paths are stored in full, so they come back below ``target`` (``C:\\a`` as ``target/C/a``).
+    The ``--tag`` and ``--host`` filters choose only what ``latest`` means: a typed id is
+    restored whoever made it, so the caller must validate the manifest of what came back.
 
     Args:
         config: The configuration.

@@ -11,13 +11,16 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import json
+import logging
+import shutil
 import sqlite3
+import threading
 from typing import TYPE_CHECKING
 from uuid import UUID
 
 import numpy as np
 import pytest
-from server.backup import snapshot as snapshot_module
+from server.backup import snapshot as snapshot_module, workers
 from server.backup.snapshot import stage_snapshot, staging_folder
 from server.exceptions import BackupError, BackupFailure
 from server.memory import conversation_record, document_store
@@ -35,7 +38,7 @@ import sqlite_vec
 from server import db
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
 pytestmark = pytest.mark.integration
@@ -350,3 +353,133 @@ async def test_a_copy_that_could_not_be_stripped_is_removed(
 
     assert caught.value.reason is BackupFailure.FAILED
     assert not (tmp_path / "staging").exists()
+
+
+# ------------------------------------------------- a cancel, and a removal that does not work
+
+
+def _hold_the_thread(
+    monkeypatch: pytest.MonkeyPatch, step: str, *, then_fails: bool
+) -> tuple[Callable[[], bool], Callable[[], None]]:
+    """Stop one worker thread of the staging while it has a file of the copy open."""
+    started, release = threading.Event(), threading.Event()
+    real = getattr(snapshot_module, step)
+
+    def held(first: Path, *rest: object) -> object:
+        database = first if first.is_file() else first / "omnibot.db"
+        with database.open("rb"):
+            started.set()
+            assert release.wait(30)
+        if then_fails:
+            raise sqlite3.OperationalError("disk full")
+        return real(first, *rest)
+
+    monkeypatch.setattr(snapshot_module, step, held)
+    return lambda: started.wait(30), release.set
+
+
+def _hold_the_online_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Callable[[], bool], Callable[[], None]]:
+    started, release = threading.Event(), threading.Event()
+    copy_into = db.copy_into
+
+    async def held(target: sqlite3.Connection) -> None:
+        await copy_into(target)
+        started.set()
+        assert await asyncio.to_thread(release.wait, 30)
+
+    monkeypatch.setattr(db, "copy_into", held)
+    return lambda: started.wait(30), release.set
+
+
+@pytest.mark.parametrize(
+    "step,then_fails",
+    [
+        ("copy_into", False),
+        ("_strip_biometrics", False),
+        ("_strip_biometrics", True),
+        ("_add_the_files", False),
+    ],
+)
+async def test_a_cancel_waits_for_the_worker_and_removes_the_copy(
+    household: Household,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    step: str,
+    then_fails: bool,
+) -> None:
+    if step == "copy_into":
+        started, release = _hold_the_online_copy(monkeypatch)
+    else:
+        started, release = _hold_the_thread(monkeypatch, step, then_fails=then_fails)
+    staging = tmp_path / "staging"
+    task = asyncio.create_task(stage_snapshot(staging, now=NOW))
+    assert await asyncio.to_thread(started)
+    try:
+        for _ in range(2):  # a second cancel must not give up on the worker either
+            task.cancel()
+            await asyncio.sleep(0.2)
+            assert not task.done()
+    finally:
+        release()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert not staging.exists()
+
+
+def _refusing_rmtree(times: int, tried: list[Path]) -> Callable[[Path], None]:
+    real = shutil.rmtree
+
+    def rmtree(folder: Path) -> None:
+        tried.append(folder)
+        if len(tried) <= times:
+            raise PermissionError(13, "held by another program", str(folder))
+        real(folder)
+
+    return rmtree
+
+
+async def test_a_removal_that_keeps_failing_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    folder = tmp_path / "zz-canary-staging"
+    folder.mkdir()
+    tried: list[Path] = []
+    monkeypatch.setattr(workers.shutil, "rmtree", _refusing_rmtree(99, tried))
+    monkeypatch.setattr(workers, "_REMOVAL_PAUSE_S", 0)
+
+    assert await workers.remove_or_report(folder) is False
+
+    assert len(tried) == 3
+    [record] = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert record.__dict__["event"] == "backup.staging_left"
+    assert "PermissionError" in record.getMessage()
+    assert "zz-canary" not in caplog.text
+    assert record.exc_info is None
+
+
+async def test_a_removal_that_works_on_a_later_try_is_not_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    folder = tmp_path / "staging"
+    folder.mkdir()
+    monkeypatch.setattr(workers.shutil, "rmtree", _refusing_rmtree(2, []))
+    monkeypatch.setattr(workers, "_REMOVAL_PAUSE_S", 0)
+
+    assert await workers.remove_or_report(folder) is True
+    assert await workers.remove_or_report(folder) is False  # nothing there, nothing to report
+
+    assert not folder.exists()
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+async def test_a_worker_that_fails_without_a_cancel_raises_its_own_error() -> None:
+    async def failing() -> None:
+        raise LookupError("zz")
+
+    with pytest.raises(LookupError):
+        await workers.finish_despite_cancel(failing())
+    assert await workers.finish_despite_cancel(asyncio.sleep(0, result=7)) == 7
