@@ -8,21 +8,29 @@ also «¿qué dice mi {tipo} de {nombre} sobre …?» and «en mi {tipo} de {nom
 a closed list. The cue's ``named`` words find the document by its title; ``query`` is what to
 look for inside it. A closed outline question («¿qué temas trae el {tipo} de {nombre}?», «¿de qué
 trata …?», «¿qué contiene …?») has no query: its cue sets ``outline`` and asks for the document's
-outline (Plan 0092). Pure: no I/O.
+outline (Plan 0092). Over every document (ADR 0044 decision 4), «¿qué dicen mis documentos sobre
+…?» and «¿tengo algún documento sobre …?» are strong; «¿tengo algo sobre …?» and «¿qué me recetaron
+para …?» are weak. ``uncued_cue`` is apart: any other question, asked with no cue, which the
+controller consults last and strictly (ADR 0044 decision 1). Pure: no I/O.
 """
 
 from __future__ import annotations
 
 from calendar import monthrange
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from enum import StrEnum
 import re
 from typing import Final
+import unicodedata
 
 from server.cognition.definition_cues import defined_term
 from server.cognition.document_types import DOCUMENT_TYPES
-from server.cognition.household_request import has_question_mark, states_a_request
+from server.cognition.household_request import (
+    has_question_mark,
+    states_a_request,
+    without_leading_fillers,
+)
 from server.cognition.recall_cues import CueStrength, content_words, specific_words
 from server.cognition.spoken_dates import day_month_label
 from server.text_keys import normalize_spanish
@@ -41,6 +49,7 @@ __all__ = [
     "is_keep_phrase",
     "is_reading_request",
     "number_tokens",
+    "uncued_cue",
 ]
 
 _TYPES: Final = "|".join(DOCUMENT_TYPES)
@@ -60,11 +69,55 @@ COUNT_ONLY_FRAMING_WORDS: Final = frozenset(
         "the", "of", "an", "in", "on", "to", "is", "and",
     }
 )  # fmt: skip
+# What a question about nothing in particular is made of («¿cómo estás?», «¿quién eres?», «¿qué
+# puedes hacer?»), folded: with nothing else said there is nothing to look for in a document.
+_SMALL_TALK_WORDS: Final = frozenset(
+    {
+        "estas", "estan", "estoy", "eres", "soy", "tal", "ti", "hoy", "ahora",
+        "puedes", "puedo", "sabes", "haces", "hacer", "hago", "dices",
+    }
+)  # fmt: skip
+# The asking words as Whisper writes them in a question it left with no mark (about 3 in 10).
+_ACCENTED_ASKING: Final = re.compile(
+    r"\b(?:qué|cuál(?:es)?|quién(?:es)?|cuándo|cuánt[oa]s?|cómo|dónde)\b"
+)
+_ASKING_AFTER_A_LINK: Final = re.compile(
+    r"(?:para|en|de|con|cada|desde|hasta) (?:que|cual|quien|cuando|cuant[oa]s?|donde)\b"
+)
 _COLLECTION: Final = r"(?:mis? (?:documentos?|documentacion)|mis papeles)"
 _ALL_SOURCES: Final = (
     re.compile(rf"(?:^| )segun {_COLLECTION} (?P<query>.+)$"),
     re.compile(rf"(?:^| )busca(?:me)? en {_COLLECTION} (?P<query>.+)$"),
 )
+# The other closed ways of asking all of them (ADR 0044 decision 4). «Tengo …» and «qué me recetaron
+# …» open the question: inside a sentence («no sé si tengo algún papel …») they tell something.
+_OPENING: Final = r"^(?:(?:iroko|oye|a ver|por favor) )*"
+_ON: Final = r"(?:sobre|acerca del|acerca de|del|de)"
+_ASKED_OF_ALL: Final = (
+    (
+        CueStrength.STRONG,
+        re.compile(
+            r"(?:^| )que (?:dicen (?:mis documentos|mis papeles)|dice mi documentacion)"
+            rf" {_ON} (?P<query>.+)$"
+        ),
+    ),
+    (
+        CueStrength.STRONG,
+        re.compile(rf"{_OPENING}tengo algun (?:documento|papel) {_ON} (?P<query>.+)$"),
+    ),
+    (
+        CueStrength.WEAK,
+        re.compile(rf"{_OPENING}tengo algo (?:sobre|acerca del|acerca de) (?P<query>.+)$"),
+    ),
+)
+# The query is the whole question as it was said, accents and all: a prescription seldom holds
+# «recetaron», so its meaning must find it, and «recetaron presion» and the folded question were both
+# too far from it (Plan 0096 Task 4, with granite-embedding:278m).
+_PRESCRIBED: Final = re.compile(
+    rf"{_OPENING}que me (?:recetaron|receto)(?: (?:el|la) (?:medic[oa]|doctora?))?"
+    r" para (?P<about>.+)$"
+)
+_PRESCRIBED_AS_SAID: Final = re.compile(r"(?i)\bqu[eé] me recet[^?.!]+")
 _WHAT_IT_SAYS: Final = re.compile(
     rf"(?:^| )que dice (?P<det>mi|el|la) (?P<type>{_TYPES}) (?:de|del) (?P<rest>.+)$"
 )
@@ -172,7 +225,8 @@ class DocumentCue:
     Attributes:
         strength: Strong when the owner's possession is said, else weak.
         named: The content words of «{tipo} {nombre}» (folded); empty for «mis documentos».
-        query: What to look for, folded; empty for an outline question.
+        query: What to look for, folded; empty for an outline question. «¿Qué me recetaron para
+            …?» keeps its accents.
         specific: The query's specific words (``recall_cues.specific_words``), the named
             document's words left out.
         outline: ``True`` for «¿qué temas trae el {tipo} de {nombre}?»: the answer is the
@@ -183,6 +237,12 @@ class DocumentCue:
             whole message, as the answer reads it), else ``None``.
         followup: ``True`` for «¿y qué dice el informe sobre …?»: no document is named, so the
             route reads the one of its follow-up slot, or nothing (Plan 0093 D-27).
+        newest: ``True`` for «¿cuál fue mi último {tipo}?» (no query: the answer is its title and
+            date) and «¿qué dice mi último {tipo} sobre …?»: only the document of the greatest
+            date among the titles that hold every ``named`` word, the type included, is read.
+        uncued: ``True`` for a question that asked for no document (``uncued_cue``): only
+            ``normal`` documents are read, under a stricter distance, and a question that finds
+            nothing is ordinary conversation (ADR 0044 decisions 1 to 3).
     """
 
     strength: CueStrength
@@ -196,6 +256,8 @@ class DocumentCue:
     listing: bool = False
     followup: bool = False
     term: tuple[str, ...] | None = None
+    newest: bool = False
+    uncued: bool = False
 
 
 @dataclass(frozen=True)
@@ -367,6 +429,35 @@ def _followup_cue(normalized: str, message: str) -> DocumentCue | None:
     )
 
 
+# «¿Cuál (cuándo) fue mi último examen [de sangre]?» and «¿qué dice mi último examen sobre …?» (ADR
+# 0044 decision 4): the kind is a listed type, and the first form ends with its name.
+_LAST_OF: Final = rf"mi ultim[oa] (?P<type>{_TYPES})(?: (?:de|del) (?P<name>.+?))?"
+_WHICH_IS_NEWEST: Final = re.compile(
+    rf"{_OPENING}(?:cual|cuando) (?:fue|es) {_LAST_OF}(?: (?:iroko|por favor))*$"
+)
+_NEWEST_SAYS: Final = re.compile(
+    rf"(?:^| )que dice {_LAST_OF} (?:sobre|acerca del|acerca de) (?P<query>.+)$"
+)
+# They say no kind of document: the newest of all is asked for, and no title has to hold them.
+_ANY_KIND: Final = frozenset({"documento", "papel"})
+
+
+def _newest_cue(normalized: str, message: str) -> DocumentCue | None:
+    """The strong cue of a question about the newest document of a kind, or ``None``."""
+    match = _WHICH_IS_NEWEST.match(normalized) or _NEWEST_SAYS.search(normalized)
+    if match is None:
+        return None
+    name = match["name"] or ""
+    if name and (_NOT_A_NAME.search(f" {name} ") or not content_words(name)):
+        return None
+    said = content_words(f"{match['type']} {name}")
+    named = tuple(word for word in said if word not in _ANY_KIND)
+    if (query := match.groupdict().get("query")) is None:
+        return DocumentCue(strength=CueStrength.STRONG, named=named, query="", newest=True)
+    cue = _cue(message, CueStrength.STRONG, match["type"], name, query)
+    return None if cue is None else replace(cue, named=named, newest=True)
+
+
 def asks_a_question(message: str) -> bool:
     """Whether *message* has an interrogative form: a question mark, or an opening question word.
 
@@ -374,6 +465,23 @@ def asks_a_question(message: str) -> bool:
         message: Raw transcript or chat text in Spanish.
     """
     return states_a_request(normalize_spanish(message), marked=has_question_mark(message))
+
+
+def _all_cue(normalized: str, message: str) -> DocumentCue | None:
+    """The cue of a closed question over every document, or ``None``: the collection said first
+    («según mis documentos …»), then the other ways of asking (ADR 0044 decision 4)."""
+    for pattern in _ALL_SOURCES:
+        if match := pattern.search(normalized):
+            query = match["query"]
+            return _framed(message, query) or _cue(message, CueStrength.STRONG, "", "", query)
+    for strength, pattern in _ASKED_OF_ALL:
+        if match := pattern.search(normalized):
+            return _cue(message, strength, "", "", match["query"])
+    if match := _PRESCRIBED.match(normalized):
+        said = _PRESCRIBED_AS_SAID.search(unicodedata.normalize("NFC", message))
+        if said and content_words(match["about"]):
+            return _cue(message, CueStrength.WEAK, "", "", said[0].lower())
+    return None
 
 
 def classify_document_cue(message: str) -> DocumentCue | None:
@@ -387,7 +495,8 @@ def classify_document_cue(message: str) -> DocumentCue | None:
         ¿qué dice el manual del horno sobre …?» still names its document («manual horno»).
         «¿Qué temas trae el manual de la lavadora?» (and «¿de qué trata …?», «¿qué contiene …?»)
         is the outline cue: ``outline`` is set and there is no query. «¿Qué documentos tienes?»
-        (alone, with «míos» / «guardados» / «de mí») is the strong listing cue.
+        (alone, with «míos» / «guardados» / «de mí») is the strong listing cue. «¿Cuál fue mi
+        último examen?» sets ``newest``.
     """
     normalized = normalize_spanish(message)
     closed = (
@@ -395,10 +504,8 @@ def classify_document_cue(message: str) -> DocumentCue | None:
     )
     if closed:
         return closed
-    for pattern in _ALL_SOURCES:
-        if match := pattern.search(normalized):
-            query = match.group("query")
-            return _framed(message, query) or _cue(message, CueStrength.STRONG, "", "", query)
+    if closed := _newest_cue(normalized, message) or _all_cue(normalized, message):
+        return closed
     if says := _says(normalized):
         det, kind, name, query = says
     elif match := _INSIDE.match(normalized):
@@ -412,6 +519,46 @@ def classify_document_cue(message: str) -> DocumentCue | None:
         return None
     strength = CueStrength.STRONG if det == "mi" else CueStrength.WEAK
     return _cue(message, strength, kind, name, query)
+
+
+def _surely_asks(message: str) -> bool:
+    """Whether *message* is a question and not a story or a request with no mark: «Cuando llegué a
+    casa…» and «cuéntame un chiste» carry neither a question mark nor an accented asking word."""
+    if has_question_mark(message):
+        return True
+    if not _ACCENTED_ASKING.search(unicodedata.normalize("NFC", message).lower()):
+        return False
+    body = without_leading_fillers(normalize_spanish(message))
+    return asks_a_question(message) or bool(_ASKING_AFTER_A_LINK.match(body))
+
+
+def uncued_cue(message: str) -> DocumentCue | None:
+    """Return the cue of a question that asks for no document, or ``None`` (ADR 0044 decision 1).
+
+    The caller has already ruled out every closed branch and ``classify_document_cue``.
+
+    Args:
+        message: Raw transcript or chat text in Spanish.
+
+    Returns:
+        A weak cue with no name, ``uncued`` set and the whole question as its query; ``None`` for
+        a statement or a request («cuéntame un chiste»), and for a question with no word to look
+        for («¿cómo estás?»).
+    """
+    if not _surely_asks(message):
+        return None
+    query = without_leading_fillers(normalize_spanish(message))
+    aside = FRAMING_WORDS | COUNT_ONLY_FRAMING_WORDS | _SMALL_TALK_WORDS
+    if not set(content_words(query)) - aside:
+        return None
+    return DocumentCue(
+        strength=CueStrength.WEAK,
+        named=(),
+        query=query,
+        specific=specific_words(message),
+        term=defined_term(message),
+        uncued=True,
+    )
 
 
 # «Iroko, lee esto» (Plan 0088 D-17): the closed shapes, folded, with the robot's name, a filler

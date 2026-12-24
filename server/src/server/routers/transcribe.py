@@ -30,9 +30,11 @@ from server.cognition.controller import (
     MemoryAnswerer,
     MemoryChanger,
     PaperAnswerer,
+    PersonContext,
     ProfileSummarizer,
     ReadingKeeper,
     RecallAnswerer,
+    ReservedTitle,
     TextReader,
 )
 from server.cognition.document_cues import DocumentCue, PaperAsk
@@ -114,6 +116,7 @@ from server.memory.pending_follow_up import (
     prepare_follow_up,
 )
 from server.memory.pending_store import pending_topics_on
+from server.memory.person_context import person_context
 from server.memory.policy_gated_v4_reader import PolicyGatedV4Reader
 from server.memory.profile_card import PromptCard
 from server.memory.profile_card_access import (
@@ -418,6 +421,7 @@ def _voice_controller(
         profile_summarizer=profile_summarizer,
         household_names=read_household_names if settings.memory_enabled else None,
         recall_answerer=recall_answerer,
+        person_context=_person_context(client),
         sensitive_reader=_sensitive_reader(request_identity, household_tools),
         secret_guard=settings.memory_enabled,
         # Plan 0082: the rest of the alta joins the sensitive read; inert without the reader.
@@ -427,6 +431,9 @@ def _voice_controller(
         document_answerer=_document_answerer(client, request_identity),
         held_title_finder=_held_title_finder(request_identity),
         held_title_hint=_held_title_hint(),
+        # Plan 0096: an ordinary question may be answered from a document; inert without the answerer.
+        uncued_documents=settings.document_uncued_enabled,
+        reserved_title=_reserved_title_finder(request_identity),
         text_reader=_text_reader(client, request_identity, frame),
         reading_keeper=_reading_keeper(client, request_identity),
         paper_answerer=_paper_answerer(request_identity),
@@ -686,6 +693,29 @@ def _recall_answerer(client: httpx.AsyncClient) -> RecallAnswerer | None:
     return answer
 
 
+def _person_context(client: httpx.AsyncClient) -> PersonContext | None:
+    """Return what the owner told about a relative, or ``None`` with recall off (Plan 0096)."""
+    if not (settings.memory_enabled and settings.recall_enabled):
+        return None
+
+    async def tell(
+        actor: ActivePersonContext,
+        name: str,
+        relative: str | None,
+        event: CognitiveEvent[TextTurnPayload],
+    ) -> str | None:
+        return await person_context(
+            actor,
+            name,
+            relative,
+            correlation_id=event.correlation_id,
+            now=utc_now(),
+            client=client,
+        )
+
+    return tell
+
+
 def _document_answerer(
     client: httpx.AsyncClient, request_identity: _RequestIdentity
 ) -> DocumentAnswerer | None:
@@ -801,6 +831,37 @@ def _held_title_finder(request_identity: _RequestIdentity) -> HeldTitleFinder | 
         return held_title_cue(event.payload.message, [title.title for title in held])
 
     return find
+
+
+_RESERVED_LEVELS: Final[frozenset[DocumentLevel]] = frozenset(("sensitive",))
+
+
+def _reserved_title_finder(request_identity: _RequestIdentity) -> ReservedTitle | None:
+    """Return the check of a ``sensitive`` title said with no cue, or ``None`` with a switch off.
+
+    ADR 0044 decision 3. The controller calls it only for the identified speaker, in the uncued
+    step. The ``sensitive`` titles are read only when this turn's levels allow them: with a second
+    face in view none is compared, so nothing tells that one exists. No title is logged.
+    """
+    if not (
+        settings.memory_enabled and settings.documents_enabled and settings.document_uncued_enabled
+    ):
+        return None
+
+    async def names_one(actor: ActivePersonContext, event: CognitiveEvent[TextTurnPayload]) -> bool:
+        if actor.person_id is None or not may_read_own_memory(actor):
+            return False
+        levels = readable_levels(request_identity.fused.last_reason) & _RESERVED_LEVELS
+        if not levels:
+            return False
+        try:
+            held = await readable_titles(owner_entity_id=actor.person_id, levels=levels)
+        except Exception as exc:  # seam boundary: unreadable titles are none, the turn goes on
+            logger.warning("Held titles unreadable (%s)", type(exc).__name__)
+            return False
+        return held_title_cue(event.payload.message, [title.title for title in held]) is not None
+
+    return names_one
 
 
 def _reading_on() -> bool:

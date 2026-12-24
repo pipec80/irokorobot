@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 import httpx
 import pytest
-from server.cognition.document_cues import DocumentCue, classify_document_cue
+from server.cognition.document_cues import DocumentCue, classify_document_cue, uncued_cue
 from server.cognition.recall_cues import CueStrength
 from server.memory import document_store
 from server.memory.declarative import upsert_entity
@@ -1489,3 +1489,86 @@ async def test_what_asks_for_no_definition_keeps_the_nearest(
     found = await _search(owner, f"Según mi documentación, {question}")
 
     assert found.hits[0].section.position != 3
+
+
+# --- a question with no cue (Plan 0096 Task 2, ADR 0044 decision 1) --------------------------------
+
+
+async def _uncued(owner: int, *, up: bool = True) -> document_store.DocumentSearch:
+    cue = uncued_cue("¿Cada cuánto se limpia el filtro de pelusas?")
+    assert cue is not None
+    async with _client(up) as http:
+        return await search_documents(owner, cue, levels=_NORMAL, client=http, now=_NOW, gate=_GATE)
+
+
+@pytest.mark.parametrize("distance, found", [(0.25, 2), (0.29, 0)], ids=["near", "over"])
+async def test_an_uncued_question_is_answered_only_by_a_near_section(
+    owner: int, monkeypatch: pytest.MonkeyPatch, distance: float, found: int
+) -> None:
+    """The nearest section decides, and the document gate alone would let both through."""
+    monkeypatch.setattr(settings, "document_uncued_max_distance", 0.28)
+    await _document(
+        owner,
+        "Manual zzcanaryzz",
+        [("El filtro de pelusas se limpia cada mes.", distance), ("El filtro de pelusas.", 0.295)],
+    )
+
+    search = await _uncued(owner)
+
+    assert search.scope_found
+    assert len(search.hits) == found
+
+
+async def test_an_uncued_question_with_no_known_distance_finds_nothing(owner: int) -> None:
+    await _document(owner, "Manual zzcanaryzz", [("El filtro de pelusas se limpia.", None)])
+
+    assert (await _uncued(owner, up=False)).hits == ()
+
+
+@pytest.mark.parametrize(
+    "message, near, far",
+    [
+        (
+            "¿Cómo se limpia el filtro de la piscina?",
+            "Una guía de otra cosa.",
+            "El arrendatario limpia el filtro del aire cada mes.",
+        ),
+        (
+            "¿Qué es la hipertensión?",
+            "La presión alta se controla.",
+            "La hipertensión es un dragón que duerme.",
+        ),
+    ],
+    ids=["by-its-words", "by-its-definition"],
+)
+async def test_an_uncued_question_is_never_answered_from_a_document_over_the_limit(
+    owner: int, message: str, near: str, far: str
+) -> None:
+    """A document near enough opens the answer to itself, never to another one (final review)."""
+    await _document(owner, "Guía zzcanaryzz", [(near, 0.20)])
+    await _document(owner, "Cuento zzcanaryzz", [(far, 0.55)])
+    cue = uncued_cue(message)
+    assert cue is not None
+
+    async with _client(True) as http:
+        search = await search_documents(owner, cue, levels=_NORMAL, client=http, now=_NOW)
+
+    assert {hit.section.title for hit in search.hits} <= {"Guía zzcanaryzz"}
+
+
+async def test_an_exam_is_named_by_its_type_and_found_without_it(owner: int) -> None:
+    """«Examen» tells two titles apart when one holds it; else the other words are the name."""
+    cue = classify_document_cue("¿Qué dice mi examen de sangre sobre la glucosa?")
+    assert cue is not None
+    other = await _document(owner, "Donación de sangre", [("La glucosa se mide antes.", 0.1)])
+
+    async def found() -> set[int]:
+        async with _client(True) as http:
+            search = await search_documents(
+                owner, cue, levels=_NORMAL, client=http, now=_NOW, gate=_GATE
+            )
+        return {hit.section.id for hit in search.hits}
+
+    assert await found() == set(other)
+    exam = await _document(owner, "Examen de sangre", [("Glucosa 92 mg/dL 70 - 99", 0.1)])
+    assert await found() == set(exam)

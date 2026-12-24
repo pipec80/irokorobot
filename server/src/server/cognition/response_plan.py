@@ -202,6 +202,11 @@ PAPER_NOT_INTERPRETED: Final = (
 NO_MEMORY: Final = "No me acuerdo de eso."
 #: What a strong document cue hears when nothing qualified, and what any failure answers (D-14).
 NOT_IN_DOCUMENTS: Final = "No lo encuentro en tus documentos."
+#: What the owner alone hears for a ``sensitive`` title said with no cue (ADR 0044 decision 3): it
+#: names no title.
+DOCUMENT_RESERVED: Final = (
+    "Eso está en un documento reservado. Pregúntamelo diciendo «según mis documentos»."
+)
 #: The closed phrases of a faithful document answer (Plan 0092, ADR 0043 decision 5), in neutral
 #: tuteo. ``{title}`` is the document's title, ``{page}`` its page phrase.
 DOCUMENT_ACCORDING_TO: Final = "Según {title}{page}:"
@@ -237,6 +242,20 @@ DOCUMENT_LISTING_ONE: Final = "documento"
 DOCUMENT_LISTING_MANY: Final = "documentos"
 DOCUMENT_LISTING_MORE: Final = "y {more} más"
 DOCUMENT_LISTING_NONE: Final = "No tengo documentos tuyos para contarte."
+#: «¿Cuál fue mi último examen?» (Plan 0096, ADR 0044 decision 4): the newest by its document date
+#: («, del 3 de marzo de 2026»), and what is said when none of that kind has one.
+DOCUMENT_NEWEST: Final = "El más reciente es {title}{date}."
+DOCUMENT_NEWEST_UNDATED: Final = "Tengo documentos de ese tipo, pero ninguno dice su fecha."
+#: A pending topic that names the relative just asked about (Plan 0096, ADR 0044 decision 5).
+PERSON_PENDING: Final = "Tienes pendiente: {topic}."
+#: A result of an exam and the range printed on its own line (Plan 0096, ADR 0044 decision 6). It is
+#: never followed by a judgment: the robot does not say good, bad, high or low.
+EXAM_RESULT: Final = "{name}: {value} {unit}"
+EXAM_RANGE: Final = "; el examen indica {range}"
+EXAM_RANGE_BETWEEN: Final = "de {low} a {high}"
+EXAM_RANGE_UP_TO: Final = "hasta {limit}"
+EXAM_RANGE_BELOW: Final = "menos de {limit}"
+EXAM_RANGE_ABOVE: Final = "más de {limit}"
 #: The doubtful reading (ADR 0043 decision 5), a sentence of its own after the answer.
 DOCUMENT_DOUBTFUL: Final = "Esa parte la leí con dificultad; revisa el original{page}."
 #: Spoken when the alta loaded no relative of the kind asked about (ADR 0028 decision 9).

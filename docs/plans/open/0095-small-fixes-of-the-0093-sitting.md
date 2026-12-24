@@ -199,8 +199,9 @@ creates when it is missing. In flight, the request counts as today.
 ### Task 6: Gate and close
 
 - [x] **Step 1:** One review of the whole branch; fix what is Critical or Important.
-- [ ] **Step 2:** `just gate`, alone. Expected: green.
-- [ ] **Step 3:** Update `current-state.md` (F-16 leaves the queue's known limits), the 0093 record's
+- [x] **Step 2:** `just gate`, alone. Expected: green. (One failure, a second closed list of log
+  fields in a test; fixed, and the whole set was green in the CI of PR #341.)
+- [x] **Step 3:** Update `current-state.md` (F-16 leaves the queue's known limits), the 0093 record's
   owners, the board and this plan's status in the same PR. Push, PR, squash on green CI.
 - [ ] **Step 4:** Its hardware check joins the last sitting: with the robot on and noise in the room, a
   file in the inbox is read.

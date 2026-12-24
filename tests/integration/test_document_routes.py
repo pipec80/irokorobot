@@ -9,6 +9,7 @@ value is an invented canary.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import logging
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
@@ -17,7 +18,13 @@ import numpy as np
 from pydantic import SecretStr
 import pytest
 from server.cognition import face_authentication as face_auth
-from server.cognition.response_plan import DOCUMENT_RECORDED_TEXT, NO_MEMORY, NOT_IN_DOCUMENTS
+from server.cognition.identity_fusion import FusionReason
+from server.cognition.response_plan import (
+    DOCUMENT_RECORDED_TEXT,
+    DOCUMENT_RESERVED,
+    NO_MEMORY,
+    NOT_IN_DOCUMENTS,
+)
 from server.memory import continuity, document_search, document_store
 from server.memory.biometric_consent import grant_face_consent
 from server.memory.conversation_consent import grant_conversation_consent
@@ -39,6 +46,8 @@ from tests.integration.test_recall_routes import (
     _see_the_owner,
     _spoken,
 )
+from tests.unit.test_controller_recall import _event
+from tests.unit.test_recall_access import _actor as _face_actor
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -468,3 +477,165 @@ async def test_the_text_only_hint_never_compares_a_sensitive_title(
 
     assert await hint("¿Qué dice el manual de la lavadora?")
     assert not await hint("¿Qué dice la guía de cuidados?")
+
+
+# --- a question with no cue (Plan 0096 Task 2, ADR 0044 decisions 1 and 2) -------------------------
+
+_UNCUED = "¿Hacia dónde se gira el repuesto ZZK41?"
+
+
+async def _near(monkeypatch: pytest.MonkeyPatch, source_id: int) -> None:
+    """The document's section and the question share one vector: the nearest there can be."""
+    vector = [1.0] + [0.0] * 767
+    cursor = await db.get_conn().execute(
+        "SELECT id FROM document_sections WHERE source_id = ?", (source_id,)
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    assert row is not None
+    assert await document_store.store_section_vector(
+        int(row[0]), vector, model=settings.embedding_model
+    )
+    monkeypatch.setattr(document_search, "ollama_embed", AsyncMock(return_value=vector))
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+@pytest.mark.parametrize("on", [True, False], ids=["on", "off"])
+async def test_an_uncued_question_is_answered_only_with_its_switch_on(
+    household: tuple[PersonalSetupResult, int],
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    on: bool,
+) -> None:
+    monkeypatch.setattr(settings, "document_uncued_enabled", on)
+    _see_the_owner(monkeypatch)
+    _hear(monkeypatch, _UNCUED)
+    prompts = _models(monkeypatch)
+    await _near(monkeypatch, household[1])
+
+    async with _client() as client:
+        response = await client.post(route, files=_files())
+
+    assert _spoken(response, route) == (_QUOTED if on else "Hola.")
+    assert len(prompts) == (0 if on else 1)
+    assert await _count(_DOCUMENT_AUDIT) == (1 if on else 0)
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+async def test_an_uncued_question_of_nobody_known_or_with_no_model_converses(
+    household: tuple[PersonalSetupResult, int], monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    monkeypatch.setattr(settings, "document_uncued_enabled", True)
+    _hear(monkeypatch, _UNCUED, _UNCUED)
+    prompts = _models(monkeypatch)  # the embedder is offline: no distance is known
+
+    async with _client() as client:
+        stranger = await client.post(route, files=_files(with_frame=False))
+        audited = await _count(_DOCUMENT_AUDIT)
+        _see_the_owner(monkeypatch)
+        no_model = await client.post(route, files=_files())
+
+    assert [_spoken(r, route) for r in (stranger, no_model)] == ["Hola.", "Hola."]
+    assert (audited, len(prompts)) == (0, 2)
+
+
+async def test_an_uncued_answer_is_recorded_as_the_marker_and_never_continued(
+    household: tuple[PersonalSetupResult, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, source_id = household
+    monkeypatch.setattr(settings, "document_uncued_enabled", True)
+    monkeypatch.setattr(settings, "conversation_record_enabled", True)
+    await grant_conversation_consent(
+        result.owner_entity_id, notice_version="v1", now=datetime.now(UTC)
+    )
+    _see_the_owner(monkeypatch)
+    _hear(monkeypatch, _UNCUED, "Hoy fui al cerro.")
+    prompts = _models(monkeypatch)
+    await _near(monkeypatch, source_id)
+
+    async with _client() as client:
+        assert _spoken(await client.post("/transcribe", files=_files()), "/transcribe") == _QUOTED
+        await client.post("/transcribe", files=_files())
+
+    cursor = await db.get_conn().execute("SELECT said FROM conversation_turns ORDER BY id LIMIT 1")
+    said = [str(row[0]) for row in await cursor.fetchall()]
+    await cursor.close()
+    assert said == [DOCUMENT_RECORDED_TEXT]
+    assert "ZZK41" not in "".join(prompts)
+
+
+# --- a sensitive title said with no cue (Plan 0096 Task 3, ADR 0044 decision 3) --------------------
+
+_NAMES_SENSITIVE = "¿Para qué es el remedio QQR55 de la guía de cuidados?"
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+async def test_a_sensitive_title_said_with_no_cue_is_reserved_and_never_named(
+    household: tuple[PersonalSetupResult, int],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    route: str,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(settings, "document_uncued_enabled", True)
+    await _sensitive_guide(household[0].owner_entity_id)
+    _see_the_owner(monkeypatch)
+    _hear(monkeypatch, _NAMES_SENSITIVE)
+    prompts = _models(monkeypatch)
+    caplog.clear()
+
+    async with _client() as client:
+        response = await client.post(route, files=_files())
+
+    assert _spoken(response, route) == DOCUMENT_RESERVED
+    assert prompts == []
+    logged = [r.getMessage() for r in caplog.records if r.name.startswith("server")]
+    assert not any("Guía de cuidados" in line or "qqsensibleqq" in line for line in logged)
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+@pytest.mark.parametrize("who", ["second-face", "nobody", "switch-off"])
+async def test_a_reserved_document_is_told_to_nobody_else(
+    household: tuple[PersonalSetupResult, int],
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    who: str,
+) -> None:
+    monkeypatch.setattr(settings, "document_uncued_enabled", who != "switch-off")
+    await _sensitive_guide(household[0].owner_entity_id)
+    _see_the_owner(monkeypatch)
+    if who == "second-face":
+        other = np.eye(512, dtype=np.float32)[1]
+        detected = [
+            DetectedFace(embedding=face, score=0.9, width=200.0) for face in (_OWNER_FACE, other)
+        ]
+        monkeypatch.setattr(face_auth, "_detect_faces_default", AsyncMock(return_value=detected))
+    _hear(monkeypatch, _NAMES_SENSITIVE)
+    _models(monkeypatch)
+
+    async with _client() as client:
+        response = await client.post(route, files=_files(with_frame=who != "nobody"))
+
+    assert _spoken(response, route) == "Hola."
+
+
+async def test_the_reserved_titles_are_read_only_with_no_second_face(
+    household: tuple[PersonalSetupResult, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The finder's own check: an identified owner with a second face in view compares nothing."""
+    monkeypatch.setattr(settings, "document_uncued_enabled", True)
+    owner = household[0].owner_entity_id
+    await _sensitive_guide(owner)
+    seen = _face_actor()
+    face = seen.evidence[0].model_copy(update={"candidate_person_id": owner})
+    actor = seen.model_copy(update={"person_id": owner, "evidence": (face,)})
+    identity = AsyncMock()
+    reserved = transcribe_module._reserved_title_finder(identity)
+    assert reserved is not None
+    heard = []
+
+    for faces in (FusionReason.FACE_ONLY, FusionReason.VETO_MULTIPLE_FACES):
+        identity.fused.last_reason = faces
+        heard.append(await reserved(actor, _event(_NAMES_SENSITIVE)))
+
+    assert heard == [True, False]

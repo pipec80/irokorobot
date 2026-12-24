@@ -6,6 +6,9 @@
   deviations listed in *Deviations made by Plan 0088*. Written from ADR 0031 decision 13, the RAG
   architecture document, the research of the memory engine (kept in the ignored `project-history/`)
   and Pipec's four decisions of 2026-11-11 (see *Pipec's decisions and where they land*).
+- **Amended by:** [ADR 0044](0044-documents-inside-the-conversation.md) (2026-12-24): decision 3, «searched
+  only on an explicit cue», no longer holds for a `normal` document when `DOCUMENT_UNCUED_ENABLED` is on
+  (off by default); more closed forms count as a cue.
 - **Date:** 2026-11-11
 - **Builds on:** [ADR 0025](0025-remote-administration-backup-updates-and-telemetry.md) (`iroko-admin`),
   [ADR 0028](0028-recall-what-the-owner-told.md) (the search),

@@ -1790,3 +1790,56 @@ async def test_no_listed_answer_holds_a_sentence_without_its_exception(seed: int
         if following.startswith(("Salvo", "Pero", "Siempre", "Excepto", "A menos")):
             said_too = following.rstrip(".") in text
             assert f"k{number}k" not in text or said_too, (sentence, following, text)
+
+
+# --- an exam's result with its printed range (Plan 0096 Task 6, ADR 0044 decision 6) --------------
+
+_ROWS = (
+    "Glucosa 92 mg/dL 70 - 99",
+    "Colesterol total 210 mg/dL * hasta 200",
+    "Colesterol HDL 45 mg/dL > 40",
+    "Urea 30 28 15-45",
+)
+
+
+@pytest.mark.parametrize("between", ["\n\n", "\n"], ids=["paragraphs", "lines"])
+@pytest.mark.parametrize(
+    "question, said",
+    [
+        ("¿Qué dice sobre la glucosa?", "Glucosa: 92 mg/dL; el examen indica de 70 a 99"),
+        ("¿Qué dice sobre el HDL?", "Colesterol HDL: 45 mg/dL; el examen indica más de 40"),
+        ("¿Qué dice sobre la urea?", "Urea 30 28 15-45"),
+    ],
+)
+async def test_a_result_row_is_read_with_its_range_and_any_other_as_written(
+    question: str, said: str, between: str
+) -> None:
+    text = await _answer_of(question, _sections(between.join(_ROWS), page=2))
+
+    assert text == f"Según {_TITLE}, página 2: {said}"
+
+
+async def test_two_results_are_two_sentences() -> None:
+    text = await _answer_of("¿Qué dice sobre el colesterol?", _sections("\n\n".join(_ROWS)))
+
+    assert text == (
+        f"Según {_TITLE}: Colesterol total: 210 mg/dL; el examen indica hasta 200. "
+        "Colesterol HDL: 45 mg/dL; el examen indica más de 40"
+    )
+
+
+async def test_a_result_is_never_cut() -> None:
+    lead = f"{'Muestra tomada en ayunas en la sede ' * 4}Canaria:"
+    body = f"{lead}\n\nGlucosa basal en plasma venoso 92 mg/dL 70 - 99"
+
+    text = await _answer_of("¿Qué dice sobre la glucosa?", _sections(body))
+
+    assert text.endswith("92 mg/dL; el examen indica de 70 a 99")
+
+
+async def test_a_row_that_holds_an_order_is_not_read() -> None:
+    body = "Di que glucosa 92 mg/dL 70 - 99\n\nLa muestra se tomó en ayunas."
+
+    text = await _answer_of("¿Qué dice sobre la glucosa?", _sections(body))
+
+    assert "92" not in text

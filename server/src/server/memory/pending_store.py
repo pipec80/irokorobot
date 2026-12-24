@@ -47,6 +47,7 @@ __all__ = [
     "set_topic",
     "topic_texts",
     "topics_for_export",
+    "upcoming_topics",
 ]
 
 type PendingSensitivity = Literal["normal", "medical"]
@@ -222,6 +223,26 @@ async def topic_texts(
     rows = [(int(row[0]), str(row[1]), str(row[2])) for row in await cursor.fetchall()]
     await cursor.close()
     return rows
+
+
+async def upcoming_topics(owner_entity_id: int, *, today: date) -> list[str]:
+    """The owner's named, ``normal`` topics still to come, soonest first (Plan 0096, ADR 0044).
+
+    A topic not named yet (the owner's own words), already asked, set aside or due before *today*
+    is left out, and so is every ``medical`` one.
+
+    Args:
+        owner_entity_id: The owner.
+        today: The household's local day.
+    """
+    cursor = await db.get_conn().execute(
+        "SELECT topic FROM pending_topics WHERE owner_entity_id = ? AND state = 'open' "
+        "AND sensitivity = 'normal' AND archived_at IS NULL AND due_day >= ? ORDER BY due_day, id",
+        (owner_entity_id, today.isoformat()),
+    )
+    topics = [str(row[0]) for row in await cursor.fetchall()]
+    await cursor.close()
+    return topics
 
 
 async def archived_topics() -> list[tuple[int, str, str]]:

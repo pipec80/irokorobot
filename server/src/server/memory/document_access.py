@@ -6,11 +6,14 @@ the search, then the search and the worded answer. A ``normal`` document is read
 ``DataSensitivity.NORMAL``; a ``sensitive`` one as ``PRIVATE``, and only with no second face in
 view: then it is left out of the request and of the search, and nothing tells the speaker that
 one exists. It never raises: a failing audit or search answers «No lo encuentro en tus
-documentos.». Each read logs its route, outcome and counts; never a text.
+documentos.». A question that asked for no document (``cue.uncued``, ADR 0044) reads ``normal`` ones
+alone and answers nothing where the others say a fixed phrase. Each read logs its route, outcome and
+counts; never a text.
 """
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 import logging
 from typing import TYPE_CHECKING, Final
@@ -24,16 +27,23 @@ from server.cognition.authorization import (
 )
 from server.cognition.identity_fusion import FusionReason
 from server.cognition.models import AuthorizationAction, AuthorizationStatus
-from server.cognition.response_plan import NOT_IN_DOCUMENTS, DocumentReply
+from server.cognition.response_plan import (
+    DOCUMENT_NEWEST_UNDATED,
+    NOT_IN_DOCUMENTS,
+    DocumentReply,
+)
 from server.memory.document_answer import (
     LISTING_MAX_TITLES,
     word_document,
     word_listing,
+    word_newest,
     word_outline,
+    word_quotation,
 )
 from server.memory.document_search import (
     SourcedOutline,
     SourcedSearch,
+    newest_document,
     outline_document,
     search_documents,
 )
@@ -60,7 +70,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["NOT_IN_DOCUMENTS", "document_reply", "readable_levels"]
+__all__ = ["NOT_IN_DOCUMENTS", "UNCUED_SEARCH_TIMEOUT_S", "document_reply", "readable_levels"]
+
+#: Seconds an uncued question waits for its search before the turn converses. The embedding model
+#: took 2.6 s to load on the laptop and 0.04 s once loaded (docs/evals/0096-uncued-bench.md).
+UNCUED_SEARCH_TIMEOUT_S: Final = 5.0
 
 type DocumentSearcher = Callable[..., Awaitable[DocumentSearch]]
 type DocumentAnswerer = Callable[..., Awaitable[str]]
@@ -89,15 +103,16 @@ def _logged(
 ) -> None:
     # A listing names documents, it finds no hits: its number is logged as a count, never as hits.
     key, number = ("count", count) if count is not None else ("hits", _hits(search))
+    route = "uncued" if cue.uncued else cue.strength.value
     logger.info(
         "Document read: %s (%s, %s=%d)",
         outcome,
-        cue.strength.value,
+        route,
         key,
         number,
         extra={
             "event": "document.read",
-            "route": cue.strength.value,
+            "route": route,
             "outcome": outcome,
             key: number,
             "rejected": 0 if search is None else search.rejected,
@@ -164,6 +179,55 @@ async def _listing_reply(
     return DocumentReply(text=word_listing(read), found=True)
 
 
+async def _newest_reply(
+    person_id: int, cue: DocumentCue, levels: frozenset[DocumentLevel]
+) -> DocumentReply:
+    """The title and date of the newest document of a kind, after the policy and the audit row (a
+    failing read answers the fixed phrase; none of the kind is no scope)."""
+    try:
+        newest = await newest_document(person_id, cue, levels=levels)
+    except Exception as exc:  # a database error answers that it does not find it
+        logger.warning("Document newest failed (%s)", type(exc).__name__)
+        _logged(cue, "search_failed")
+        return DocumentReply(text=NOT_IN_DOCUMENTS)
+    if not newest.held:
+        _logged(cue, "no_document")
+        return DocumentReply(text=None, scope_found=False)
+    if newest.title is None:
+        return _undated(cue)
+    _logged(cue, "newest")
+    return DocumentReply(
+        text=word_newest(newest.title), found=True, source_id=newest.title.source_id
+    )
+
+
+def _undated(cue: DocumentCue) -> DocumentReply:
+    """No document of the kind says its date, so none is the newest."""
+    _logged(cue, "undated")
+    return DocumentReply(text=DOCUMENT_NEWEST_UNDATED)
+
+
+async def _uncued_reply(
+    cue: DocumentCue, question: str, search: Awaitable[DocumentSearch]
+) -> DocumentReply:
+    """The quotation for a question that asked for no document, after the policy and the audit row;
+    ``text=None`` for a failing or slow search, nothing found or no sentence to quote."""
+    try:
+        async with asyncio.timeout(UNCUED_SEARCH_TIMEOUT_S):
+            found = await search
+    except Exception as exc:  # the turn goes on as ordinary conversation
+        logger.warning("Document search failed (%s)", type(exc).__name__)
+        _logged(cue, "search_failed")
+        return DocumentReply(text=None)
+    text = word_quotation(question, found) if found.hits else None
+    if text is None:
+        _logged(cue, "no_sentence" if found.hits else "nothing_found", found)
+        return DocumentReply(text=None)
+    _logged(cue, "found", found)
+    one = found.source_id if isinstance(found, SourcedSearch) else None
+    return DocumentReply(text=text, found=True, source_id=one)
+
+
 async def document_reply(  # noqa: PLR0911 - one logged return per outcome, as recall_reply
     actor: ActivePersonContext,
     cue: DocumentCue,
@@ -207,14 +271,16 @@ async def document_reply(  # noqa: PLR0911 - one logged return per outcome, as r
         audit or the search failed; ``scope_found=False`` when no document holds the named words;
         ``text=None`` when nothing qualified; the worded answer with ``found`` otherwise. An
         outline question answers the named document's outline (``word_outline``), with no search;
-        a listing question answers the count and newest titles (``word_listing``), with none.
-        ``source_id`` names the one document the answer came from, when there is exactly one.
+        a listing question answers the count and newest titles (``word_listing``), with none; «¿cuál
+        fue mi último examen?» answers its title and date (``word_newest``), with none.
+        ``source_id`` names the one document the answer came from, when there is exactly one. An
+        ``uncued`` question has the quotation or ``text=None``, whatever failed.
     """
     person_id = actor.person_id
     if person_id is None or not may_read_own_memory(actor):
         _logged(cue, "not_asked")
         return DocumentReply(text=None, denied=True)
-    levels = readable_levels(faces)
+    levels = _NORMAL_ONLY if cue.uncued else readable_levels(faces)
     request = _request(actor, person_id, levels, correlation_id, now)
     decision = policy(request)
     try:
@@ -222,7 +288,7 @@ async def document_reply(  # noqa: PLR0911 - one logged return per outcome, as r
     except Exception as exc:  # the audit precedes the read; a failing one means no read at all
         logger.warning("Document audit failed (%s)", type(exc).__name__)
         _logged(cue, "audit_failed")
-        return DocumentReply(text=NOT_IN_DOCUMENTS)
+        return DocumentReply(text=None if cue.uncued else NOT_IN_DOCUMENTS)
     if decision.decision is not AuthorizationStatus.ALLOWED:
         _logged(cue, "denied")
         return DocumentReply(text=None, denied=True)
@@ -230,6 +296,11 @@ async def document_reply(  # noqa: PLR0911 - one logged return per outcome, as r
         return await _listing_reply(person_id, cue, levels, titles)
     if cue.outline:
         return await _outline_reply(person_id, cue, levels, outline)
+    if cue.newest and not cue.query:
+        return await _newest_reply(person_id, cue, levels)
+    if cue.uncued:
+        searching = search(person_id, cue, levels=levels, client=client, now=now)
+        return await _uncued_reply(cue, question, searching)
     only = {} if source_id is None else {"only_source": source_id}
     try:
         found = await search(person_id, cue, levels=levels, client=client, now=now, **only)
@@ -240,6 +311,8 @@ async def document_reply(  # noqa: PLR0911 - one logged return per outcome, as r
     if not found.scope_found:
         _logged(cue, "no_document", found)
         return DocumentReply(text=None, scope_found=False)
+    if isinstance(found, SourcedSearch) and found.undated:
+        return _undated(cue)
     one = found.source_id if isinstance(found, SourcedSearch) else None
     if not found.hits:
         _logged(cue, "nothing_found", found)

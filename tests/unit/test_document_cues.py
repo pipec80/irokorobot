@@ -14,6 +14,7 @@ from server.cognition.document_cues import (
     NamedDate,
     classify_document_cue,
     is_reading_request,
+    uncued_cue,
 )
 from server.cognition.intent_resolution import resolve_information_need
 from server.cognition.recall_cues import CueStrength
@@ -585,3 +586,178 @@ def test_a_follow_up_resolves_to_the_document_need_only_with_documents_on() -> N
 
     assert on.need is InformationNeed.DOCUMENT
     assert off.need is InformationNeed.GENERIC_CONVERSATION
+
+
+# --- a question with no cue (Plan 0096, ADR 0044 decision 1) ------------------------------------
+
+
+def test_a_question_with_no_cue_builds_the_uncued_cue() -> None:
+    cue = uncued_cue("Oye Iroko, ¿para qué sirve el losartán?")
+
+    assert cue is not None
+    assert cue.uncued
+    assert cue.strength is CueStrength.WEAK
+    assert cue.named == ()
+    assert "losartan" in cue.query
+    assert "iroko" not in cue.query
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Para qué sirve el losartán.",
+        "Cuánto dura el losartán.",
+        "Dime cada cuánto me tomo el losartán.",
+    ],
+)
+def test_a_question_whisper_left_without_its_mark_is_still_one(message: str) -> None:
+    assert uncued_cue(message) is not None
+
+
+def test_an_uncued_question_keeps_its_specific_words() -> None:
+    cue = uncued_cue("¿Qué significa el código E4?")
+
+    assert cue is not None
+    assert cue.specific == frozenset({"e4"})
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Cuéntame un chiste.",  # no question
+        "Me tomé el losartán.",
+        "No sé cómo se limpia el filtro.",
+        "Cuando llegué a casa la lavadora estaba andando.",  # a story, with no mark nor accent
+        "¿Cómo estás?",  # no content word
+        "¿Qué tal estás hoy?",
+        "¿Quién eres tú?",
+        "¿Qué puedes hacer?",
+        "¿Y tú?",
+    ],
+)
+def test_a_statement_or_a_question_about_nothing_is_no_uncued_cue(message: str) -> None:
+    assert uncued_cue(message) is None
+
+
+def test_no_cue_of_before_is_uncued() -> None:
+    cue = classify_document_cue("¿Qué dice el manual de la lavadora sobre el filtro?")
+
+    assert cue is not None
+    assert not cue.uncued
+
+
+# --- more ways of asking (Plan 0096 Task 4, ADR 0044 decision 4) -----------------------------------
+
+
+@pytest.mark.parametrize(
+    "message, strength, named, query",
+    [
+        ("¿Qué dicen mis documentos sobre la garantía?", CueStrength.STRONG, (), "la garantia"),
+        (
+            "Oye, ¿qué dicen mis papeles acerca de la garantía?",
+            CueStrength.STRONG,
+            (),
+            "la garantia",
+        ),
+        ("¿Qué dice mi documentación sobre la garantía?", CueStrength.STRONG, (), "la garantia"),
+        ("¿Tengo algún documento sobre la garantía?", CueStrength.STRONG, (), "la garantia"),
+        ("Iroko, ¿tengo algún papel de la garantía?", CueStrength.STRONG, (), "la garantia"),
+        ("¿Tengo algún documento del seguro?", CueStrength.STRONG, (), "seguro"),
+        ("¿Tengo algo sobre la garantía?", CueStrength.WEAK, (), "la garantia"),
+        (
+            "¿Qué me recetaron para la presión?",
+            CueStrength.WEAK,
+            (),
+            "qué me recetaron para la presión",
+        ),
+        (
+            "¿Qué me recetó el médico para la presión?",
+            CueStrength.WEAK,
+            (),
+            "qué me recetó el médico para la presión",
+        ),
+        (
+            "¿Qué dice mi examen de sangre sobre la glucosa?",
+            CueStrength.STRONG,
+            ("examen", "sangre"),
+            "la glucosa",
+        ),
+    ],
+)
+def test_the_new_ways_of_asking_are_closed_cues(
+    message: str, strength: CueStrength, named: tuple[str, ...], query: str
+) -> None:
+    cue = classify_document_cue(message)
+
+    assert cue is not None
+    assert (cue.strength, cue.named, cue.query, cue.uncued) == (strength, named, query, False)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "¿Qué dicen los expertos sobre la garantía?",
+        "¿Qué dicen mis amigos sobre la garantía?",
+        "¿Tengo algún problema?",
+        "¿Tengo algún problema de papel?",
+        "¿Tengo algo mañana?",
+        "¿Tengo algo en la cara?",
+        "No sé si tengo algún papel de la garantía.",
+        "¿Qué me recomiendas para la presión?",
+        "¿Qué me recetaron?",
+        "Ayer me recetaron algo para la presión.",
+        "¿Qué dice el examinador sobre mí?",
+        "¿Qué dicen mis documentos sobre eso?",
+    ],
+)
+def test_the_near_misses_are_no_cue(message: str) -> None:
+    assert classify_document_cue(message) is None
+
+
+def test_the_framing_phrase_still_names_its_document_when_the_type_is_said_inside() -> None:
+    cue = classify_document_cue("Según mis documentos, ¿qué dicen mis papeles sobre la garantía?")
+
+    assert cue is not None
+    assert cue.strength is CueStrength.STRONG
+    assert "garantia" in cue.query
+
+
+# --- the newest one of a kind (Plan 0096 Task 5, ADR 0044 decision 4) ------------------------------
+
+
+@pytest.mark.parametrize(
+    "message, named, query",
+    [
+        ("¿Cuál fue mi último examen?", ("examen",), ""),
+        ("Oye, ¿cuándo fue mi último examen de sangre?", ("examen", "sangre"), ""),
+        ("¿Cuál es mi última receta, por favor?", ("receta",), ""),
+        ("¿Qué dice mi último examen sobre la glucosa?", ("examen",), "la glucosa"),
+        (
+            "¿Qué dice mi última carta del banco acerca de la cuota?",
+            ("carta", "banco"),
+            "la cuota",
+        ),
+    ],
+)
+def test_the_newest_of_a_kind_is_a_strong_cue(
+    message: str, named: tuple[str, ...], query: str
+) -> None:
+    cue = classify_document_cue(message)
+
+    assert cue is not None
+    assert (cue.strength, cue.newest) == (CueStrength.STRONG, True)
+    assert (cue.named, cue.query) == (named, query)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "¿Cuál fue mi último trabajo?",
+        "¿Qué es lo último que te dije?",
+        "¿Cuándo fue la última vez que llovió?",
+        "Mi último examen fue el lunes.",
+        "¿Cuál fue mi último examen que reprobé?",
+    ],
+)
+def test_the_last_of_anything_else_is_no_cue(message: str) -> None:
+    assert classify_document_cue(message) is None

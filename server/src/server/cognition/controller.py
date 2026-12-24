@@ -22,6 +22,7 @@ from server.cognition.document_cues import (
     classify_document_cue,
     classify_paper_question,
     is_keep_phrase,
+    uncued_cue,
 )
 from server.cognition.family_sides import Side, SidedNames, SideGroup
 from server.cognition.household_request import names_someone_known, requests_data_of_a_name
@@ -45,6 +46,7 @@ from server.cognition.models import (
 from server.cognition.recall_cues import (
     CueStrength,
     RecallCue,
+    asked_relative,
     classify_recall_cue,
     relation_of,
 )
@@ -55,6 +57,7 @@ from server.cognition.relatives_answers import (
 )
 from server.cognition.response_plan import (
     COULD_NOT_READ,
+    DOCUMENT_RESERVED,
     NO_MEMORY,
     NOT_ALONE,
     NOT_IN_DOCUMENTS,
@@ -134,6 +137,11 @@ type ProfileSummarizer = Callable[
 type RecallAnswerer = Callable[
     [ActivePersonContext, RecallCue, CognitiveEvent[TextTurnPayload]], Awaitable[RecallReply]
 ]
+#: Tells what the owner told about the one relative just named (Plan 0096, ADR 0044): the actor,
+#: the name and the word they were asked with when they are the only one. It never raises.
+type PersonContext = Callable[
+    [ActivePersonContext, str, str | None, CognitiveEvent[TextTurnPayload]], Awaitable[str | None]
+]
 #: Answers a document question (Plan 0088, ADR 0034): it owns the policy, the audit row, the title
 #: step, the search and the wording, and never raises. Only the voice routes inject one, with
 #: DOCUMENTS_ENABLED on; they bind the turn's face reason.
@@ -149,6 +157,11 @@ type HeldTitleFinder = Callable[
 #: Tells by the words alone whether a question may name a held title (Plan 0093 D-28), before the
 #: face and the voice are judged: one read of the store, as the household names are compared.
 type HeldTitleHint = Callable[[str], Awaitable[bool]]
+#: Tells whether a question with no cue names a ``sensitive`` title the identified speaker may hear at
+#: this turn's levels (Plan 0096, ADR 0044 decision 3). It gives no title and never raises.
+type ReservedTitle = Callable[
+    [ActivePersonContext, CognitiveEvent[TextTurnPayload]], Awaitable[bool]
+]
 #: Reads the text in the turn's camera frame (Plan 0088 D-17); the route binds the frame, the VLM
 #: and the slot, and it never raises.
 type TextReader = Callable[[CognitiveEvent[TextTurnPayload]], Awaitable[ReadingReply]]
@@ -238,6 +251,7 @@ class CognitiveController:
         profile_summarizer: ProfileSummarizer | None = None,
         household_names: HouseholdNameReader | None = None,
         recall_answerer: RecallAnswerer | None = None,
+        person_context: PersonContext | None = None,
         sensitive_reader: SensitiveReader | None = None,
         secret_guard: bool = False,
         alta_read: bool = False,
@@ -245,6 +259,8 @@ class CognitiveController:
         document_answerer: DocumentAnswerer | None = None,
         held_title_finder: HeldTitleFinder | None = None,
         held_title_hint: HeldTitleHint | None = None,
+        uncued_documents: bool = False,
+        reserved_title: ReservedTitle | None = None,
         text_reader: TextReader | None = None,
         reading_keeper: ReadingKeeper | None = None,
         paper_answerer: PaperAnswerer | None = None,
@@ -279,6 +295,8 @@ class CognitiveController:
             recall_answerer: Answers «¿qué te conté ayer?» from the owner's diary (Plan 0078);
                 injected only by the voice routes with the recall switch on. When absent the
                 recall and relatives rules never run, so every message resolves as before.
+            person_context: Adds what the owner told about a relative after the fixed sentence
+                that names exactly one (Plan 0096); when absent the sentence stands alone.
             sensitive_reader: Reads the owner's own sensitive data for a recognized question
                 (Plan 0079); injected only by the voice routes with the read switch on. When
                 absent such a question is ordinary conversation, byte for byte.
@@ -299,6 +317,11 @@ class CognitiveController:
             held_title_hint: Compares the titles by text before the face and the voice are
                 judged, so a question that names none costs no identity; when absent the finder
                 alone decides.
+            uncued_documents: Whether a question that every branch left as ordinary conversation
+                is asked of the ``document_answerer`` last, with no cue (Plan 0096, ADR 0044). It
+                does nothing without that answerer; off, no such question is asked.
+            reserved_title: Tells that such a question names a ``sensitive`` title, so the fixed
+                phrase answers and nothing is searched; when absent none is compared.
             text_reader: Reads aloud the text in the turn's frame for «lee esto» (Plan 0088
                 D-17); injected only with the documents, vision and face-authentication switches
                 on. When absent the reading phrases are ordinary conversation.
@@ -322,6 +345,9 @@ class CognitiveController:
         self._profile_summarizer = profile_summarizer
         self._household_names = household_names
         self._recall_answerer = recall_answerer
+        self._person_context = person_context
+        # One context per event (the classic route decides twice).
+        self._contexts: dict[UUID, str | None] = {}
         self._sensitive_reader = sensitive_reader
         self._secret_guard = secret_guard
         self._alta_read = alta_read
@@ -329,6 +355,8 @@ class CognitiveController:
         self._document_answerer = document_answerer
         self._held_title_finder = held_title_finder
         self._held_title_hint = held_title_hint
+        self._uncued_documents = uncued_documents
+        self._reserved_title = reserved_title
         self._text_reader = text_reader
         self._reading_keeper = reading_keeper
         self._paper_answerer = paper_answerer
@@ -338,6 +366,8 @@ class CognitiveController:
         self._keeps: dict[UUID, KeepOutcome] = {}
         # One document search and one audit row per event (the classic route decides twice).
         self._documents: dict[UUID, ResponsePlan | None] = {}
+        # The same cache for a question with no cue (apart: a follow-up with no slot asks both).
+        self._uncued: dict[UUID, ResponsePlan | None] = {}
         # The held-title cue of an event (``None`` when it names none): titles are read once.
         self._held_cues: dict[UUID, DocumentCue | None] = {}
         # The same cache for a sensitive read: one read and one audit row per event.
@@ -407,6 +437,8 @@ class CognitiveController:
             # its protected path and «¿cuándo nació Mozart?» stays conversation (Plan 0079 D-5).
             need = await self._resolved_need(event, sensitive=False, documents=documents)
             decision = await self._decision_for(event, need)
+        if decision is None and need is InformationNeed.GENERIC_CONVERSATION:
+            return await self._uncued_plan(event)
         return decision
 
     async def _decision_for(
@@ -510,12 +542,7 @@ class CognitiveController:
             else await self._document_answerer(actor, cue, event)
         )
         if reply.text is not None:
-            return ResponsePlan(
-                need=InformationNeed.DOCUMENT,
-                status=KnowledgeStatus.KNOWN if reply.found else KnowledgeStatus.UNKNOWN,
-                source=ResponseSource.DETERMINISTIC,
-                response=reply.text,
-            )
+            return _document_answer_plan(reply.text, found=reply.found)
         # A weak cue converses only when the owner holds no such document (or was not asked): a
         # held document is never spoken for by the model (Plan 0092 Task 18, ADR 0043 dec. 5).
         if cue.strength is not CueStrength.STRONG and (reply.denied or not reply.scope_found):
@@ -523,6 +550,31 @@ class CognitiveController:
         if reply.denied:
             return _unknown_plan(InformationNeed.DOCUMENT, _PROFILE_SUMMARY_UNKNOWN_RESPONSE)
         return _unknown_plan(InformationNeed.DOCUMENT, NOT_IN_DOCUMENTS)
+
+    async def _uncued_plan(self, event: CognitiveEvent[TextTurnPayload]) -> ResponsePlan | None:
+        """Answer an ordinary question from a document, last of all, or converse (``None``).
+
+        ADR 0044 decisions 1 and 2: only with the switch on, only a question, only the identified
+        speaker. Nobody asked for a document, so finding none is never said. A ``sensitive`` title
+        said with no cue is told by a phrase that names none (decision 3).
+        """
+        if not self._uncued_documents or self._document_answerer is None:
+            return None
+        if event.event_id not in self._uncued:
+            self._uncued[event.event_id] = await self._uncued_decision(event)
+        return self._uncued[event.event_id]
+
+    async def _uncued_decision(self, event: CognitiveEvent[TextTurnPayload]) -> ResponsePlan | None:
+        cue = uncued_cue(event.payload.message)
+        if cue is None or self._document_answerer is None:
+            return None
+        actor = await self._observed_person_resolver(event)
+        if actor.status is not ActivePersonStatus.IDENTIFIED:
+            return None
+        if self._reserved_title is not None and await self._reserved_title(actor, event):
+            return _document_answer_plan(DOCUMENT_RESERVED, found=False)
+        reply = await self._document_answerer(actor, cue, event)
+        return None if reply.text is None else _document_answer_plan(reply.text, found=reply.found)
 
     async def _closed_decision(
         self, event: CognitiveEvent[TextTurnPayload], need: InformationNeed
@@ -876,7 +928,33 @@ class CognitiveController:
             return _unknown_plan(InformationNeed.RELATIVES_NAMES, _PROFILE_SUMMARY_UNKNOWN_RESPONSE)
         if result.status is not KnowledgeStatus.KNOWN or not isinstance(result.value, tuple):
             return _unknown_plan(InformationNeed.RELATIVES_NAMES, NOT_REGISTERED)
-        return _relatives_plan_of(relatives_sentence(predicate, result.value))
+        plan = _relatives_plan_of(relatives_sentence(predicate, result.value))
+        only = (result.value[0], True) if len(result.value) == 1 else None
+        return await self._with_context(event, actor, plan, only)
+
+    async def _with_context(
+        self,
+        event: CognitiveEvent[TextTurnPayload],
+        actor: ActivePersonContext,
+        plan: ResponsePlan,
+        only: tuple[str, bool] | None,
+    ) -> ResponsePlan:
+        """Add what the owner told about the one relative *plan* names (ADR 0044 decision 5).
+
+        *only* is their name and whether nobody else of that kind is registered (then «mi hija»
+        is them too); ``None`` when the plan names nobody or several. The fixed sentence comes
+        first and unchanged, and stands alone when nothing is found.
+        """
+        if self._person_context is None or only is None or plan.status is not KnowledgeStatus.KNOWN:
+            return plan
+        if event.event_id not in self._contexts:
+            name, alone = only
+            relative = asked_relative(event.payload.message) if alone else None
+            self._contexts[event.event_id] = await self._person_context(
+                actor, name, relative, event
+            )
+        context = self._contexts[event.event_id]
+        return _relatives_plan_of(f"{plan.response} {context}") if context else plan
 
     async def _sided_relatives_plan(
         self,
@@ -901,7 +979,9 @@ class CognitiveController:
                 correlation_id=event.correlation_id,
                 requested_at=event.recorded_at,
             )
-            return _sided_plan(SideGroup.PARENTS, parents, _PARENT_SIDES[predicate])
+            side = _PARENT_SIDES[predicate]
+            plan = _sided_plan(SideGroup.PARENTS, parents, side)
+            return await self._with_context(event, actor, plan, _the_only_one(parents, side))
         if predicate in _CHILD_SIDES:
             children = await tools.get_children_by_side(
                 parent_entity_id=actor.person_id,
@@ -910,7 +990,9 @@ class CognitiveController:
                 correlation_id=event.correlation_id,
                 requested_at=event.recorded_at,
             )
-            return _sided_plan(SideGroup.CHILDREN, children, _CHILD_SIDES[predicate])
+            asked = _CHILD_SIDES[predicate]
+            plan = _sided_plan(SideGroup.CHILDREN, children, asked)
+            return await self._with_context(event, actor, plan, _the_only_one(children, asked))
         return None
 
     async def _recall_decision(self, event: CognitiveEvent[TextTurnPayload]) -> ResponsePlan | None:
@@ -1069,6 +1151,16 @@ def _reading_plan(spoken: str) -> ResponsePlan:
         status=KnowledgeStatus.KNOWN,
         source=ResponseSource.DETERMINISTIC,
         response=spoken,
+    )
+
+
+def _document_answer_plan(text: str, *, found: bool) -> ResponsePlan:
+    """The spoken answer of the document answerer (never through a model, never in continuity)."""
+    return ResponsePlan(
+        need=InformationNeed.DOCUMENT,
+        status=KnowledgeStatus.KNOWN if found else KnowledgeStatus.UNKNOWN,
+        source=ResponseSource.DETERMINISTIC,
+        response=text,
     )
 
 
@@ -1233,6 +1325,17 @@ def _relatives_plan_of(sentence: str) -> ResponsePlan:
         source=ResponseSource.DETERMINISTIC,
         response=sentence,
     )
+
+
+def _the_only_one(names: SidedNames, asked: Side | None) -> tuple[str, bool] | None:
+    """The one name the sided sentence says, and whether nobody else can be of the asked side.
+
+    ``None`` when it says several. A relative with no recorded side may be of the asked one, so
+    with one of them registered the name alone tells who a memory is about.
+    """
+    recorded = {Side.FEMALE: names.female, Side.MALE: names.male, None: ()}[asked]
+    said = recorded or (*names.female, *names.male, *names.unlabelled)
+    return (said[0], bool(recorded) and not names.unlabelled) if len(said) == 1 else None
 
 
 def _sided_plan(group: SideGroup, names: SidedNames, asked: Side | None) -> ResponsePlan:

@@ -217,6 +217,14 @@ class Settings(BaseSettings):
     # confirmed by Pipec on 2026-11-23 (docs/evals/0088-document-bench.md): the words decide.
     document_max_distance: float = Field(default=0.22, gt=0.0, lt=2.0)
     document_word_max_distance: float = Field(default=0.61, gt=0.0, lt=2.0)
+    # ADR 0044 decision 1 (Plan 0096): the identified owner's question that no closed branch took
+    # may be answered from a ``normal`` document, with no cue. Kill-switch, off in the code; it
+    # also needs MEMORY_ENABLED and DOCUMENTS_ENABLED. Off: every turn as before. The distance is
+    # stricter than the document gate, which such a question also passes: the nearest section must
+    # be within it. Chosen on one set of questions and accepted on another (24 of 30 found, 0
+    # intruders in 60, docs/evals/0096-uncued-bench.md, 2026-12-24, granite-embedding:278m).
+    document_uncued_enabled: bool = False
+    document_uncued_max_distance: float = Field(default=0.281, gt=0.0, lt=2.0)
     # ADR 0043 decision 4 (D-20): the seconds a PDF or a recording being read may go without
     # finishing its next page or minute; silence past it kills the child (the page and minute
     # caps bound the whole). Pipec, 2026-11-30: one deadline per page, not a total time.
