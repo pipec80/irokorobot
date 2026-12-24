@@ -17,7 +17,7 @@ controller consults last and strictly (ADR 0044 decision 1). Pure: no I/O.
 from __future__ import annotations
 
 from calendar import monthrange
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from enum import StrEnum
 import re
@@ -237,6 +237,9 @@ class DocumentCue:
             whole message, as the answer reads it), else ``None``.
         followup: ``True`` for «¿y qué dice el informe sobre …?»: no document is named, so the
             route reads the one of its follow-up slot, or nothing (Plan 0093 D-27).
+        newest: ``True`` for «¿cuál fue mi último {tipo}?» (no query: the answer is its title and
+            date) and «¿qué dice mi último {tipo} sobre …?»: only the document of the greatest
+            date among the titles that hold every ``named`` word, the type included, is read.
         uncued: ``True`` for a question that asked for no document (``uncued_cue``): only
             ``normal`` documents are read, under a stricter distance, and a question that finds
             nothing is ordinary conversation (ADR 0044 decisions 1 to 3).
@@ -253,6 +256,7 @@ class DocumentCue:
     listing: bool = False
     followup: bool = False
     term: tuple[str, ...] | None = None
+    newest: bool = False
     uncued: bool = False
 
 
@@ -425,6 +429,35 @@ def _followup_cue(normalized: str, message: str) -> DocumentCue | None:
     )
 
 
+# «¿Cuál (cuándo) fue mi último examen [de sangre]?» and «¿qué dice mi último examen sobre …?» (ADR
+# 0044 decision 4): the kind is a listed type, and the first form ends with its name.
+_LAST_OF: Final = rf"mi ultim[oa] (?P<type>{_TYPES})(?: (?:de|del) (?P<name>.+?))?"
+_WHICH_IS_NEWEST: Final = re.compile(
+    rf"{_OPENING}(?:cual|cuando) (?:fue|es) {_LAST_OF}(?: (?:iroko|por favor))*$"
+)
+_NEWEST_SAYS: Final = re.compile(
+    rf"(?:^| )que dice {_LAST_OF} (?:sobre|acerca del|acerca de) (?P<query>.+)$"
+)
+# They say no kind of document: the newest of all is asked for, and no title has to hold them.
+_ANY_KIND: Final = frozenset({"documento", "papel"})
+
+
+def _newest_cue(normalized: str, message: str) -> DocumentCue | None:
+    """The strong cue of a question about the newest document of a kind, or ``None``."""
+    match = _WHICH_IS_NEWEST.match(normalized) or _NEWEST_SAYS.search(normalized)
+    if match is None:
+        return None
+    name = match["name"] or ""
+    if name and (_NOT_A_NAME.search(f" {name} ") or not content_words(name)):
+        return None
+    said = content_words(f"{match['type']} {name}")
+    named = tuple(word for word in said if word not in _ANY_KIND)
+    if (query := match.groupdict().get("query")) is None:
+        return DocumentCue(strength=CueStrength.STRONG, named=named, query="", newest=True)
+    cue = _cue(message, CueStrength.STRONG, match["type"], name, query)
+    return None if cue is None else replace(cue, named=named, newest=True)
+
+
 def asks_a_question(message: str) -> bool:
     """Whether *message* has an interrogative form: a question mark, or an opening question word.
 
@@ -462,7 +495,8 @@ def classify_document_cue(message: str) -> DocumentCue | None:
         ¿qué dice el manual del horno sobre …?» still names its document («manual horno»).
         «¿Qué temas trae el manual de la lavadora?» (and «¿de qué trata …?», «¿qué contiene …?»)
         is the outline cue: ``outline`` is set and there is no query. «¿Qué documentos tienes?»
-        (alone, with «míos» / «guardados» / «de mí») is the strong listing cue.
+        (alone, with «míos» / «guardados» / «de mí») is the strong listing cue. «¿Cuál fue mi
+        último examen?» sets ``newest``.
     """
     normalized = normalize_spanish(message)
     closed = (
@@ -470,8 +504,8 @@ def classify_document_cue(message: str) -> DocumentCue | None:
     )
     if closed:
         return closed
-    if everywhere := _all_cue(normalized, message):
-        return everywhere
+    if closed := _newest_cue(normalized, message) or _all_cue(normalized, message):
+        return closed
     if says := _says(normalized):
         det, kind, name, query = says
     elif match := _INSIDE.match(normalized):

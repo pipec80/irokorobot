@@ -43,6 +43,7 @@ from server.cognition.response_plan import (
     DOCUMENT_LISTING_MORE,
     DOCUMENT_LISTING_NONE,
     DOCUMENT_LISTING_ONE,
+    DOCUMENT_NEWEST,
     DOCUMENT_NO_SENTENCE,
     DOCUMENT_OTHER_PART,
     DOCUMENT_OUTLINE,
@@ -72,6 +73,7 @@ from server.text_keys import normalize_spanish, visible_text
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
+    from datetime import date
 
     import httpx
 
@@ -82,6 +84,7 @@ if TYPE_CHECKING:
         DocumentSearch,
         DocumentSection,
         OutlineEntry,
+        ReadableTitle,
     )
 
 __all__ = [
@@ -96,6 +99,7 @@ __all__ = [
     "holds_a_limit",
     "word_document",
     "word_listing",
+    "word_newest",
     "word_outline",
     "word_quotation",
 ]
@@ -640,15 +644,20 @@ def _page(section: DocumentSection) -> str:
     return DOCUMENT_PAGE_RANGE.format(first=section.page_from, last=section.page_to)
 
 
+def _date_after(title: str, day: date | None) -> str:
+    """«, del 3 de marzo de 2026», or nothing when the stored *title* already holds that same date
+    or the document has none (D-14, D-25)."""
+    if day is None:
+        return ""
+    spoken = spanish_date(day)
+    if f" {normalize_spanish(spoken)} " in f" {normalize_spanish(title)} ":
+        return ""
+    return DOCUMENT_DATE.format(date=spoken)
+
+
 def _named(title: str, section: DocumentSection) -> str:
-    """The title with the document's date after it («{title}, del 3 de marzo de 2026»), unless the
-    title already holds that same date or the document has none (D-14, D-25)."""
-    if section.document_date is None:
-        return title
-    spoken = spanish_date(section.document_date)
-    if f" {normalize_spanish(spoken)} " in f" {normalize_spanish(section.title)} ":
-        return title
-    return f"{title}{DOCUMENT_DATE.format(date=spoken)}"
+    """The title as it is said, with the document's date after it (``_date_after``)."""
+    return f"{title}{_date_after(section.title, section.document_date)}"
 
 
 def _count(alike: int) -> str:
@@ -982,4 +991,22 @@ def word_listing(listing: DocumentListing) -> str:
         count=listing.count,
         noun=DOCUMENT_LISTING_ONE if listing.count == 1 else DOCUMENT_LISTING_MANY,
         titles=f": {_LISTING_JOIN.join(spoken)}" if said else "",
+    )
+
+
+def word_newest(newest: ReadableTitle) -> str:
+    """Say the newest document of a kind: its title and its date (ADR 0044 decision 4).
+
+    Args:
+        newest: The title and the document date the search chose.
+
+    Returns:
+        «El más reciente es {título}, del 3 de marzo de 2026.», or ``NOT_IN_DOCUMENTS`` when the
+        title gives an order or holds a code (the guards of ``word_listing``).
+    """
+    said = _sayable([newest.title])
+    if not said:
+        return NOT_IN_DOCUMENTS
+    return DOCUMENT_NEWEST.format(
+        title=said[0], date=_date_after(newest.title, newest.document_date)
     )

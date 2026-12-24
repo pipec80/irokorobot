@@ -154,17 +154,17 @@ documento reservado. Pregúntamelo diciendo «según mis documentos»."`
 other word said); `DOCUMENT_NEWEST = "El más reciente es {title}{date}."`,
 `DOCUMENT_NEWEST_UNDATED = "Tengo documentos de ese tipo, pero ninguno dice su fecha."`
 
-- [ ] **Step 1: Write the failing tests.** «¿cuál fue mi último examen?», «¿cuándo fue mi último examen
+- [x] **Step 1: Write the failing tests.** «¿cuál fue mi último examen?», «¿cuándo fue mi último examen
   de sangre?» answer the title and date of the newest by `document_date`; an undated one never wins;
   all undated: `DOCUMENT_NEWEST_UNDATED`; none held: today's «No lo encuentro en tus documentos.»;
   «¿qué dice mi último examen sobre la glucosa?» quotes only the newest; a sensitive one needs one
   face. Near misses with no cue: «¿cuál fue mi último trabajo?», «¿qué es lo último que te dije?».
-- [ ] **Step 2:** Run them. Expected: FAIL.
-- [ ] **Step 3:** Implement: the title step keeps titles that hold the named words, the type included
+- [x] **Step 2:** Run them. Expected: FAIL.
+- [x] **Step 3:** Implement: the title step keeps titles that hold the named words, the type included
   this time; `newest` then keeps the greatest `document_date`. `word_newest` says the title through the
   same guards as `word_listing`.
-- [ ] **Step 4:** Run them. Expected: PASS.
-- [ ] **Step 5:** Commit `feat(documents): the newest document of a kind (0096)`.
+- [x] **Step 4:** Run them. Expected: PASS.
+- [x] **Step 5:** Commit `feat(documents): the newest document of a kind (0096)`.
 
 ### Task 6: A result next to its own range
 

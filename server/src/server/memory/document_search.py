@@ -81,8 +81,10 @@ __all__ = [
     "DOCUMENT_MAX_HITS_PER_PAGE",
     "DOCUMENT_MAX_RESULTS",
     "DOCUMENT_VECTOR_K",
+    "NewestDocument",
     "SourcedOutline",
     "SourcedSearch",
+    "newest_document",
     "outline_document",
     "production_document_gate",
     "search_documents",
@@ -110,6 +112,17 @@ class SourcedSearch(DocumentSearch):
     """A search that also says the one source its answer came from, when there is exactly one."""
 
     source_id: int | None = None
+    #: The question asked for the newest of a kind and none of that kind has a date.
+    undated: bool = False
+
+
+@dataclass(frozen=True)
+class NewestDocument:
+    """The newest readable document of a kind: ``held`` tells whether there is one of that kind,
+    and ``title`` is ``None`` when none of them has a date."""
+
+    held: bool
+    title: ReadableTitle | None = None
 
 
 @dataclass(frozen=True)
@@ -321,6 +334,31 @@ async def _title_step(owner: int, cue: DocumentCue, levels: frozenset[DocumentLe
     return _Titles(holding, [title for title in holding if _picks(title, cue)])
 
 
+async def newest_document(
+    owner_entity_id: int, cue: DocumentCue, *, levels: frozenset[DocumentLevel]
+) -> NewestDocument:
+    """Read which readable document of a kind is the newest (Plan 0096, ADR 0044 decision 4).
+
+    Args:
+        owner_entity_id: The owner whose titles are read (already authorized).
+        cue: The ``newest`` question; a title must hold every one of its ``named`` words, the
+            type included, since the kind is all the question says.
+        levels: The levels the speaker may hear (``document_access.readable_levels``).
+
+    Returns:
+        The title of the greatest document date (the last loaded among equals); a document with
+        no date never wins.
+
+    Raises:
+        aiosqlite.Error: If the database fails; the caller answers that it does not find it.
+    """
+    readable = await readable_titles(owner_entity_id=owner_entity_id, levels=levels)
+    of_the_kind = [t for t in readable if covers(t.title, frozenset(cue.named))]
+    dated = [(t.document_date, t.source_id, t) for t in of_the_kind if t.document_date is not None]
+    newest = max(dated, key=lambda each: each[:2])[2] if dated else None
+    return NewestDocument(held=bool(of_the_kind), title=newest)
+
+
 async def outline_document(
     owner_entity_id: int, cue: DocumentCue, *, levels: frozenset[DocumentLevel]
 ) -> DocumentOutline:
@@ -517,7 +555,8 @@ async def search_documents(
             *levels* now (deleted, replaced, ``sensitive`` with a second face) is no scope.
 
     Returns:
-        ``scope_found=False`` when the cue names a document none of the titles holds; else at
+        ``scope_found=False`` when the cue names a document none of the titles holds; ``undated``
+        when it asks for the newest of a kind and none of that kind has a date; else at
         most three qualifying sections, best first, and how many candidates the gate refused. An
         ``uncued`` cue finds none when the nearest is not within its own stricter distance.
 
@@ -532,6 +571,11 @@ async def search_documents(
         if all(title.source_id != only_source for title in readable):
             return DocumentSearch(scope_found=False, hits=())
         sources = [only_source]
+    elif cue.newest:
+        newest = await newest_document(owner_entity_id, cue, levels=levels)
+        if newest.title is None:
+            return SourcedSearch(scope_found=newest.held, hits=(), undated=newest.held)
+        sources = [newest.title.source_id]
     elif title_step and cue.named:
         step = await _title_step(owner_entity_id, cue, levels)
         if not step.holding:

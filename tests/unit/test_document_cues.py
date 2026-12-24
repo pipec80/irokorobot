@@ -720,3 +720,44 @@ def test_the_framing_phrase_still_names_its_document_when_the_type_is_said_insid
     assert cue is not None
     assert cue.strength is CueStrength.STRONG
     assert "garantia" in cue.query
+
+
+# --- the newest one of a kind (Plan 0096 Task 5, ADR 0044 decision 4) ------------------------------
+
+
+@pytest.mark.parametrize(
+    "message, named, query",
+    [
+        ("¿Cuál fue mi último examen?", ("examen",), ""),
+        ("Oye, ¿cuándo fue mi último examen de sangre?", ("examen", "sangre"), ""),
+        ("¿Cuál es mi última receta, por favor?", ("receta",), ""),
+        ("¿Qué dice mi último examen sobre la glucosa?", ("examen",), "la glucosa"),
+        (
+            "¿Qué dice mi última carta del banco acerca de la cuota?",
+            ("carta", "banco"),
+            "la cuota",
+        ),
+    ],
+)
+def test_the_newest_of_a_kind_is_a_strong_cue(
+    message: str, named: tuple[str, ...], query: str
+) -> None:
+    cue = classify_document_cue(message)
+
+    assert cue is not None
+    assert (cue.strength, cue.newest) == (CueStrength.STRONG, True)
+    assert (cue.named, cue.query) == (named, query)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "¿Cuál fue mi último trabajo?",
+        "¿Qué es lo último que te dije?",
+        "¿Cuándo fue la última vez que llovió?",
+        "Mi último examen fue el lunes.",
+        "¿Cuál fue mi último examen que reprobé?",
+    ],
+)
+def test_the_last_of_anything_else_is_no_cue(message: str) -> None:
+    assert classify_document_cue(message) is None

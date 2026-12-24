@@ -242,6 +242,10 @@ DOCUMENT_LISTING_ONE: Final = "documento"
 DOCUMENT_LISTING_MANY: Final = "documentos"
 DOCUMENT_LISTING_MORE: Final = "y {more} más"
 DOCUMENT_LISTING_NONE: Final = "No tengo documentos tuyos para contarte."
+#: «¿Cuál fue mi último examen?» (Plan 0096, ADR 0044 decision 4): the newest by its document date
+#: («, del 3 de marzo de 2026»), and what is said when none of that kind has one.
+DOCUMENT_NEWEST: Final = "El más reciente es {title}{date}."
+DOCUMENT_NEWEST_UNDATED: Final = "Tengo documentos de ese tipo, pero ninguno dice su fecha."
 #: The doubtful reading (ADR 0043 decision 5), a sentence of its own after the answer.
 DOCUMENT_DOUBTFUL: Final = "Esa parte la leí con dificultad; revisa el original{page}."
 #: Spoken when the alta loaded no relative of the kind asked about (ADR 0028 decision 9).
