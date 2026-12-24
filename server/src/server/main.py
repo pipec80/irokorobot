@@ -5,6 +5,8 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
 import importlib.metadata
 import logging
+import signal
+import sys
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -332,6 +334,11 @@ def build_uvicorn_kwargs(runtime_settings: Settings) -> dict[str, object]:
 
 def main() -> None:
     """Entry point for the serve script."""
+    if sys.platform == "win32":
+        # Uvicorn stops in order and then raises the signal again. Ctrl+C's handler turns that
+        # into a KeyboardInterrupt, which `uvicorn.run` swallows; Ctrl+Break's default kills
+        # the process instead: exit code 3 after a clean stop.
+        signal.signal(signal.SIGBREAK, signal.default_int_handler)
     uvicorn.run(
         "server.main:app",
         **build_uvicorn_kwargs(settings),  # type: ignore[arg-type]  # dict[str, object] can't statically match uvicorn.run's heterogeneous **kwargs; build_uvicorn_kwargs itself is unit-tested directly
