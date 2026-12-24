@@ -9,11 +9,12 @@ name and text is an invented canary.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 import hashlib
 from io import BytesIO
 from itertools import count as counter
+import json
 import logging
 import os
 from pathlib import Path
@@ -28,7 +29,8 @@ import httpx
 import numpy as np
 from PIL import Image
 import pytest
-from server.idle_gate import IdleGate
+from server.idle_gate import IdleGate, InFlightMiddleware, heard_nothing
+from server.logging_setup import JsonLinesFormatter
 from server.memory import (
     document_gate,
     document_jobs,
@@ -50,6 +52,7 @@ if TYPE_CHECKING:
     from server.memory.document_gate import DocumentFileFormat, FormatRule
     from server.memory.document_range import UnitSink
     from server.memory.document_range_media import Transcribe
+    from server.request_context import Receive, Scope, Send
 
 pytestmark = [pytest.mark.integration, pytest.mark.process]
 
@@ -76,6 +79,8 @@ _CLOSED_FIELDS = frozenset(
         "reason",
         "error",
         "duration_ms",
+        "format",
+        "level",
     }
 )
 _serial = counter(1)
@@ -843,6 +848,78 @@ async def test_a_recording_logs_closed_fields_and_never_a_text_or_a_path(
         assert secret not in shown
 
 
+def _messages(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in _job_logs(caplog)]
+
+
+async def test_the_line_of_a_read_job_says_which_job_and_never_its_name(
+    world: _World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Plan 0095, F-3: number, format, lane, level and units on the console line."""
+    caplog.set_level(logging.DEBUG, logger="server.memory.document_queue")
+    _use(monkeypatch, _Fake(_pages(4)))
+    job_id = await _queue_job(world)
+
+    await _tick(world, _DAY, 2)
+
+    assert _messages(caplog) == [
+        f"Document queue: partial (job {job_id}, txt, light, normal, 3/4)",
+        f"Document queue: read (job {job_id}, txt, light, normal, 4/4)",
+    ]
+    assert _CANARY_NAME not in caplog.text
+
+
+async def test_the_line_of_a_job_with_no_units_yet_leaves_them_out(
+    world: _World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _use(monkeypatch, _Fake([], refuse=document_gate.TOO_SLOW))
+    job_id = await _queue_job(world)
+
+    await _tick(world, _DAY)
+
+    assert _messages(caplog) == [f"Document queue: refused (job {job_id}, txt, light, normal)"]
+
+
+async def test_the_line_says_the_owners_level_once_there_is_one(
+    world: _World, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="server.memory.document_queue")
+    await _queue_job(world)
+    [queued] = await document_jobs.live_jobs()
+    titled = replace(queued, level="sensitive", title="titulo canario")
+
+    document_queue._log_step(titled, document_queue._Step(document_queue._Outcome.STORED))
+
+    assert _messages(caplog) == [f"Document queue: stored (job {titled.id}, txt, light, sensitive)"]
+    assert "titulo canario" not in " ".join(repr(vars(record)) for record in _job_logs(caplog))
+
+
+def test_the_line_of_a_step_with_only_a_number_and_of_one_with_no_job(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="server.memory.document_queue")
+    outcome = document_queue._Outcome
+
+    document_queue._log_step(None, document_queue._Step(outcome.CLEANED, job_id=7))
+    document_queue._log_step(None, document_queue._Step(outcome.MEMORY_LOW))
+
+    assert _messages(caplog) == ["Document queue: cleaned (job 7)", "Document queue: memory_low"]
+
+
+async def test_a_failed_step_keeps_its_severity_and_the_jobs_level_in_the_log_file(
+    world: _World, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The file's ``level`` is the severity; the document's own level sits beside it."""
+    await _queue_job(world)
+    [job] = await document_jobs.live_jobs()
+
+    document_queue._log_step(job, document_queue._Step(document_queue._Outcome.ERROR))
+
+    [record] = _job_logs(caplog)
+    line = json.loads(JsonLinesFormatter().format(record))
+    assert (line["level"], line["extra_level"]) == ("WARNING", "normal")
+
+
 def test_the_queue_never_imports_the_speech_module() -> None:
     """ADR 0031 decision 11: the injected transcriber is the only door to the server's Whisper."""
     import ast  # noqa: PLC0415 - only this test reads source
@@ -882,6 +959,33 @@ async def test_a_request_mid_batch_kills_the_child_and_the_units_are_read_again_
     assert resumed.calls[0] == (2, _BATCH)  # read again from where it stopped
     assert await _state(job_id) == "read"
     assert [text for _index, text, _confidence in await _unit_texts(job_id)] == texts
+
+
+async def test_noise_mid_batch_interrupts_it_and_the_next_tick_goes_on_without_waiting(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Plan 0095, F-16: a request always comes first, but noise costs no quiet period."""
+
+    async def noise(scope: Scope, _receive: Receive, _send: Send) -> None:
+        await asyncio.sleep(0)  # long enough for the batch to see the request
+        heard_nothing(scope)
+
+    texts = _pages(9)
+    stalled = _use(monkeypatch, _Fake(texts, stall_after=2))
+    job_id = await _queue_job(world)
+    served = InFlightMiddleware(noise, gate=world.gate, clock=lambda: _DAY)
+
+    tick = asyncio.create_task(document_queue.run_tick(_DAY, world.transcribe, world.http_client))
+    await asyncio.wait_for(stalled.started.wait(), timeout=5)
+    await served({"type": "http", "path": "/transcribe"}, AsyncMock(), AsyncMock())
+    await asyncio.wait_for(tick, timeout=5)
+
+    assert stalled.saw_cancel
+    assert (await _row(job_id))[:3] == ("reading", "light", 2)
+    resumed = _use(monkeypatch, _Fake(texts))
+    await _tick(world, _DAY, 3)
+    assert resumed.calls[0] == (2, _BATCH)
+    assert await _state(job_id) == "read"
 
 
 async def test_a_job_killed_at_a_unit_and_resumed_after_a_restart_has_the_same_units(

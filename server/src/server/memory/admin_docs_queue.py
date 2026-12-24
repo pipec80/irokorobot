@@ -696,6 +696,10 @@ async def run_queue(
     except ValueError:
         write_text(_BAD_LABEL)
         return 1
+    one_job = not (request.every_job or request.rereads)
+    if request.action == "review" and one_job and request.job_id is None:
+        write_text(_NEEDS_JOB)  # before the PIN: a missing number costs no attempt
+        return 1
     if not await verify_pin():
         job_id = request.now_job if request.action == "queue" else request.job_id
         return await _refuse(request, job_id, now, write_text, NO_PIN, "pin")
@@ -717,7 +721,4 @@ async def _with_pin(
         return await _mark_now(request, write_text, now, confirm)
     if request.every_job or request.rereads:
         return await _review_batch(request, owner, write_text, now, confirm)
-    if request.job_id is None:
-        write_text(_NEEDS_JOB)
-        return 1
     return await _review_one(request, owner, read_text, write_text, now, confirm)

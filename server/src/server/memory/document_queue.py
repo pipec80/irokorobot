@@ -315,6 +315,20 @@ def sections_so_far(stored: DocumentFileFormat, units: Sequence[StagedUnit]) -> 
 # --- the log -------------------------------------------------------------------------------------
 
 
+def _job_label(job: DocumentJob | None, step: _Step, lane: Lane | None) -> str:
+    """« (job 7, pdf, light, normal, 10/87)»: what the console line says of a job, closed words only.
+
+    The level is the owner's, or the suggested one until the owner reviews the job. A step that
+    knows only the number says only it, and one with no job says nothing.
+    """
+    if job is None:
+        return "" if step.job_id is None else f" (job {step.job_id})"
+    parts = [f"job {job.id}", job.format, lane or job.lane, job.level or job.suggested_level]
+    if step.units_done is not None and step.units_total:
+        parts.append(f"{step.units_done}/{step.units_total}")
+    return f" ({', '.join(parts)})"
+
+
 def _log_step(job: DocumentJob | None, step: _Step, started: float | None = None) -> None:
     """Log one step with closed fields only (never a name, a path, a text or an error's message)."""
     lane = step.lane or (None if job is None else job.lane)
@@ -322,13 +336,16 @@ def _log_step(job: DocumentJob | None, step: _Step, started: float | None = None
     failed = step.outcome in _WARNINGS
     logger.log(
         logging.WARNING if failed else logging.INFO,
-        "Document queue: %s",
+        "Document queue: %s%s",
         step.outcome.value,
+        _job_label(job, step, lane),
         extra={
             "event": EVENT,
             "job_id": step.job_id if job is None else job.id,
             "state": None if step.state is None else step.state.value,
             "lane": None if lane is None else lane.value,
+            "format": None if job is None else job.format,
+            "level": None if job is None else job.level or job.suggested_level,
             "units_done": step.units_done,
             "units_total": step.units_total,
             "outcome": step.outcome.value,

@@ -57,6 +57,15 @@ def test_a_window_with_nothing_or_a_known_hallucination_is_empty(
     assert stt.recording_window_text(object(), b"wav") == ""  # type: ignore[arg-type]  # a fake model
 
 
+@pytest.mark.parametrize("heard, expected", [("¡" * 223, ""), ("... ♪", ""), ("5", "5")])
+def test_a_window_with_no_word_is_empty_and_a_number_is_kept(
+    monkeypatch: pytest.MonkeyPatch, heard: str, expected: str
+) -> None:
+    monkeypatch.setattr(stt, "run_whisper", _FakeWhisper(heard).run)
+
+    assert stt.recording_window_text(object(), b"wav") == expected  # type: ignore[arg-type]  # a fake model
+
+
 async def test_the_async_window_runs_on_the_bounded_executor_with_the_loaded_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

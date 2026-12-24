@@ -12,7 +12,7 @@ import time
 from typing import Annotated, Final
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 import httpx
 
@@ -83,6 +83,7 @@ from server.exceptions import (
     UploadTooLargeError,
     VisionError,
 )
+from server.idle_gate import heard_nothing
 from server.memory.candidate_dialogue import (
     OfferPreparer,
     PendingOffer,
@@ -1173,6 +1174,7 @@ async def _read_audio_upload(audio: UploadFile) -> bytes:
     responses=error_responses((413, "Audio or attached frame exceeds the upload size limit")),
 )
 async def transcribe(
+    request: Request,
     resources: ResourcesDep,
     owner_unlock_service: OwnerUnlockServiceDep,
     audio: Annotated[UploadFile, File(description="WAV 16kHz mono int16")],
@@ -1188,6 +1190,7 @@ async def transcribe(
     """Transcribe audio, generate a robot response, and synthesize speech.
 
     Args:
+        request: This request; one in which nobody was heard is marked on its scope.
         audio: WAV at 16kHz, mono, int16, within MAX_AUDIO_UPLOAD_BYTES.
         background_tasks: Queue for the candidate proposal of a successful voice turn.
         x_iroko_identity_token: Optional one-use owner unlock token. Absent,
@@ -1226,8 +1229,10 @@ async def transcribe(
 
     if not text_heard.strip():
         logger.warning("STT returned empty transcript — audio was silence or too short")
+        heard_nothing(request.scope)
         raise HTTPException(status_code=422, detail="No speech detected in audio")
     if unclear:
+        heard_nothing(request.scope)
         return await _classic_reply(
             unclear_speech_plan(expects_short_reply=False),
             text_heard=text_heard,
@@ -1326,6 +1331,7 @@ async def transcribe(
     },
 )
 async def transcribe_stream(
+    request: Request,
     resources: ResourcesDep,
     owner_unlock_service: OwnerUnlockServiceDep,
     audio: Annotated[UploadFile, File(description="WAV 16kHz mono int16")],
@@ -1345,6 +1351,7 @@ async def transcribe_stream(
     """Transcribe audio and stream the robot's reply sentence by sentence (R3).
 
     Args:
+        request: This request; one in which nobody was heard is marked on its scope.
         audio: WAV at 16kHz, mono, int16, within MAX_AUDIO_UPLOAD_BYTES.
         background_tasks: Queue for the candidate proposal of a successful voice turn.
         x_iroko_identity_token: Optional one-use owner unlock token — same
@@ -1389,8 +1396,10 @@ async def transcribe_stream(
 
     if not text_heard.strip():
         logger.warning("STT returned empty transcript — audio was silence or too short")
+        heard_nothing(request.scope)
         raise HTTPException(status_code=422, detail="No speech detected in audio")
     if unclear:
+        heard_nothing(request.scope)
         unclear_plan = unclear_speech_plan(expects_short_reply=short_reply)
         turn_log.log_decision("stream", unclear_plan, decide_ms=_elapsed_ms(decide_started))
         return _stream_plan(

@@ -1,7 +1,7 @@
 """Whisper prompt-echo guard (Plan 0056, Task 5; Plan 0055 decision D-4)."""
 
 import pytest
-from server.stt import is_prompt_echo
+from server.stt import is_prompt_echo, is_wordless
 
 from server import stt
 
@@ -233,3 +233,38 @@ def test_the_hallucination_guard_matches_whole_words_only(
     monkeypatch.setattr(stt.settings, "whisper_initial_prompt", _PROMPT)
 
     assert stt._transcribe_sync(b"\x00" * 64, None) == heard
+
+
+# A clip of house noise came back as 223 inverted exclamation marks and reached the model
+# (Plan 0093's hardware sitting, F-13).
+_NOISE = "¡" * 223
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("transcript", [_NOISE, "... ?", "♪♪", " _ "])
+def test_a_transcript_with_no_letter_and_no_digit_is_wordless(transcript: str) -> None:
+    assert is_wordless(transcript) is True
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("transcript", ["sí", "5", "¡Ay!", "", "   "])
+def test_a_short_answer_or_an_empty_transcript_is_not_wordless(transcript: str) -> None:
+    """An empty transcript has its own path; «sí» and «5» are answers."""
+    assert is_wordless(transcript) is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("unclear_under", [None, 0.0])
+def test_a_wordless_transcript_is_silence_even_when_whisper_doubts_it(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    unclear_under: float | None,
+) -> None:
+    monkeypatch.setattr(stt, "_get_model", lambda: _FakeModel(_NOISE))
+    monkeypatch.setattr(stt.settings, "whisper_unclear_logprob", unclear_under)
+
+    with caplog.at_level("WARNING", logger="server.stt"):
+        assert stt._transcribe_sync(b"\x00" * 64, None) == ""
+
+    assert "223" in caplog.text
+    assert "¡" not in caplog.text

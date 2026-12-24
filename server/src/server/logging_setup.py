@@ -71,7 +71,9 @@ class JsonLinesFormatter(logging.Formatter):
         Returns:
             One JSON object carrying a timezone-aware ISO 8601 ``ts``, the
             level, the logger name, the message, every structured extra passed
-            by the caller, and a formatted ``exc`` when an exception is logged.
+            by the caller, and a formatted ``exc`` when an exception is logged. An
+            extra named like one of the first four («level») is kept as
+            ``extra_level``: it never hides the record's own severity.
         """
         payload: dict[str, Any] = {
             "ts": datetime.fromtimestamp(record.created)
@@ -83,7 +85,7 @@ class JsonLinesFormatter(logging.Formatter):
         }
         payload.update(
             {
-                key: value
+                f"extra_{key}" if key in payload else key: value
                 for key, value in record.__dict__.items()
                 if key not in _RESERVED_RECORD_KEYS
             }
@@ -161,6 +163,8 @@ def configure_logging(settings: "Settings") -> None:
             # aiosqlite logs every statement with its parameters at DEBUG. A value the household
             # told the robot (a candidate, a fact) must never reach a log, whatever LOG_LEVEL is.
             "aiosqlite": {"level": "WARNING", "propagate": True},
+            # httpx prints one INFO line per request: hundreds of embeddings for one document.
+            "httpx": {"level": "WARNING", "propagate": True},
             # Console only and never the file: the opt-in transcript log (Plan 0052).
             # Without the opt-in it has no handler, so a record goes nowhere.
             CONVERSATION_LOGGER_NAME: {
