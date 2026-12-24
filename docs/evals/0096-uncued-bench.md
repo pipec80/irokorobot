@@ -43,6 +43,9 @@ Only a question that would be ordinary conversation pays it, and only with the s
 - The documents and questions are invented and few. A household with many more documents has more
   sections near any question, so more intruders are possible than here.
 - The questions were written, not transcribed: a word the speech-to-text mishears moves the distance.
+- **Repeated the same day**, after the final review made only the document of the nearest section able
+  to answer: the same limit and the same counts in both sets (wait p50 43 ms, p95 59 ms). No question,
+  document or limit was changed.
 - A first run was discarded: the bench had written its files with Windows line ends and the loader
   refused 11 of the 14. Its figures were not used, no question or document was changed after it, and
   the bench now stops when a document is refused.

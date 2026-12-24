@@ -6,6 +6,9 @@
   all option A, with decision 3 changed to option B after the measurement in *Context*, item 6).
   Implemented by [Plan 0078](../plans/completed/0078-cm5b-recall-what-the-owner-told.md); hardware
   acceptance in [docs/evals/0078-recall-acceptance.md](../evals/0078-recall-acceptance.md).
+- **Amended by:** [ADR 0044](0044-documents-inside-the-conversation.md) decision 5 (2026-12-24): decision 9,
+  a relative's name is still answered by the fixed fact first, now followed by what the owner told about
+  that person.
 - **Date:** 2026-11-03
 - **Builds on:** [ADR 0016](0016-face-and-voice-identity-fusion.md),
   [ADR 0019](0019-personal-memory-capabilities.md),

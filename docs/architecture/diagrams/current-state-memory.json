@@ -48,7 +48,7 @@
           "admin",
           "ollama"
         ],
-        "note": "Off by default: iroko-admin docs, the alta or the inbox loads them; a cue is answered by quoting the document and its page, no model."
+        "note": "Off by default: loaded by iroko-admin docs, the alta or the inbox; a cue, or a plain question by its own switch, is quoted, no model."
       }
     ]
   },

@@ -3,8 +3,9 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans (one implementer, one
 > review at the end). Steps use checkbox (`- [ ]`) syntax for tracking.
 
-> **Status:** **Ready** (approved by Pipec on 2026-12-24, with its merge once everything is green).
-> Executed on `feat/0096-inside-the-conversation`, one PR.
+> **Status:** **Implemented** 2026-12-24 (approved by Pipec that day, with its merge once everything is
+> green); its hardware checks (Task 8 Step 4) wait for the last sitting. Executed on
+> `feat/0096-inside-the-conversation`, one PR.
 
 **Goal:** A question answered by the owner's own documents is answered from them with no command, and
 a question about a relative is answered with what the owner told about that person.
@@ -211,13 +212,24 @@ client) -> str | None` in `memory/person_context.py`; `PERSON_PENDING = "Tienes 
 
 ### Task 8: Gate and close
 
-- [ ] **Step 1:** One review of the whole branch; fix what is Critical or Important.
+- [x] **Step 1:** One review of the whole branch; fix what is Critical or Important.
 - [ ] **Step 2:** `just gate`, alone. Expected: green.
 - [ ] **Step 3:** ADR 0044 and its index, notes in ADR 0034 and 0028, `current-state.md`, the board, the
   roadmap row, this plan's status. Push, PR, squash on green CI.
 - [ ] **Step 4:** Its hardware checks join the last sitting: a question with no cue answered from a
   document; five ordinary questions that stay conversation; the last exam and one of its values with
   its range; one relative with context; the added wait, said by the owner.
+
+## Deviations made in execution
+
+- Task 4: «¿qué me recetaron para…?» searches with the whole question, which finds the prescription where
+  the short query did not; a weak cue that names no document yields to the household and secret rules.
+- Task 6: `H` before a range («H < 150», «H 13 - 17») may be the men's range, so that line is quoted as
+  written; so is a range that reads as a date. The table above keeps the plan's first row.
+- Task 7: `person_context` takes the relative's word, not the question, and reads the pending topics
+  through a new `upcoming_topics`; the name counts only with its capital and with no other name joined.
+- Final review: only the document of the nearest section answers a question with no cue, and «examen» is a
+  type for the closed cues only.
 
 ## Rollback boundary
 
