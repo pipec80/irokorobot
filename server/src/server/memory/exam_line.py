@@ -38,8 +38,11 @@ _LIMITS: Final = (
 # A space or «:» stands before the value: «Glucosa105» would be split into «Glucosa10» and «5».
 _ROW: Final = re.compile(
     rf"(?P<name>[^\W\d_][\w-]*(?: \(?[^\W\d_][\w-]*\)?)*)(?: ?: ?| )(?P<value>{_NUMBER}) ?(?P<unit>{_UNIT})"
-    rf"(?: {_MARK})?(?: [(\[]?{_LIMITS}(?: ?(?P<unit_again>{_UNIT}))?[)\]]?)?(?: {_MARK})?\.?"
+    rf"(?: (?P<mark>{_MARK}))?(?: [(\[]?{_LIMITS}(?: ?(?P<unit_again>{_UNIT}))?[)\]]?)?(?: {_MARK})?\.?"
 )
+_DAY_OR_MONTH: Final = re.compile(r"0\d")
+_YEAR: Final = re.compile(r"(?:19|20)\d\d")
+_MONTHS: Final = 12
 # A name with one of these is a sentence («No superar 200 mg/dL», «su glucosa es 95 mg/dL») or
 # would judge the value («Colesterol alto 240 mg/dL»).
 _NOT_IN_A_NAME: Final = frozenset(
@@ -106,6 +109,13 @@ def _is_a_name(name: str) -> bool:
     )
 
 
+def _is_a_date(low: str, high: str) -> bool:
+    """Whether «low - high» reads as a day and month or a month and year, not as two limits."""
+    return bool(_DAY_OR_MONTH.match(low) or _DAY_OR_MONTH.match(high)) or (
+        low.isdigit() and 1 <= int(low) <= _MONTHS and _YEAR.fullmatch(high) is not None
+    )
+
+
 def _amount(number: str) -> float:
     return float(number.replace(",", "."))
 
@@ -144,13 +154,17 @@ def parse_result(line: str) -> ExamResult | None:
     Returns:
         The result (no limit when the line prints no range), or ``None`` when the line is
         anything but one result: no unit of a laboratory, a second value, a range in another
-        unit, or two numbers that do not grow («12-03» is a date).
+        unit, a date («12-03», «03-12», «12-2025») or a range that may be only the men's («H 13 - 17»).
     """
     row = _ROW.fullmatch(" ".join(line.split()))
     if row is None or not _is_a_name(row["name"]):
         return None
     if (again := row["unit_again"]) and again.lower() != row["unit"].lower():
         return None
-    if row["low"] and _amount(row["low"]) >= _amount(row["high"]):
+    limits = [row[key] for key in _FIELDS[3:] if row[key]]
+    # «H 13 - 17» is the men's range or a mark, and nobody can tell which.
+    if limits and (row["mark"] or "").strip("()") == "H":
+        return None
+    if row["low"] and (_is_a_date(*limits) or _amount(row["low"]) >= _amount(row["high"])):
         return None
     return ExamResult(**{key: row[key] for key in _FIELDS})

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import logging
+import re
 from typing import TYPE_CHECKING, Final
 
 from server.cognition.recall_cues import CueStrength, RecallCue, content_words, same_relative
@@ -37,6 +38,11 @@ __all__ = ["person_context"]
 
 # What the search and the wording are asked, since «¿cómo se llama mi hija?» is already answered.
 _ABOUT: Final = "¿Qué te conté de {about}?"
+_WORD: Final = re.compile(r"\w+")
+_JOINTS: Final = (" ", "-")
+_PAIR: Final = 2
+# What stands before the first word of a sentence, or of the whole text.
+_OPENS: Final = re.compile(r"(?:^|[.!?…:])[\s¿¡«\"(]*$")
 _NOTHING: Final = RecallSearch(hits=(), best_distance=None, lexical_only=False)
 
 
@@ -81,11 +87,55 @@ class _About:
         self.longer = tuple(name for name in others if own in name)
 
     def named_in(self, text: str) -> bool:
-        """Whether *text* names the person as whole words, any longer name of another aside."""
-        folded = _folded(text)
-        for name in self.longer:
-            folded = folded.replace(name, "  ")
-        return _folded(self.name) in folded
+        """Whether *text* names the person, read as it is written.
+
+        The name counts with its capital («la luna llena» is not Luna) and with no other name
+        joined to it: «Ana María», «Ana-María» and «con María Ana» are other people, and so is a
+        longer registered name. A word that only opens the sentence («Hoy Ana cantó») is no name.
+        """
+        words = [(m, normalize_spanish(m[0])) for m in _WORD.finditer(text)]
+        folded = [word for _, word in words]
+        others = {
+            index for name in self.longer for at in _places(folded, name.split()) for index in at
+        }
+        return any(
+            not others & set(at)
+            and _is_capital(words[at[0]][0])
+            and not _joined(text, words[at[-1]][0], words[at[-1] + 1 : at[-1] + 2])
+            and not _named_before(text, [match for match, _ in words[: at[0] + 1]])
+            for at in _places(folded, normalize_spanish(self.name).split())
+        )
+
+
+def _places(words: list[str], name: list[str]) -> list[range]:
+    """Where *name* stands in *words*, as the positions of its words."""
+    size = len(name)
+    return [
+        range(at, at + size)
+        for at in range(len(words) - size + 1)
+        if size and words[at : at + size] == name
+    ]
+
+
+def _is_capital(word: re.Match[str]) -> bool:
+    return word[0][0].isupper()
+
+
+def _joined(text: str, word: re.Match[str], after: list[tuple[re.Match[str], str]]) -> bool:
+    """Whether another capitalised word follows *word* with only a space or a hyphen between."""
+    return any(
+        _is_capital(other) and text[word.end() : other.start()] in _JOINTS for other, _ in after
+    )
+
+
+def _named_before(text: str, words: list[re.Match[str]]) -> bool:
+    """Whether a capitalised word stands right before the last of *words* and opens no sentence."""
+    if len(words) < _PAIR:
+        return False
+    before, word = words[-_PAIR:]
+    if not _is_capital(before) or text[before.end() : word.start()] not in _JOINTS:
+        return False
+    return not _OPENS.search(text[: before.start()])
 
 
 def _cue(about: str, words: str) -> RecallCue:

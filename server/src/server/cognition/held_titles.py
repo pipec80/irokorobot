@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Final
 
 from server.cognition.definition_cues import defined_term
 from server.cognition.document_cues import DOCUMENT_TYPES, DocumentCue
+from server.cognition.document_types import EXAM_TYPE
 from server.cognition.recall_cues import CueStrength, content_words, specific_words
 from server.memory.retrieval import covers
 from server.text_keys import normalize_spanish
@@ -19,19 +20,22 @@ if TYPE_CHECKING:
 
 __all__ = ["held_title_cue"]
 
+# «Examen» is a type only for the closed cues: «¿cómo estudio para el examen de química?» asks for no
+# document, and «sangre» alone does not name «Examen de sangre» (Plan 0096 review).
+_TYPES: Final = frozenset(DOCUMENT_TYPES) - {EXAM_TYPE}
 # The verbs that say a question is about a document's content (folded).
 _DOCUMENT_VERBS: Final = frozenset(
     {"dice", "decia", "trae", "trata", "contiene", "aparece", "sale", "pone"}
     | {"dicen", "decian", "traen", "tratan", "contienen", "aparecen", "salen", "ponen"}
 )
 # What frames a question and is no part of what it looks for (folded; the stop words are gone).
-_FRAMING: Final = frozenset(DOCUMENT_TYPES) | _DOCUMENT_VERBS | {"acerca", "favor", "dime"}
+_FRAMING: Final = _TYPES | _DOCUMENT_VERBS | {"acerca", "favor", "dime"}
 
 
 def _distinct_words(title: str) -> tuple[str, ...]:
     """The content words of *title* without the type words (all of them if only types remain)."""
     words = content_words(normalize_spanish(title))
-    return tuple(word for word in words if word not in DOCUMENT_TYPES) or words
+    return tuple(word for word in words if word not in _TYPES) or words
 
 
 def _matches(title: str, question: str, asked: frozenset[str]) -> int:
@@ -41,7 +45,7 @@ def _matches(title: str, question: str, asked: frozenset[str]) -> int:
         return 0
     # The title's own type word is no sign of a document: «¿qué receta me recomiendas?» converses
     # with a file titled «Receta», as «¿cómo va el taller?» with one titled «taller».
-    signs = _DOCUMENT_VERBS | (frozenset(DOCUMENT_TYPES) - frozenset(distinct))
+    signs = _DOCUMENT_VERBS | (_TYPES - frozenset(distinct))
     if len(distinct) == 1 and not asked & signs:
         return 0
     return len(distinct)

@@ -106,12 +106,12 @@ async def _audits() -> int:
 async def test_one_memory_that_names_the_person_is_told(owner: int) -> None:
     record = await _record(owner)
     await _unit(owner, record, "Zafira empezó a tomar clases de piano.")
-    await _unit(owner, record, "A zafira le gusta el helado.", at=_LAST_WEEK)
+    await _unit(owner, record, "A Zafira le gusta el helado.", at=_LAST_WEEK)
     before = await _audits()
 
     text = await _context(owner)
 
-    assert text in ("Zafira empezó a tomar clases de piano.", "A zafira le gusta el helado.")
+    assert text in ("Zafira empezó a tomar clases de piano.", "A Zafira le gusta el helado.")
     assert await _audits() == before + 1
 
 
@@ -128,6 +128,35 @@ async def test_a_memory_of_another_person_is_never_told(owner: int, heard: str) 
     await _unit(owner, await _record(owner), heard)
 
     assert await _context(owner) is None
+
+
+@pytest.mark.parametrize(
+    "name, heard",
+    [
+        ("Luna", "Anoche vimos la luna llena desde el patio."),
+        ("Rosa", "Pinté la pieza de color rosa."),
+        ("Ana", "Ana María, mi jefa, me cambió el turno."),  # nobody registered her
+        ("Ana", "Mi jefa es Ana-María."),
+        ("Ana", "Hoy hablé con María Ana en la feria."),
+    ],
+)
+async def test_a_common_word_or_a_longer_name_is_not_the_person(
+    owner: int, name: str, heard: str
+) -> None:
+    """The name counts as it is written: with its capital, and no other name beside it."""
+    await _unit(owner, await _record(owner), heard)
+    await _topic(owner, heard.rstrip(".")[:40])
+
+    assert await _context(owner, name, None) is None
+
+
+@pytest.mark.parametrize(
+    "heard", ["Hoy Ana cantó. María no vino.", "Fui con Ana, Topacio y mi tía.", "Vi a ANA."]
+)
+async def test_the_name_beside_a_mark_or_opening_word_is_the_person(owner: int, heard: str) -> None:
+    await _unit(owner, await _record(owner), heard)
+
+    assert await _context(owner, "Ana", None) == heard
 
 
 async def test_a_longer_name_that_holds_this_one_is_another_person(owner: int) -> None:

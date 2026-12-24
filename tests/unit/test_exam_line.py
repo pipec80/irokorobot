@@ -23,7 +23,7 @@ _READ = [
         "Colesterol total: 210 mg/dL; el examen indica hasta 200",
     ),
     (
-        "Triglicéridos 150 mg/dL H < 150",
+        "Triglicéridos 150 mg/dL * < 150",
         "Triglicéridos: 150 mg/dL; el examen indica menos de 150",
     ),
     (
@@ -34,6 +34,9 @@ _READ = [
     ("Creatinina 0,87 mg/dL", "Creatinina: 0,87 mg/dL"),
     ("Creatinina:0,87 mg/dL", "Creatinina: 0,87 mg/dL"),
     ("Insulina 8 µU/mL", "Insulina: 8 µU/mL"),
+    ("Glucosa 105 mg/dL H", "Glucosa: 105 mg/dL"),
+    ("Glucosa 105 mg/dL 70-99 H", "Glucosa: 105 mg/dL; el examen indica de 70 a 99"),
+    ("Creatinina 0,87 mg/dL 0,5 - 1,2", "Creatinina: 0,87 mg/dL; el examen indica de 0,5 a 1,2"),
     ("Glucosa 105 mg/dL 70-99 Alto", "Glucosa: 105 mg/dL; el examen indica de 70 a 99"),
     ("Glucosa 105 mg/dL 70 - 99 mg/dL", "Glucosa: 105 mg/dL; el examen indica de 70 a 99"),
     (
@@ -50,6 +53,11 @@ _AS_WRITTEN = [
     "Glucosa 92 mg/dL 70 - 99 g/L",  # the range is in another unit
     "Glucosa 92 mg/dL 12-03",  # a day and a month, not a range
     "Glucosa 92 mg/dL 12-03-2026",
+    "Glucosa 92 mg/dL 03-12",  # a date whose numbers grow
+    "Glucosa 92 mg/dL 3-08",
+    "Glucosa 92 mg/dL 12-2025",
+    "Hemoglobina 13,5 g/dL H 13 - 17",  # the men's range, or a mark: nobody can tell
+    "Colesterol HDL 45 mg/dL (H) > 40",
     "Tomar 2 cada 8 horas",
     "Calle Canaria 123",
     "Total $12.345",
@@ -78,7 +86,7 @@ def test_any_other_line_is_no_result(line: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "mark", ["", "*", "**", "H", "L", "(H)", "A", "B", "Alto", "BAJO", "normal", "↑"]
+    "mark", ["", "*", "**", "HH", "L", "(HH)", "A", "B", "Alto", "BAJO", "normal", "↑"]
 )
 @pytest.mark.parametrize(
     "limits", ["", "70 - 99", "(70,5 \u2013 99,5)", "hasta 200", "< 150", "> 40"]

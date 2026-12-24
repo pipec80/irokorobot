@@ -1523,3 +1523,52 @@ async def test_an_uncued_question_with_no_known_distance_finds_nothing(owner: in
     await _document(owner, "Manual zzcanaryzz", [("El filtro de pelusas se limpia.", None)])
 
     assert (await _uncued(owner, up=False)).hits == ()
+
+
+@pytest.mark.parametrize(
+    "message, near, far",
+    [
+        (
+            "¿Cómo se limpia el filtro de la piscina?",
+            "Una guía de otra cosa.",
+            "El arrendatario limpia el filtro del aire cada mes.",
+        ),
+        (
+            "¿Qué es la hipertensión?",
+            "La presión alta se controla.",
+            "La hipertensión es un dragón que duerme.",
+        ),
+    ],
+    ids=["by-its-words", "by-its-definition"],
+)
+async def test_an_uncued_question_is_never_answered_from_a_document_over_the_limit(
+    owner: int, message: str, near: str, far: str
+) -> None:
+    """A document near enough opens the answer to itself, never to another one (final review)."""
+    await _document(owner, "Guía zzcanaryzz", [(near, 0.20)])
+    await _document(owner, "Cuento zzcanaryzz", [(far, 0.55)])
+    cue = uncued_cue(message)
+    assert cue is not None
+
+    async with _client(True) as http:
+        search = await search_documents(owner, cue, levels=_NORMAL, client=http, now=_NOW)
+
+    assert {hit.section.title for hit in search.hits} <= {"Guía zzcanaryzz"}
+
+
+async def test_an_exam_is_named_by_its_type_and_found_without_it(owner: int) -> None:
+    """«Examen» tells two titles apart when one holds it; else the other words are the name."""
+    cue = classify_document_cue("¿Qué dice mi examen de sangre sobre la glucosa?")
+    assert cue is not None
+    other = await _document(owner, "Donación de sangre", [("La glucosa se mide antes.", 0.1)])
+
+    async def found() -> set[int]:
+        async with _client(True) as http:
+            search = await search_documents(
+                owner, cue, levels=_NORMAL, client=http, now=_NOW, gate=_GATE
+            )
+        return {hit.section.id for hit in search.hits}
+
+    assert await found() == set(other)
+    exam = await _document(owner, "Examen de sangre", [("Glucosa 92 mg/dL 70 - 99", 0.1)])
+    assert await found() == set(exam)

@@ -17,7 +17,7 @@ content word is enough.
 A recording's section, cut to a sentence or two, is judged by these word rules with what was said
 around it, but it borrows the question's codes and names only when no candidate of its source says
 them all itself. A question that asks for no document (``cue.uncued``, ADR 0044) must also have its
-nearest section within a stricter distance, or it finds nothing. Nothing here logs a text.
+nearest section within a stricter distance, and only that document answers. Nothing here logs a text.
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ from server.cognition.document_cues import (
     FRAMING_WORDS,
     number_tokens,
 )
+from server.cognition.document_types import EXAM_TYPE
 from server.cognition.recall_cues import content_words
 from server.llm_transport import ollama_embed
 from server.memory.document_answer import holds_a_definition
@@ -305,6 +306,15 @@ def _title_words(cue: DocumentCue) -> frozenset[str]:
     return (named - frozenset(DOCUMENT_TYPES)) or named
 
 
+def _holding(titles: Sequence[ReadableTitle], cue: DocumentCue) -> list[ReadableTitle]:
+    """The titles that hold the named words. «Examen» is asked for first, for it tells «Examen de
+    sangre» from «Donación de sangre»; with no title holding it, the other words are the name."""
+    named = _title_words(cue)
+    asked = [named | {EXAM_TYPE}, named] if EXAM_TYPE in cue.named else [named]
+    found = ([title for title in titles if covers(title.title, words)] for words in asked)
+    return next((holding for holding in found if holding), [])
+
+
 @dataclass(frozen=True)
 class _Titles:
     """The readable titles that hold the named words, and those the number or date picks."""
@@ -325,12 +335,7 @@ def _picks(title: ReadableTitle, cue: DocumentCue) -> bool:
 async def _title_step(owner: int, cue: DocumentCue, levels: frozenset[DocumentLevel]) -> _Titles:
     """The readable sources whose title holds the named words (the type's aside), then the ones
     the number or the date the question said picks (Plan 0093 D-25; the one step of both reads)."""
-    named = _title_words(cue)
-    holding = [
-        title
-        for title in await readable_titles(owner_entity_id=owner, levels=levels)
-        if covers(title.title, named)
-    ]
+    holding = _holding(await readable_titles(owner_entity_id=owner, levels=levels), cue)
     return _Titles(holding, [title for title in holding if _picks(title, cue)])
 
 
@@ -520,11 +525,17 @@ def _one_source(scope: Sequence[int] | None, answered: Sequence[int]) -> int | N
     return scope[0] if not answered and scope is not None and len(scope) == 1 else None
 
 
-def _near_enough(kept: Sequence[tuple[DocumentSection, float | None]]) -> bool:
-    """Whether the nearest of *kept* answers a question that asked for no document: a known
-    distance within ``DOCUMENT_UNCUED_MAX_DISTANCE`` (ADR 0044 decision 1)."""
-    known = [distance for _, distance in kept if distance is not None]
-    return bool(known) and min(known) <= settings.document_uncued_max_distance
+def _of_the_nearest(
+    qualified: list[tuple[DocumentSection, float | None]],
+) -> list[tuple[DocumentSection, float | None]]:
+    """What may answer a question that asked for no document: the sections of the document with the
+    nearest one, when its known distance is within ``DOCUMENT_UNCUED_MAX_DISTANCE`` (ADR 0044
+    decision 1). Another document, first by its words or its definition, never answers for it."""
+    known = [(distance, s.source_id) for s, distance in qualified if distance is not None]
+    distance, source = min(known, default=(None, None))
+    if distance is None or distance > settings.document_uncued_max_distance:
+        return []
+    return [pair for pair in qualified if pair[0].source_id == source]
 
 
 async def search_documents(
@@ -558,7 +569,7 @@ async def search_documents(
         ``scope_found=False`` when the cue names a document none of the titles holds; ``undated``
         when it asks for the newest of a kind and none of that kind has a date; else at
         most three qualifying sections, best first, and how many candidates the gate refused. An
-        ``uncued`` cue finds none when the nearest is not within its own stricter distance.
+        ``uncued`` cue finds only the document of the nearest section, within a stricter distance.
 
     Raises:
         aiosqlite.Error: If the database fails; the caller answers that it does not find it.
@@ -605,14 +616,16 @@ async def search_documents(
     qualified, rejected = await _gated(
         cue, lexical, side, scope, production_document_gate() if gate is None else gate
     )
+    if cue.uncued:
+        candidates = len(qualified)
+        qualified = _of_the_nearest(qualified)
+        rejected += candidates - len(qualified)
     kept = capped(
         _definitions_first(cue.term, qualified),
         key=_page_key,
         total=DOCUMENT_MAX_RESULTS,
         per_key=DOCUMENT_MAX_HITS_PER_PAGE,
     )
-    if cue.uncued and not _near_enough(kept):
-        kept, rejected = [], rejected + len(kept)
     return SourcedSearch(
         scope_found=True,
         hits=tuple(DocumentHit(section=section, distance=distance) for section, distance in kept),

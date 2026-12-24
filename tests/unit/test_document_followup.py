@@ -457,3 +457,15 @@ def test_a_title_of_one_type_word_still_answers_with_a_document_verb() -> None:
     cue = held_title_cue("¿Qué dice la receta sobre la sal?", ["Receta"])
     assert cue is not None
     assert cue.query == "sal"
+
+
+@pytest.mark.parametrize(
+    "message, title",
+    [
+        ("¿Por qué me sale sangre de la nariz?", "Examen de sangre"),
+        ("¿Cómo estudio para el examen de química?", "Guía de química"),
+    ],
+)
+def test_the_word_examen_makes_no_ordinary_question_a_held_title(message: str, title: str) -> None:
+    """A cue type of Plan 0096, but never a sign here: these conversed before it (final review)."""
+    assert held_title_cue(message, (title,)) is None
