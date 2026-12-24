@@ -146,7 +146,8 @@ def normalize_peak(samples: np.ndarray, target_dbfs: float) -> np.ndarray:
     if peak == 0.0:
         return samples
     gain = 10 ** (target_dbfs / 20) / peak
-    return (samples * gain).astype(np.float32)
+    normalized: np.ndarray = (samples * gain).astype(np.float32)
+    return normalized
 
 
 def _wav_floats(audio: bytes) -> np.ndarray:

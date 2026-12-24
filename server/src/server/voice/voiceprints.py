@@ -60,7 +60,8 @@ def _l2_normalized(vector: np.ndarray) -> np.ndarray:
     norm = float(np.linalg.norm(vector))
     if norm == 0.0:
         raise BrainMemoryError("Refusing to store or compare an all-zero voiceprint")
-    return (vector / norm).astype(np.float32)
+    unit: np.ndarray = (vector / norm).astype(np.float32)
+    return unit
 
 
 async def enroll_voiceprint(
