@@ -3063,7 +3063,7 @@ requires-dist = [
     { name = "python-docx", specifier = ">=1.2.0,<2.0.0" },
     { name = "python-multipart", specifier = ">=0.0.20,<1.0.0" },
     { name = "pyyaml", specifier = ">=6.0.3,<7.0.0" },
-    { name = "rapidocr", specifier = ">=3.10.0,<4.0.0" },
+    { name = "rapidocr", specifier = "==3.10.0" },
     { name = "soxr", specifier = ">=1.1.0,<2.0.0" },
     { name = "speechbrain", specifier = "==1.1.2" },
     { name = "sqlite-vec", specifier = "==0.1.9" },

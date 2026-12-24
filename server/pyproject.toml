@@ -29,7 +29,9 @@ dependencies = [
     "torchaudio>=2.11.0,<3.0.0",
     "pillow>=13.0.0,<14.0.0",
     "pypdf>=7.1.1,<8.0.0",
-    "rapidocr>=3.10.0,<4.0.0",
+    # Held: 3.10.1 misreads a blurred page (CER 0.00 to 0.09) and trusts it more than a sharp one.
+    # Raise it only when tests/slow/test_ocr_bench.py and test_ocr_reading.py pass; CI skips them.
+    "rapidocr==3.10.0",
     "python-docx>=1.2.0,<2.0.0",
     "openpyxl>=3.1.5,<4.0.0",
     "pypdfium2>=5.15.2,<6.0.0",
