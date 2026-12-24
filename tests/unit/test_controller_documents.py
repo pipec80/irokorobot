@@ -458,6 +458,38 @@ async def test_an_unfound_prescription_is_never_left_to_the_model() -> None:
     legacy.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    "message, need",
+    [
+        ("¿Tengo algo sobre el cumpleaños de mi hija?", InformationNeed.PROTECTED_HOUSEHOLD),
+        ("¿Qué me recetaron para el cumpleaños de mi hija?", InformationNeed.PROTECTED_HOUSEHOLD),
+        ("¿Tengo algo sobre cuál es mi contraseña del wifi?", InformationNeed.SECRET_VALUE),
+    ],
+)
+async def test_a_weak_cue_over_every_document_yields_to_the_protected_rules(
+    message: str, need: InformationNeed
+) -> None:
+    """The commit security review of Plan 0096 Task 4: such a cue names no document, so it must
+    not take a protected question away from its rule and leave a stranger with the model."""
+    legacy = _legacy()
+    answerer = _reply(text=None, denied=True)
+
+    async def observe(_event: object) -> ActivePersonContext:
+        return _actor(None, HouseholdRole.UNKNOWN)
+
+    plan = await CognitiveController(
+        today=lambda: date(2026, 11, 4),
+        legacy_turn=legacy,
+        observed_person_resolver=observe,
+        document_answerer=answerer,
+        secret_guard=True,
+    ).handle(_event(message))
+
+    assert plan.need is need
+    legacy.assert_not_awaited()
+    answerer.assert_not_awaited()
+
+
 # --- a question with no cue (Plan 0096 Task 2, ADR 0044 decisions 1 and 2) -------------------------
 
 _UNCUED = "¿Para qué sirve el losartán?"

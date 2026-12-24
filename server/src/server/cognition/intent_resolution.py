@@ -457,9 +457,17 @@ def _reading_rule(utterance: _Utterance) -> IntentResolution | None:
 
 
 def _document_rule(utterance: _Utterance) -> IntentResolution | None:
-    """Recognize a document question (Plan 0088 D-11, ADR 0034 decision 3)."""
-    cue = classify_document_cue(utterance.message)
+    """Recognize a document question (Plan 0088 D-11, ADR 0034 decision 3).
+
+    A weak cue that names no document («¿tengo algo sobre …?», Plan 0096) yields to the protected
+    household and secret rules, as a weak recall cue does: neither may be left to conversation.
+    """
+    message = utterance.message
+    cue = classify_document_cue(message)
     if cue is None:
+        return None
+    unnamed = cue.strength is CueStrength.WEAK and not (cue.named or cue.followup)
+    if unnamed and (requests_household_data(message) or secret_kind(message) is not None):
         return None
     return _resolution(InformationNeed.DOCUMENT, IntentMatch.EXACT, f"document.{cue.strength}.v1")
 
