@@ -42,6 +42,11 @@ settings. Off leaves today's behaviour, byte for byte.
 The limit is chosen on one set of invented questions and accepted on another it never saw: at most 1
 intruder in 60 ordinary questions. If no limit reaches that, the switch stays off and Pipec decides.
 
+> **In use (Pipec, 2026-12-24): the switch stays off and the cue is the way to ask a document.** On the
+> robot a definition the manual holds was missed 3 of 3 times with no cue and answered 3 of 3 with it
+> ([record](../evals/0096-inside-the-conversation-acceptance.md)). The code stays, to be improved later; the
+> other decisions do not depend on the switch.
+
 ### 2. It says where it comes from, and is silent when it finds nothing
 
 Found: the quotation of ADR 0043 decision 5, with the document's name and page, and no model. A
@@ -94,3 +99,8 @@ and ADR 0041's fixed phrase stays.
 
 Learning from documents (stories, school books): after the finish line. Several people in one answer
 («¿cómo se llaman mis hijos?») keep the fixed fact alone.
+
+**A specialist profile (Pipec's direction, 2026-12-24).** The owner's memory and documents are asked
+first, and only then the model or another source. A companion of a veterinarian would be loaded with
+the books of the trade and would look there with no cue. It needs its own plan and a measurement with
+many books: today's figures come from 19 documents. Any source on the internet needs its own ADR.
