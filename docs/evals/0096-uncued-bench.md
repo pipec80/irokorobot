@@ -9,6 +9,9 @@
 
 ## Result
 
+> **Later the same day:** on the robot this did not hold for definition questions, which this bench
+> barely has, and Pipec keeps the switch off ([record](0096-inside-the-conversation-acceptance.md)).
+
 **Accepted.** `DOCUMENT_UNCUED_MAX_DISTANCE=0.281`. The switch `DOCUMENT_UNCUED_ENABLED` may be
 recommended on; it stays off by default until Pipec turns it on.
 

@@ -4,7 +4,9 @@
 > review at the end). Steps use checkbox (`- [ ]`) syntax for tracking.
 
 > **Status:** **Implemented** 2026-12-24 (approved by Pipec that day, with its merge once everything is
-> green); its hardware checks (Task 8 Step 4) wait for the last sitting. Executed on
+> green); its hardware checks (Task 8 Step 4) ran in part that day ([record](../../evals/0096-inside-the-conversation-acceptance.md)):
+> the question with no cue failed and Pipec keeps the cue, with the switch off; the exam and the
+> relative are left. Executed on
 > `feat/0096-inside-the-conversation`, one PR.
 
 **Goal:** A question answered by the owner's own documents is answered from them with no command, and
