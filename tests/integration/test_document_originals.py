@@ -1841,7 +1841,7 @@ async def test_the_store_logs_and_audits_closed_fields_and_never_a_title_a_name_
     standard = set(vars(logging.makeLogRecord({}))) | {"message", "asctime", "request_id"}
     closed = {
         "event", "job_id", "state", "lane", "units_done", "units_total", "outcome", "reason",
-        "error", "duration_ms", "from_state", "to_state",
+        "error", "duration_ms", "format", "level", "from_state", "to_state",
     }  # fmt: skip
     assert ours
     for record in ours:
