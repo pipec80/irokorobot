@@ -1499,6 +1499,14 @@ async def test_the_rereads_batch_leaves_out_the_second_reread_of_one_source(owne
     assert f"Fuera del lote [{second}]: ya hay otra relectura de ese documento esperando" in shown
 
 
+async def test_a_bad_actor_label_is_refused_before_the_missing_number(owner: int) -> None:
+    code, lines = await _run(AdminRequest(command="docs", action="review", actor_label="a" * 81))
+
+    assert code == 1
+    assert "La etiqueta de quien administra" in _shown(lines)
+    assert "review necesita el número" not in _shown(lines)
+
+
 async def test_a_bad_actor_label_is_refused_before_the_pin_is_asked(owner: int) -> None:
     lines: list[str] = []
     secrets = _Script("x", "x", "x")

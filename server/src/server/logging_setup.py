@@ -71,7 +71,9 @@ class JsonLinesFormatter(logging.Formatter):
         Returns:
             One JSON object carrying a timezone-aware ISO 8601 ``ts``, the
             level, the logger name, the message, every structured extra passed
-            by the caller, and a formatted ``exc`` when an exception is logged.
+            by the caller, and a formatted ``exc`` when an exception is logged. An
+            extra named like one of the first four («level») is kept as
+            ``extra_level``: it never hides the record's own severity.
         """
         payload: dict[str, Any] = {
             "ts": datetime.fromtimestamp(record.created)
@@ -83,7 +85,7 @@ class JsonLinesFormatter(logging.Formatter):
         }
         payload.update(
             {
-                key: value
+                f"extra_{key}" if key in payload else key: value
                 for key, value in record.__dict__.items()
                 if key not in _RESERVED_RECORD_KEYS
             }

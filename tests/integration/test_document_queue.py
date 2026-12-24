@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 import hashlib
 from io import BytesIO
 from itertools import count as counter
+import json
 import logging
 import os
 from pathlib import Path
@@ -29,6 +30,7 @@ import numpy as np
 from PIL import Image
 import pytest
 from server.idle_gate import IdleGate, InFlightMiddleware, heard_nothing
+from server.logging_setup import JsonLinesFormatter
 from server.memory import (
     document_gate,
     document_jobs,
@@ -902,6 +904,20 @@ def test_the_line_of_a_step_with_only_a_number_and_of_one_with_no_job(
     document_queue._log_step(None, document_queue._Step(outcome.MEMORY_LOW))
 
     assert _messages(caplog) == ["Document queue: cleaned (job 7)", "Document queue: memory_low"]
+
+
+async def test_a_failed_step_keeps_its_severity_and_the_jobs_level_in_the_log_file(
+    world: _World, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The file's ``level`` is the severity; the document's own level sits beside it."""
+    await _queue_job(world)
+    [job] = await document_jobs.live_jobs()
+
+    document_queue._log_step(job, document_queue._Step(document_queue._Outcome.ERROR))
+
+    [record] = _job_logs(caplog)
+    line = json.loads(JsonLinesFormatter().format(record))
+    assert (line["level"], line["extra_level"]) == ("WARNING", "normal")
 
 
 def test_the_queue_never_imports_the_speech_module() -> None:
