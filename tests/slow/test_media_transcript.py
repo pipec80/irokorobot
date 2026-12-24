@@ -23,6 +23,7 @@ from server.memory.document_range_media import read_recording_range
 from server.settings import settings
 
 from server import stt, tts
+from tests.slow.whisper_cache import whisper_is_cached
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -34,22 +35,10 @@ _CANARY = "armario"
 _RATE = 16_000
 
 
-def _whisper_is_cached() -> bool:
-    """Whether the configured Whisper model is on disk (the one legitimate reason to skip)."""
-    from faster_whisper.utils import download_model  # noqa: PLC0415 - deferred heavy import
-    from huggingface_hub.errors import LocalEntryNotFoundError  # noqa: PLC0415
-
-    try:
-        download_model(settings.whisper_model, local_files_only=True)
-    except LocalEntryNotFoundError:
-        return False
-    return True
-
-
 @pytest.fixture
 def speech(piper_voice_path: object) -> np.ndarray:
     """The canary sentence as int16 samples at 16 kHz mono (Piper, resampled to the contract)."""
-    if not _whisper_is_cached():
+    if not whisper_is_cached():
         pytest.skip(f"Whisper model {settings.whisper_model!r} not cached on this machine")
     wav, _duration_ms = tts._synthesize_sync(_SENTENCE)
     with wave.open(io.BytesIO(wav), "rb") as handle:
@@ -158,7 +147,7 @@ async def test_a_tail_window_of_a_few_hundred_samples_does_not_raise_in_the_real
 
     Audio contract: the window is a WAV, 16 kHz, mono, int16, as ``wav_bytes`` writes it.
     """
-    if not _whisper_is_cached():
+    if not whisper_is_cached():
         pytest.skip(f"Whisper model {settings.whisper_model!r} not cached on this machine")
     wave_form = np.arange(samples) if kind == "tone" else np.zeros(samples)
     pcm = (np.sin(2 * np.pi * 441.37 * wave_form / _RATE) * 8000).astype(np.int16).tobytes()

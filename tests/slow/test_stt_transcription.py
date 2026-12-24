@@ -6,11 +6,21 @@ Uses silent audio as input: we test the transcription pipeline mechanics
 
 import pytest
 from server.exceptions import TranscriptionError
+from server.settings import settings
 
 from server import stt
+from tests.slow.whisper_cache import whisper_is_cached
+
+
+@pytest.fixture
+def cached_whisper() -> None:
+    """Skip rather than let a test download the model."""
+    if not whisper_is_cached():
+        pytest.skip(f"Whisper model {settings.whisper_model!r} not cached on this machine")
 
 
 @pytest.mark.slow
+@pytest.mark.usefixtures("cached_whisper")
 async def test_transcribe_silence_returns_empty_or_short_string(
     silence_wav_bytes: bytes,
 ) -> None:
@@ -28,6 +38,7 @@ async def test_transcribe_empty_bytes_raises_value_error() -> None:
 
 
 @pytest.mark.slow
+@pytest.mark.usefixtures("cached_whisper")
 def test_preload_is_idempotent() -> None:
     """Calling preload twice must not fail or reload the model."""
     stt.preload()
