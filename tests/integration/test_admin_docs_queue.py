@@ -655,6 +655,42 @@ async def test_review_without_a_job_a_flag_asks_for_one(owner: int) -> None:
     assert "review necesita el número del trabajo" in _shown(lines)
 
 
+async def test_review_without_a_job_never_asks_the_pin(owner: int) -> None:
+    """The missing number costs no PIN attempt and leaves no audit row (Plan 0095, F-2)."""
+    lines: list[str] = []
+    secrets = _Script("x", "x", "x")
+
+    code = await run_admin_command(
+        _request("review"),
+        read_text=_Script(),
+        read_secret=secrets,
+        write_text=lines.append,
+        now=_NOW,
+    )
+
+    assert code == 1
+    assert "review necesita el número del trabajo" in _shown(lines)
+    assert secrets.prompts == []
+    assert await _audit() == []
+
+
+@pytest.mark.parametrize("batch", [{"all_jobs": True}, {"rereads": True}], ids=["all", "rereads"])
+async def test_a_batch_has_no_number_and_still_asks_the_pin(
+    owner: int, batch: dict[str, bool]
+) -> None:
+    secrets = _Script(_PIN, _PIN, _PIN)
+
+    await run_admin_command(
+        _request("review", **batch),
+        read_text=_Script("", ""),
+        read_secret=secrets,
+        write_text=lambda _line: None,
+        now=_NOW,
+    )
+
+    assert len(secrets.prompts) == 1
+
+
 async def test_hostile_text_in_a_name_a_page_or_an_answer_never_reaches_the_terminal_raw(
     owner: int,
 ) -> None:
