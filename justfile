@@ -168,6 +168,11 @@ db-health:
     @echo "iroko-admin health: counts only; the server must be stopped"
     uv run --env-file .env --package server iroko-admin health
 
+# Respaldo ahora (Plan 0097): crea el repositorio si falta, sin PIN. Servidor detenido.
+backup:
+    @echo "iroko-admin backup: the server must be stopped"
+    uv run --env-file .env --package server iroko-admin backup
+
 # Onboarding unificado: identidad+hijos+PIN, despues la cara (Plan 0029). Re-ejecutable.
 onboard *ARGS:
     uv run --env-file .env python scripts/onboard.py {{ARGS}}

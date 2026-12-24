@@ -2,8 +2,8 @@
 
 Local administration (ADR 0025 decisions 2 level A, 4, 11): whoever runs it on the server's
 machine, with the server stopped, over SSH. It opens an existing database at the latest schema and
-never creates or migrates one, prints the database it uses, shows the pool, the contacts, each
-section's status and the audit, and edits a datum through the canonical writers (channel
+never creates or migrates one (``backup`` alone takes an older one, to save it as it is), prints
+the database it uses, shows the pool, the contacts, each section's status and the audit, and edits a datum through the canonical writers (channel
 ``admin_local``). A value is read from standard input, never from an argument, so it never lands in
 the shell history; a write to sensitive data or a contact asks for the owner's PIN; every write
 asks for confirmation and honours ``--dry-run``. No value reaches a log.
@@ -23,9 +23,10 @@ import sys
 import httpx
 
 from server import db
+from server.backup.run import advice, last_backup_at, run_backup
 from server.cognition.clock import utc_now
 from server.conversation_admin import export_records, summary_line
-from server.exceptions import AdminPinError, BrainMemoryError, ExportPlaceError
+from server.exceptions import AdminPinError, BackupError, BrainMemoryError, ExportPlaceError
 from server.memory.admin_audit import (
     AdminActorRole,
     AdminOperationKind,
@@ -824,7 +825,7 @@ async def _dispatch(
     if not _runs_with_server(request):
         await check_db_available()
     if request.command == "health":
-        return await _health(write_text)  # counts only: no owner, no PIN
+        return await _health(write_text, now)  # counts only: no owner, no PIN
     owner = await _owner()
     if request.command == "forget":
         return await _forget(request, owner, read_text, read_secret, write_text, now)
@@ -895,12 +896,52 @@ async def _docs(
         )
 
 
-async def _health(write_text: WriteText) -> int:
-    """Print the database health report (counts only); ``1`` when it counted a fault."""
+async def _health(write_text: WriteText, now: str) -> int:
+    """Print the database health report (counts only) and the age of the last backup.
+
+    Returns:
+        ``1`` when the report counted a fault; an old or missing backup is not one.
+    """
     report = await check_health(db.get_conn())
     for line in render_health(report):
         write_text(line)
+    write_text(f"Último respaldo: {await _backup_age(now)}")
     return 1 if health_failed(report) else 0
+
+
+async def _backup_age(now: str) -> str:
+    """How long ago the last backup succeeded, in whole days."""
+    last = await last_backup_at()
+    if last is None:
+        return "nunca"
+    days = max((datetime.fromisoformat(now) - last).days, 0)
+    return f"hace {days} {'día' if days == 1 else 'días'}"
+
+
+async def _backup(write_text: WriteText, now: str) -> int:
+    """Save one backup now: no PIN (D-5), no migration and no replay of the register.
+
+    The database is saved as it is, whatever its schema, so it can be saved before an update.
+    This is the one backup that creates the repository when there is none (D-11), and it says so:
+    a repository that appears on another drive must not go unnoticed.
+    """
+    await db.open_db(optimize=False)  # nothing is written to it but the instant of the success
+    try:
+        snapshot_id = await run_backup(
+            now=datetime.fromisoformat(now),
+            create_repository=True,
+            on_created=lambda: write_text(
+                "Se creó un repositorio nuevo en el disco de respaldo: si no lo esperabas, "
+                "revisa que sea el disco correcto."
+            ),
+        )
+    except BackupError as exc:
+        write_text(f"No se hizo el respaldo ({exc.reason.value}). {advice(exc.reason)}")
+        return 1
+    finally:
+        await db.close_db()
+    write_text(f"Respaldo guardado ({snapshot_id[:8]}).")
+    return 0
 
 
 async def _check_schema(database: Path) -> None:
@@ -969,6 +1010,8 @@ async def run_admin_command(
     try:
         if not database.is_file():
             raise _RefusedError("No existe la base de datos: créala con `just setup-personal`.")
+        if request.command == "backup":
+            return await _backup(write_text, now)
         await _check_schema(database)
         # Beside the running server, `PRAGMA optimize` may write statistics: not from a second process.
         await db.open_db(optimize=not _runs_with_server(request))
@@ -984,9 +1027,15 @@ async def run_admin_command(
 
 
 def _server_answers() -> bool:
-    """Return whether the server answers ``/health`` on this machine (probed once, 2 s)."""
+    """Return whether the server is on: ``/health`` on this machine, probed once (2 s).
+
+    A server that takes the connection and does not answer in time is on. A timeout while
+    connecting is not: on Windows that is how a port nobody listens on ends.
+    """
     try:
         httpx.get(f"http://127.0.0.1:{settings.server_port}/health", timeout=_PROBE_TIMEOUT_S)
+    except httpx.ReadTimeout:
+        return True
     except httpx.HTTPError:
         return False
     return True
@@ -1051,6 +1100,7 @@ def _parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one statement per o
     sub.add_parser("list", help="muestra el pozo, las relaciones y los contactos")
     sub.add_parser("status", help="muestra el estado de las secciones del acta")
     sub.add_parser("health", help="revisa la salud de la base de datos (solo conteos, sin PIN)")
+    sub.add_parser("backup", help="respalda ahora en el disco de respaldo (sin PIN)")
     audit = sub.add_parser("audit", help="muestra la auditoría (sin valores)")
     audit.add_argument("--limit", type=int, default=50)
     for verb in ("add", "change"):
