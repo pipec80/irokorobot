@@ -213,8 +213,8 @@ client) -> str | None` in `memory/person_context.py`; `PERSON_PENDING = "Tienes 
 ### Task 8: Gate and close
 
 - [x] **Step 1:** One review of the whole branch; fix what is Critical or Important.
-- [ ] **Step 2:** `just gate`, alone. Expected: green.
-- [ ] **Step 3:** ADR 0044 and its index, notes in ADR 0034 and 0028, `current-state.md`, the board, the
+- [x] **Step 2:** `just gate`, alone. Expected: green.
+- [x] **Step 3:** ADR 0044 and its index, notes in ADR 0034 and 0028, `current-state.md`, the board, the
   roadmap row, this plan's status. Push, PR, squash on green CI.
 - [ ] **Step 4:** Its hardware checks join the last sitting: a question with no cue answered from a
   document; five ordinary questions that stay conversation; the last exam and one of its values with
