@@ -3,8 +3,8 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans (one implementer, one
 > review at the end). Steps use checkbox (`- [ ]`) syntax for tracking.
 
-> **Status:** **Draft** (2026-12-24), waiting for Pipec's approval. Executed on
-> `feat/0096-inside-the-conversation`, one PR.
+> **Status:** **Ready** (approved by Pipec on 2026-12-24, with its merge once everything is green).
+> Executed on `feat/0096-inside-the-conversation`, one PR.
 
 **Goal:** A question answered by the owner's own documents is answered from them with no command, and
 a question about a relative is answered with what the owner told about that person.

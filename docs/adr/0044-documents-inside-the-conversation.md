@@ -1,7 +1,8 @@
 # 0044 — Documents and memories inside the conversation
 
-- **Status:** Proposed. Decisions 1 and 6 were decided by Pipec on 2026-12-23; the rest wait for his
-  approval with Plan 0096.
+- **Status:** **Accepted** (2026-12-24, by Pipec, with
+  [Plan 0096](../plans/open/0096-documents-and-memories-inside-the-conversation.md), which implements
+  it). Decisions 1 and 6 were decided by Pipec on 2026-12-23.
 - **Date:** 2026-12-24
 - **Builds on:** ADR 0028 (recall), ADR 0034, ADR 0040 (the relevance gate), ADR 0041, ADR 0043
   (decision 5, the faithful answer with no model).
