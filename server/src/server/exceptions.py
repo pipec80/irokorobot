@@ -1,5 +1,7 @@
 """Custom exceptions for the server package."""
 
+from enum import StrEnum
+
 
 class TranscriptionError(Exception):
     """Raised when faster-whisper cannot process the audio."""
@@ -224,3 +226,35 @@ class CommissioningClosedError(CommissioningError):
     def __init__(self) -> None:
         """Say only that a commissioning is closed."""
         super().__init__("the commissioning is closed")
+
+
+class BackupFailure(StrEnum):
+    """Why a backup or a restore did not happen (Plan 0097): closed words for logs and terminal."""
+
+    NOT_CONFIGURED = "not_configured"
+    RESTIC_MISSING = "restic_missing"
+    RESTIC_TOO_OLD = "restic_too_old"
+    WRONG_PASSWORD = "wrong_password"  # noqa: S105 - a failure's name  # pragma: allowlist secret
+    REPOSITORY_MISSING = "repository_missing"
+    REPOSITORY_LOCKED = "repository_locked"
+    INCOMPLETE = "incomplete"
+    FAILED = "failed"
+    REGISTER_CONFLICT = "register_conflict"
+    UNHEALTHY = "unhealthy"
+
+
+class BackupError(Exception):
+    """Raised when a backup or a restore fails; the message never holds what restic printed.
+
+    Attributes:
+        reason: The closed, machine-readable reason.
+    """
+
+    def __init__(self, reason: BackupFailure) -> None:
+        """Keep everything but the closed reason out of the message.
+
+        Args:
+            reason: The closed reason.
+        """
+        super().__init__(f"backup failed: {reason}")
+        self.reason = reason

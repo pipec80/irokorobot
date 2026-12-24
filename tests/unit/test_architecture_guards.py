@@ -2189,3 +2189,31 @@ def test_the_cognition_import_guard_detects_a_fourth_document_module() -> None:
         "memory/document_extra.py",
         "memory/document_other.py",
     ]
+
+
+# --- the one door to restic (Plan 0097 D-1) -----------------------------------------------------
+
+
+def _restic_starters(sources: Mapping[str, str]) -> list[str]:
+    """Modules, besides backup/restic.py, that name the restic program and start processes."""
+    return [
+        name
+        for name, text in sources.items()
+        if name != "backup/restic.py" and "restic_executable" in text and "subprocess" in text
+    ]
+
+
+@pytest.mark.unit
+def test_only_the_restic_module_starts_restic() -> None:
+    assert _restic_starters(_sources()) == []
+
+
+@pytest.mark.unit
+def test_the_restic_guard_detects_a_violation() -> None:
+    leak = {
+        "backup/restic.py": "import subprocess\nsubprocess.run([settings.restic_executable])\n",
+        "backup/job.py": "import subprocess\nsubprocess.run([settings.restic_executable])\n",
+        "settings.py": 'restic_executable: str = "restic"\n',
+    }
+
+    assert _restic_starters(leak) == ["backup/job.py"]

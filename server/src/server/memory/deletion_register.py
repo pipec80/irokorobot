@@ -70,6 +70,7 @@ __all__ = [
     "ForgetResult",
     "forget",
     "forget_record",
+    "last_seq",
     "lines_for_export",
     "register_path",
     "replay_register",
@@ -180,6 +181,19 @@ def _read(path: Path) -> tuple[list[_Line], int]:
     if bad:
         raise BrainMemoryError(f"deletion register: {bad} unreadable line(s)")
     return lines, len(complete)
+
+
+def last_seq(path: Path) -> int:
+    """The number of the last complete line of a register file; 0 with no file or no line.
+
+    Args:
+        path: A register file: the live one or a copy of it.
+
+    Raises:
+        BrainMemoryError: If a complete line is unreadable.
+    """
+    lines, _ = _read(path)
+    return lines[-1].seq if lines else 0
 
 
 def _fsync_directory(directory: Path) -> None:

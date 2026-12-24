@@ -290,6 +290,28 @@ async def checkpoint_wal_until_done(attempts: int = 5, pause_s: float = 0.2) -> 
     return False
 
 
+async def copy_into(target: sqlite3.Connection) -> None:
+    """Copy the whole database into ``target`` while no write transaction is open.
+
+    SQLite's online backup, so the server keeps answering. The write lock is held because a copy
+    taken from the connection that writes would carry its open transaction half done, and can
+    wait for ever for a COMMIT that is queued behind it on the same thread.
+
+    Args:
+        target: A connection to an empty database, opened with ``check_same_thread=False``: the
+            copy runs on this connection's thread.
+
+    Raises:
+        BrainMemoryError: If the database is not open.
+        sqlite3.Error: If SQLite cannot complete the copy.
+    """
+    conn = get_conn()
+    if _write_lock is None:
+        raise BrainMemoryError("DB not open — call open_db() first")
+    async with _write_lock:
+        await conn.backup(target)
+
+
 async def checkpoint_wal() -> bool:
     """Fold the write-ahead log into the database file and truncate it, if SQLite lets it.
 
