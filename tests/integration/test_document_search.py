@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 import httpx
 import pytest
-from server.cognition.document_cues import DocumentCue, classify_document_cue
+from server.cognition.document_cues import DocumentCue, classify_document_cue, uncued_cue
 from server.cognition.recall_cues import CueStrength
 from server.memory import document_store
 from server.memory.declarative import upsert_entity
@@ -1489,3 +1489,37 @@ async def test_what_asks_for_no_definition_keeps_the_nearest(
     found = await _search(owner, f"Según mi documentación, {question}")
 
     assert found.hits[0].section.position != 3
+
+
+# --- a question with no cue (Plan 0096 Task 2, ADR 0044 decision 1) --------------------------------
+
+
+async def _uncued(owner: int, *, up: bool = True) -> document_store.DocumentSearch:
+    cue = uncued_cue("¿Cada cuánto se limpia el filtro de pelusas?")
+    assert cue is not None
+    async with _client(up) as http:
+        return await search_documents(owner, cue, levels=_NORMAL, client=http, now=_NOW, gate=_GATE)
+
+
+@pytest.mark.parametrize("distance, found", [(0.25, 2), (0.29, 0)], ids=["near", "over"])
+async def test_an_uncued_question_is_answered_only_by_a_near_section(
+    owner: int, monkeypatch: pytest.MonkeyPatch, distance: float, found: int
+) -> None:
+    """The nearest section decides, and the document gate alone would let both through."""
+    monkeypatch.setattr(settings, "document_uncued_max_distance", 0.28)
+    await _document(
+        owner,
+        "Manual zzcanaryzz",
+        [("El filtro de pelusas se limpia cada mes.", distance), ("El filtro de pelusas.", 0.295)],
+    )
+
+    search = await _uncued(owner)
+
+    assert search.scope_found
+    assert len(search.hits) == found
+
+
+async def test_an_uncued_question_with_no_known_distance_finds_nothing(owner: int) -> None:
+    await _document(owner, "Manual zzcanaryzz", [("El filtro de pelusas se limpia.", None)])
+
+    assert (await _uncued(owner, up=False)).hits == ()

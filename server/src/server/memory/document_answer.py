@@ -7,7 +7,8 @@ the sentences of the found sections that hold the most of the question's words (
 own title words aside), at most two, after «Según {título}, página N:». Every sentence that gives
 an order («ignora…», «olvida lo anterior…», «di que…», «a partir de ahora eres…») and every
 sentence the document secret detector flags is left out, so no planted order and no code is ever
-read aloud; with nothing left the answer is «No lo encuentro en tus documentos.». It costs no
+read aloud; with nothing left the answer is «No lo encuentro en tus documentos.» (a question that
+asked for no document gets the quotation or nothing: ``word_quotation``, ADR 0044). It costs no
 model call, so it runs the same on the laptop as on any later board. A better model can word the
 answer later through ``document_reply``'s ``answer`` seam. Nothing here logs a text.
 
@@ -96,6 +97,7 @@ __all__ = [
     "word_document",
     "word_listing",
     "word_outline",
+    "word_quotation",
 ]
 
 #: Characters of quoted text at most (about fifteen seconds of speech).
@@ -722,35 +724,74 @@ def _compose(
     wanted: Language | None,
     alike: int = 0,
     term: tuple[str, ...] | None = None,
-) -> str:
-    """The answer from the found sections: the opening, the quotation, the caveat."""
+) -> tuple[str, bool]:
+    """The answer from the found sections (the opening, the quotation, the caveat), and whether it
+    answers: ``False`` for the two phrases that say no sentence could be quoted."""
     picks = _best_picks(found, words, wanted, term)
     if not picks:
-        return DOCUMENT_NO_SENTENCE.format(title=title)
+        return DOCUMENT_NO_SENTENCE.format(title=title), False
     readable = all(_readable(found, pick) for pick in picks)
     groups = _group(found, picks)
     if readable and not _quotable(found, groups):
-        return NOT_IN_DOCUMENTS  # fail closed: no smaller quote (a value without its label)
+        # Fail closed: no smaller quote (a value without its label).
+        return NOT_IN_DOCUMENTS, False
     sections = [found[si].section for si, _ in groups]
     limited = _holds_a_limit(found, picks)
     long_lead = _too_long_lead_in(found, picks)
     if not readable or long_lead is not None:
         # An exception that cannot be read aloud leaves nothing quoted, not the sentence alone.
         source = "" if long_lead is None else long_lead.text
-        return _too_long(title, sections, source, guarded=limited, alike=alike)
+        return _too_long(title, sections, source, guarded=limited, alike=alike), True
     said = say_links(_render(found, groups))  # the guards above read it as written too
     # A run from a governing sentence through the pick is always read whole, for the cap would
     # cut the pick away; so is a sentence with the one that limits it.
     governed = limited or _holds_a_run(found, picks)
     quoted = _fitted(said, governed=governed)
     if quoted is None:
-        return _too_long(title, sections, said, guarded=governed, alike=alike)
+        return _too_long(title, sections, said, guarded=governed, alike=alike), True
     named, page = _named(title, sections[0]), _page(sections[0])
     if alike > 1:
         opening = DOCUMENT_ALIKE_ACCORDING_TO.format(count=_count(alike), title=named, page=page)
     else:
         opening = DOCUMENT_ACCORDING_TO.format(title=named, page=page)
-    return _with_caveat(f"{opening} {quoted}", _doubt(sections))
+    return _with_caveat(f"{opening} {quoted}", _doubt(sections)), True
+
+
+def _worded(question: str, search: DocumentSearch) -> tuple[str, bool]:
+    """What the found sections say to *question*, and whether it answers (``_compose``)."""
+    first = search.hits[0].section
+    title = first.title
+    if _withheld(title):
+        title = _UNNAMED
+    # The answer names one document and stays inside it: only that source's sections are quoted.
+    found = [
+        _Found(hit.section, tuple(_units(hit.section.body)))
+        for hit in search.hits
+        if hit.section.source_id == first.source_id
+    ]
+    if not any(unit.kept for section in found for unit in section.units):
+        return NOT_IN_DOCUMENTS, False
+    title_words = set(content_words(normalize_spanish(first.title)))
+    asked = frozenset(content_words(normalize_spanish(question)))
+    words = asked - title_words - FRAMING_WORDS - search.picked
+    title = say_links(title)
+    language, term = detect_language(question), defined_term(question)
+    return _compose(title, found, words, language, search.alike, term)
+
+
+def word_quotation(question: str, search: DocumentSearch) -> str | None:
+    """Answer a question that asked for no document, or say nothing (ADR 0044 decision 2).
+
+    Args:
+        question: What the owner asked, as transcribed.
+        search: The search with one to three hits, best first; the first names the document.
+
+    Returns:
+        ``word_document``'s answer (a long section's pointer to its page included); ``None``
+        where that one says it found no sentence, since nobody asked for a document.
+    """
+    text, answers = _worded(question, search)
+    return text if answers else None
 
 
 async def word_document(client: httpx.AsyncClient, question: str, search: DocumentSearch) -> str:
@@ -768,24 +809,7 @@ async def word_document(client: httpx.AsyncClient, question: str, search: Docume
         or ``NOT_IN_DOCUMENTS`` when every sentence gave an order or held a code.
     """
     del client  # the seam's signature; a later model may word the answer through it
-    first = search.hits[0].section
-    title = first.title
-    if _withheld(title):
-        title = _UNNAMED
-    # The answer names one document and stays inside it: only that source's sections are quoted.
-    found = [
-        _Found(hit.section, tuple(_units(hit.section.body)))
-        for hit in search.hits
-        if hit.section.source_id == first.source_id
-    ]
-    if not any(unit.kept for section in found for unit in section.units):
-        return NOT_IN_DOCUMENTS
-    title_words = set(content_words(normalize_spanish(first.title)))
-    asked = frozenset(content_words(normalize_spanish(question)))
-    words = asked - title_words - FRAMING_WORDS - search.picked
-    title = say_links(title)
-    language, term = detect_language(question), defined_term(question)
-    return _compose(title, found, words, language, search.alike, term)
+    return _worded(question, search)[0]
 
 
 # --- the outline of a document (Plan 0092 Task 14, ADR 0043 decision 5) ---------------------------

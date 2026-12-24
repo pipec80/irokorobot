@@ -16,7 +16,8 @@ fewer (Plan 0094, F-5); when its meaning is near (under ``_ONE_WORD_MAX_DISTANCE
 content word is enough.
 A recording's section, cut to a sentence or two, is judged by these word rules with what was said
 around it, but it borrows the question's codes and names only when no candidate of its source says
-them all itself. Nothing here logs a text.
+them all itself. A question that asks for no document (``cue.uncued``, ADR 0044) must also have its
+nearest section within a stricter distance, or it finds nothing. Nothing here logs a text.
 """
 
 from __future__ import annotations
@@ -481,6 +482,13 @@ def _one_source(scope: Sequence[int] | None, answered: Sequence[int]) -> int | N
     return scope[0] if not answered and scope is not None and len(scope) == 1 else None
 
 
+def _near_enough(kept: Sequence[tuple[DocumentSection, float | None]]) -> bool:
+    """Whether the nearest of *kept* answers a question that asked for no document: a known
+    distance within ``DOCUMENT_UNCUED_MAX_DISTANCE`` (ADR 0044 decision 1)."""
+    known = [distance for _, distance in kept if distance is not None]
+    return bool(known) and min(known) <= settings.document_uncued_max_distance
+
+
 async def search_documents(
     owner_entity_id: int,
     cue: DocumentCue,
@@ -510,7 +518,8 @@ async def search_documents(
 
     Returns:
         ``scope_found=False`` when the cue names a document none of the titles holds; else at
-        most three qualifying sections, best first, and how many candidates the gate refused.
+        most three qualifying sections, best first, and how many candidates the gate refused. An
+        ``uncued`` cue finds none when the nearest is not within its own stricter distance.
 
     Raises:
         aiosqlite.Error: If the database fails; the caller answers that it does not find it.
@@ -558,6 +567,8 @@ async def search_documents(
         total=DOCUMENT_MAX_RESULTS,
         per_key=DOCUMENT_MAX_HITS_PER_PAGE,
     )
+    if cue.uncued and not _near_enough(kept):
+        kept, rejected = [], rejected + len(kept)
     return SourcedSearch(
         scope_found=True,
         hits=tuple(DocumentHit(section=section, distance=distance) for section, distance in kept),

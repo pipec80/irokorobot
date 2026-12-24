@@ -439,3 +439,98 @@ async def test_no_title_in_the_words_spends_no_face_and_no_finder() -> None:
     assert plan.need is InformationNeed.GENERIC_CONVERSATION
     observed.assert_not_awaited()
     finder.assert_not_awaited()
+
+
+# --- a question with no cue (Plan 0096 Task 2, ADR 0044 decisions 1 and 2) -------------------------
+
+_UNCUED = "¿Para qué sirve el losartán?"
+
+
+def _uncued_controller(
+    documents: AsyncMock | None, actor: ActivePersonContext | None = None, **wired: object
+) -> CognitiveController:
+    async def observe(_event: object) -> ActivePersonContext:
+        return actor or _actor(7)
+
+    return CognitiveController(
+        today=lambda: date(2026, 11, 4),
+        legacy_turn=wired.pop("legacy", None) or _legacy(),  # type: ignore[arg-type]  # a test double
+        observed_person_resolver=observe,
+        document_answerer=documents,
+        **{"uncued_documents": True, **wired},  # type: ignore[arg-type]  # test doubles
+    )
+
+
+async def test_an_ordinary_question_is_asked_of_the_documents_once() -> None:
+    answerer = _reply(text=_ANSWER, found=True)
+    legacy = _legacy()
+    controller = _uncued_controller(answerer, legacy=legacy)
+    event = _event(_UNCUED)
+
+    first, second = await controller.decide(event), await controller.handle(event)
+
+    assert (first, second.need, second.response) == (second, InformationNeed.DOCUMENT, _ANSWER)
+    answerer.assert_awaited_once()
+    assert answerer.await_args is not None
+    assert answerer.await_args.args[1].uncued
+    legacy.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"text": None},
+        {"text": None, "scope_found": False},
+        {"text": None, "denied": True},
+    ],
+    ids=["nothing", "no-scope", "denied"],
+)
+async def test_no_answer_is_ordinary_conversation(reply: dict[str, object]) -> None:
+    answerer = _reply(**reply)
+    controller = _uncued_controller(answerer)
+    event = _event(_UNCUED)
+
+    assert await controller.decide(event) is None
+    assert (await controller.handle(event)).response == "Respuesta normal."
+    answerer.assert_awaited_once()
+
+
+@pytest.mark.parametrize("message", ["Hoy fui al cerro.", "Cuéntame un chiste.", "¿Cómo estás?"])
+async def test_a_statement_or_small_talk_asks_no_document(message: str) -> None:
+    answerer = _reply(text=_ANSWER, found=True)
+
+    assert await _uncued_controller(answerer).decide(_event(message)) is None
+    answerer.assert_not_awaited()
+
+
+async def test_the_switch_off_or_no_answerer_is_today() -> None:
+    answerer = _reply(text=_ANSWER, found=True)
+
+    assert (
+        await _uncued_controller(answerer, uncued_documents=False).decide(_event(_UNCUED)) is None
+    )
+    assert await _uncued_controller(None).decide(_event(_UNCUED)) is None
+    answerer.assert_not_awaited()
+
+
+async def test_a_stranger_reaches_no_document() -> None:
+    answerer = _reply(text=_ANSWER, found=True)
+    stranger = _actor(None, HouseholdRole.UNKNOWN)
+
+    assert await _uncued_controller(answerer, stranger).decide(_event(_UNCUED)) is None
+    answerer.assert_not_awaited()
+
+
+async def test_a_turn_another_branch_took_asks_no_uncued_document() -> None:
+    answerer = _reply(text=None, scope_found=False)
+    recall = AsyncMock(return_value=RecallReply(text="Me contaste algo."))
+    controller = _uncued_controller(
+        answerer, recall_answerer=recall, household_names=AsyncMock(return_value=("Zuzú",))
+    )
+
+    for taken in (_RECALL, "¿Cuándo nació Zuzú?", "¿Qué día es hoy?"):
+        await controller.decide(_event(taken))
+    answerer.assert_not_awaited()
+
+    await controller.decide(_event(_WEAK))  # a cued document that is not held converses as today
+    assert [call.args[1].uncued for call in answerer.await_args_list] == [False]

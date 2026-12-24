@@ -468,3 +468,88 @@ async def test_the_text_only_hint_never_compares_a_sensitive_title(
 
     assert await hint("¿Qué dice el manual de la lavadora?")
     assert not await hint("¿Qué dice la guía de cuidados?")
+
+
+# --- a question with no cue (Plan 0096 Task 2, ADR 0044 decisions 1 and 2) -------------------------
+
+_UNCUED = "¿Hacia dónde se gira el repuesto ZZK41?"
+
+
+async def _near(monkeypatch: pytest.MonkeyPatch, source_id: int) -> None:
+    """The document's section and the question share one vector: the nearest there can be."""
+    vector = [1.0] + [0.0] * 767
+    cursor = await db.get_conn().execute(
+        "SELECT id FROM document_sections WHERE source_id = ?", (source_id,)
+    )
+    row = await cursor.fetchone()
+    await cursor.close()
+    assert row is not None
+    assert await document_store.store_section_vector(
+        int(row[0]), vector, model=settings.embedding_model
+    )
+    monkeypatch.setattr(document_search, "ollama_embed", AsyncMock(return_value=vector))
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+@pytest.mark.parametrize("on", [True, False], ids=["on", "off"])
+async def test_an_uncued_question_is_answered_only_with_its_switch_on(
+    household: tuple[PersonalSetupResult, int],
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    on: bool,
+) -> None:
+    monkeypatch.setattr(settings, "document_uncued_enabled", on)
+    _see_the_owner(monkeypatch)
+    _hear(monkeypatch, _UNCUED)
+    prompts = _models(monkeypatch)
+    await _near(monkeypatch, household[1])
+
+    async with _client() as client:
+        response = await client.post(route, files=_files())
+
+    assert _spoken(response, route) == (_QUOTED if on else "Hola.")
+    assert len(prompts) == (0 if on else 1)
+    assert await _count(_DOCUMENT_AUDIT) == (1 if on else 0)
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+async def test_an_uncued_question_of_nobody_known_or_with_no_model_converses(
+    household: tuple[PersonalSetupResult, int], monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    monkeypatch.setattr(settings, "document_uncued_enabled", True)
+    _hear(monkeypatch, _UNCUED, _UNCUED)
+    prompts = _models(monkeypatch)  # the embedder is offline: no distance is known
+
+    async with _client() as client:
+        stranger = await client.post(route, files=_files(with_frame=False))
+        audited = await _count(_DOCUMENT_AUDIT)
+        _see_the_owner(monkeypatch)
+        no_model = await client.post(route, files=_files())
+
+    assert [_spoken(r, route) for r in (stranger, no_model)] == ["Hola.", "Hola."]
+    assert (audited, len(prompts)) == (0, 2)
+
+
+async def test_an_uncued_answer_is_recorded_as_the_marker_and_never_continued(
+    household: tuple[PersonalSetupResult, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, source_id = household
+    monkeypatch.setattr(settings, "document_uncued_enabled", True)
+    monkeypatch.setattr(settings, "conversation_record_enabled", True)
+    await grant_conversation_consent(
+        result.owner_entity_id, notice_version="v1", now=datetime.now(UTC)
+    )
+    _see_the_owner(monkeypatch)
+    _hear(monkeypatch, _UNCUED, "Hoy fui al cerro.")
+    prompts = _models(monkeypatch)
+    await _near(monkeypatch, source_id)
+
+    async with _client() as client:
+        assert _spoken(await client.post("/transcribe", files=_files()), "/transcribe") == _QUOTED
+        await client.post("/transcribe", files=_files())
+
+    cursor = await db.get_conn().execute("SELECT said FROM conversation_turns ORDER BY id LIMIT 1")
+    said = [str(row[0]) for row in await cursor.fetchall()]
+    await cursor.close()
+    assert said == [DOCUMENT_RECORDED_TEXT]
+    assert "ZZK41" not in "".join(prompts)

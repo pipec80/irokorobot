@@ -22,6 +22,7 @@ from server.cognition.document_cues import (
     classify_document_cue,
     classify_paper_question,
     is_keep_phrase,
+    uncued_cue,
 )
 from server.cognition.family_sides import Side, SidedNames, SideGroup
 from server.cognition.household_request import names_someone_known, requests_data_of_a_name
@@ -245,6 +246,7 @@ class CognitiveController:
         document_answerer: DocumentAnswerer | None = None,
         held_title_finder: HeldTitleFinder | None = None,
         held_title_hint: HeldTitleHint | None = None,
+        uncued_documents: bool = False,
         text_reader: TextReader | None = None,
         reading_keeper: ReadingKeeper | None = None,
         paper_answerer: PaperAnswerer | None = None,
@@ -299,6 +301,9 @@ class CognitiveController:
             held_title_hint: Compares the titles by text before the face and the voice are
                 judged, so a question that names none costs no identity; when absent the finder
                 alone decides.
+            uncued_documents: Whether a question that every branch left as ordinary conversation
+                is asked of the ``document_answerer`` last, with no cue (Plan 0096, ADR 0044). It
+                does nothing without that answerer; off, no such question is asked.
             text_reader: Reads aloud the text in the turn's frame for «lee esto» (Plan 0088
                 D-17); injected only with the documents, vision and face-authentication switches
                 on. When absent the reading phrases are ordinary conversation.
@@ -329,6 +334,7 @@ class CognitiveController:
         self._document_answerer = document_answerer
         self._held_title_finder = held_title_finder
         self._held_title_hint = held_title_hint
+        self._uncued_documents = uncued_documents
         self._text_reader = text_reader
         self._reading_keeper = reading_keeper
         self._paper_answerer = paper_answerer
@@ -338,6 +344,8 @@ class CognitiveController:
         self._keeps: dict[UUID, KeepOutcome] = {}
         # One document search and one audit row per event (the classic route decides twice).
         self._documents: dict[UUID, ResponsePlan | None] = {}
+        # The same cache for a question with no cue (apart: a follow-up with no slot asks both).
+        self._uncued: dict[UUID, ResponsePlan | None] = {}
         # The held-title cue of an event (``None`` when it names none): titles are read once.
         self._held_cues: dict[UUID, DocumentCue | None] = {}
         # The same cache for a sensitive read: one read and one audit row per event.
@@ -407,6 +415,8 @@ class CognitiveController:
             # its protected path and «¿cuándo nació Mozart?» stays conversation (Plan 0079 D-5).
             need = await self._resolved_need(event, sensitive=False, documents=documents)
             decision = await self._decision_for(event, need)
+        if decision is None and need is InformationNeed.GENERIC_CONVERSATION:
+            return await self._uncued_plan(event)
         return decision
 
     async def _decision_for(
@@ -510,12 +520,7 @@ class CognitiveController:
             else await self._document_answerer(actor, cue, event)
         )
         if reply.text is not None:
-            return ResponsePlan(
-                need=InformationNeed.DOCUMENT,
-                status=KnowledgeStatus.KNOWN if reply.found else KnowledgeStatus.UNKNOWN,
-                source=ResponseSource.DETERMINISTIC,
-                response=reply.text,
-            )
+            return _document_answer_plan(reply.text, found=reply.found)
         # A weak cue converses only when the owner holds no such document (or was not asked): a
         # held document is never spoken for by the model (Plan 0092 Task 18, ADR 0043 dec. 5).
         if cue.strength is not CueStrength.STRONG and (reply.denied or not reply.scope_found):
@@ -523,6 +528,27 @@ class CognitiveController:
         if reply.denied:
             return _unknown_plan(InformationNeed.DOCUMENT, _PROFILE_SUMMARY_UNKNOWN_RESPONSE)
         return _unknown_plan(InformationNeed.DOCUMENT, NOT_IN_DOCUMENTS)
+
+    async def _uncued_plan(self, event: CognitiveEvent[TextTurnPayload]) -> ResponsePlan | None:
+        """Answer an ordinary question from a document, last of all, or converse (``None``).
+
+        ADR 0044 decisions 1 and 2: only with the switch on, only a question, only the identified
+        speaker. Nobody asked for a document, so finding none is never said.
+        """
+        if not self._uncued_documents or self._document_answerer is None:
+            return None
+        if event.event_id not in self._uncued:
+            self._uncued[event.event_id] = None
+            if (cue := uncued_cue(event.payload.message)) is None:
+                return None
+            actor = await self._observed_person_resolver(event)
+            if actor.status is ActivePersonStatus.IDENTIFIED:
+                reply = await self._document_answerer(actor, cue, event)
+                if reply.text is not None:
+                    self._uncued[event.event_id] = _document_answer_plan(
+                        reply.text, found=reply.found
+                    )
+        return self._uncued[event.event_id]
 
     async def _closed_decision(
         self, event: CognitiveEvent[TextTurnPayload], need: InformationNeed
@@ -1069,6 +1095,16 @@ def _reading_plan(spoken: str) -> ResponsePlan:
         status=KnowledgeStatus.KNOWN,
         source=ResponseSource.DETERMINISTIC,
         response=spoken,
+    )
+
+
+def _document_answer_plan(text: str, *, found: bool) -> ResponsePlan:
+    """The spoken answer of the document answerer (never through a model, never in continuity)."""
+    return ResponsePlan(
+        need=InformationNeed.DOCUMENT,
+        status=KnowledgeStatus.KNOWN if found else KnowledgeStatus.UNKNOWN,
+        source=ResponseSource.DETERMINISTIC,
+        response=text,
     )
 
 

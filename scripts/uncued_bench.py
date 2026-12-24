@@ -55,6 +55,7 @@ ACCEPTANCE: Final = "acceptance"
 MAX_INTRUDERS: Final = 1
 _NOW: Final = datetime(2026, 12, 24, 12, tzinfo=UTC)
 _DECIMALS: Final = 4
+_NO_LIMIT: Final = 1.99
 
 
 @dataclass(frozen=True)
@@ -215,6 +216,7 @@ async def measure(bench: Bench, *, max_intruders: int = MAX_INTRUDERS) -> dict[s
     """Load the documents in a temporary database, ask both sets and report."""
     with tempfile.TemporaryDirectory() as folder:
         settings.brain_db_path = Path(folder) / "bench.db"
+        settings.document_uncued_max_distance = _NO_LIMIT  # every distance is seen, then judged
         db._conn = None
         await db.open_db()
         try:

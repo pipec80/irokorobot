@@ -427,6 +427,8 @@ def _voice_controller(
         document_answerer=_document_answerer(client, request_identity),
         held_title_finder=_held_title_finder(request_identity),
         held_title_hint=_held_title_hint(),
+        # Plan 0096: an ordinary question may be answered from a document; inert without the answerer.
+        uncued_documents=settings.document_uncued_enabled,
         text_reader=_text_reader(client, request_identity, frame),
         reading_keeper=_reading_keeper(client, request_identity),
         paper_answerer=_paper_answerer(request_identity),

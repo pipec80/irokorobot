@@ -97,7 +97,7 @@ the switch may be recommended on.
 `uncued_cue(message: str) -> DocumentCue | None` in `document_cues.py`;
 `word_quotation(question: str, search: DocumentSearch) -> str | None` in `document_answer.py`.
 
-- [ ] **Step 1: Write the failing tests.** Cue: «¿para qué sirve el losartán?» gives a weak cue with
+- [x] **Step 1: Write the failing tests.** Cue: «¿para qué sirve el losartán?» gives a weak cue with
   `uncued`, no `named`, and «losartan» in `query`; «cuéntame un chiste» (no question) and «¿cómo
   estás?» (no content word) give `None`. Controller, with a fake answerer: called once, last, only
   for ordinary conversation; not called with the switch off, for a statement, for a stranger, or when
@@ -106,16 +106,16 @@ the switch may be recommended on.
   even with one face; the audit row exists before the search; a raising search gives `text=None`.
   Search: hits whose nearest distance is over `document_uncued_max_distance`, or unknown, are none.
   Wording: a section with no sentence to quote gives `None`.
-- [ ] **Step 2:** Run them. Expected: FAIL.
-- [ ] **Step 3:** Implement. Settings `document_uncued_enabled: bool = False` and
+- [x] **Step 2:** Run them. Expected: FAIL.
+- [x] **Step 3:** Implement. Settings `document_uncued_enabled: bool = False` and
   `document_uncued_max_distance: float` (Task 1's value, `gt=0`, `lt=2`), in `.env.example`. In
   `decide`, when the decision is `None` and the need is `GENERIC_CONVERSATION`, build the cue and
   call `_document_answerer`, cached per event. In `document_reply` an uncued cue uses the normal level,
   and its failure and empty outcomes give `text=None`; its log route is `uncued`. `word_quotation`
   shares `_compose`'s steps and returns `None` where `word_document` says `DOCUMENT_NO_SENTENCE` or
   `NOT_IN_DOCUMENTS`; a long section's pointer is kept.
-- [ ] **Step 4:** Run them, then every document, controller and contract test. Expected: PASS.
-- [ ] **Step 5:** Commit `feat(documents): a question may be answered from a document (0096)`.
+- [x] **Step 4:** Run them, then every document, controller and contract test. Expected: PASS.
+- [x] **Step 5:** Commit `feat(documents): a question may be answered from a document (0096)`.
 
 ### Task 3: A sensitive title said with no cue
 
