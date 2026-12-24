@@ -17,7 +17,7 @@ code, tests, verified gaps and the delivery sequence.
 | [0094](0094-document-adjustments-before-9c.md) | Implemented 2026-12-23 | — | The voice-note re-read on hardware, in the sitting of 0097 |
 | [0095](0095-small-fixes-of-the-0093-sitting.md) | Implemented 2026-12-23 | — | One hardware check (noise and a file in the inbox), in the sitting of 0097 |
 | [0096](0096-documents-and-memories-inside-the-conversation.md) | Implemented 2026-12-24; the question with no cue stays off (Pipec) | — | The relative with context, and the exam when there is one, in the sitting of 0097 |
-| [0097](0097-the-final-delivery.md) | `Draft` 2026-12-24, waiting for Pipec; nothing built | The recall bench, the longitudinal evaluator, `iroko-admin`, the deletion register, the idle gate | All of it: rows 10 and 11, in three parts |
+| [0097](0097-the-final-delivery.md) | `Ready` 2026-12-24, the `NOW` item; nothing built | The recall bench, the longitudinal evaluator, `iroko-admin`, the deletion register, the idle gate | All of it: rows 10 and 11, in three parts |
 
 Existing components named under **Reuse** must not be rebuilt by a later plan.
 

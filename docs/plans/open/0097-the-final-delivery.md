@@ -4,10 +4,11 @@
 > superpowers:executing-plans to implement this plan task by task. Steps use checkbox (`- [ ]`) syntax
 > for tracking.
 
-> **Status:** **Draft** (2026-12-24), written for Pipec's review. Nothing here may be executed until he
-> approves it and answers P-1 to P-3; the status then becomes `Ready`. Rows 10 and 11 of the
-> [path](../../roadmap/cognitive-roadmap.md#closing-path-of-conversational-memory), one delivery with one
-> last sitting (Pipec, 2026-12-22). Three parts, each its own branch and PR, in order.
+> **Status:** **`Ready`** (approved by Pipec on 2026-12-24, with P-1 to P-3 as recommended). Rows 10 and
+> 11 of the [path](../../roadmap/cognitive-roadmap.md#closing-path-of-conversational-memory), one delivery
+> with one last sitting (Pipec, 2026-12-22). Three parts, each its own branch and PR, in order. **Execution,
+> as he chose:** Parts A and B with one implementer and one reviewer per task
+> (superpowers:subagent-driven-development); Part C in one session with him.
 
 **Goal:** The laptop runs Iroko as a home server that works without the internet, backs itself up and
 can be restored without reviving what was forgotten; the memory is measured across real restarts; and
@@ -40,11 +41,13 @@ amendment of 2026-11-19; rows 10 and 11 and the cross-cutting rows «Offline run
 
 ## Pipec's decisions
 
-| # | Question | Recommended, and what this plan assumes |
+| # | Question | Decided (Pipec, 2026-12-24) |
 |---|---|---|
-| P-1 | The owner's day: how long the robot keeps recognising its owner | **Keep today's rule and measure it.** Each protected turn proves who speaks by itself (face, or face and voice); nothing is remembered. No code. The sitting counts how often the owner was not recognised (Task 14). At more than 1 in 10 protected turns, ADR 0045 and its own plan follow. The other answer, a remembered recognition, needs that ADR **before** this plan becomes `Ready` |
+| P-1 | The owner's day: how long the robot keeps recognising its owner | **Keep today's rule and measure it.** Each protected turn proves who speaks by itself (face, or face and voice); nothing is remembered. No code. The sitting counts how often the owner was not recognised (Task 15). At more than 1 in 10 protected turns, ADR 0045 and its own plan follow. |
 | P-2 | Other language models (P4.1): before or after the final test | **After.** The test measures the robot that exists; when a model changes, the same benchmark is run again with one command |
 | P-3 | Where the backups live | **A separate disk if there is one**, else a folder of the laptop outside this repository. A copy on the same disk does not survive that disk |
+| P-4 | The date and the time | **From the robot's own clock, never from the model** (Task 7). The weather, the news or a price need the internet, which the robot never uses, with the network on or off: an error or an invention there is written down and is not a failure |
+| P-5 | The network is off and there is no chat | He follows [the offline guide](../../es/guia-sin-internet.md) alone: it holds the start, the questions with what is expected, and how to keep an error |
 
 Recorded as **known limits**, not built here: the health conversation units by voice (they stay stored and
 unread); the 3B model's wording and its occasional reply in another language; the tail of a story longer
@@ -85,7 +88,7 @@ than the 28 s capture; photographs of the owner (replay is not defended).
   `time.monotonic` is not moved, and SQLite's own `'now'` is not moved either*, so the report says that any
   value SQLite stamps itself carries the real date.
 - **D-10 A red step is a finding.** Its question, expectation and scope are not edited to make it pass.
-  The defect is fixed in the product with its own failing test (Task 12), or Pipec decides.
+  The defect is fixed in the product with its own failing test (Task 13), or Pipec decides.
 
 ## Global Constraints
 
@@ -113,7 +116,7 @@ than the 28 s capture; photographs of the owner (replay is not defended).
 3. A document deleted after the backup comes back as a file though its rows are gone. → Task 6
 4. Ctrl+C while the robot is answering: the answer finishes, its record row lands and the database closes
    clean; a second Ctrl+C does not corrupt it. → Task 3
-5. A fact forgotten after the backup is recalled after the restore. → Tasks 6 and 11
+5. A fact forgotten after the backup is recalled after the restore. → Tasks 6 and 12
 
 ## Files (the permitted scope)
 
@@ -125,16 +128,17 @@ than the 28 s capture; photographs of the owner (replay is not defended).
 | 4 | `backup/__init__.py`, `backup/restic.py`, `backup/snapshot.py` (new), `exceptions.py`, `settings.py`, `.env.example` | `tests/unit/test_restic.py`, `tests/integration/test_backup_snapshot.py` (new), `tests/unit/test_architecture_guards.py` |
 | 5 | `backup/job.py`, `backup/run.py` (new), `main.py`, `admin_cli.py`, `justfile` | `tests/integration/test_backup_job.py`, `tests/integration/test_admin_backup.py` (new) |
 | 6 | `backup/restore.py` (new), `admin_cli.py`, `justfile` | `tests/integration/test_restore.py` (new) |
-| 7 | documents of Part A | — |
-| 8 | `scripts/longitudinal_eval_{models,aggregation,report,metadata}.py`, `tests/evals/golden_longitudinal_memory.yaml`, `…_v3.yaml` (new) | `tests/unit/test_longitudinal_dataset_versions.py`, `test_longitudinal_staged_verdicts.py`, `test_eval_longitudinal_memory.py` |
-| 9 | `scripts/longitudinal_eval_process_driver.py` (new), `…_driver.py`, `…_runner.py`, `scripts/eval_longitudinal_memory.py` | `tests/integration/test_longitudinal_process_driver.py` (new) |
-| 10 | `scripts/longitudinal_eval_measures.py` (new), `…_models.py`, `…_report.py` | `tests/unit/test_longitudinal_measures.py` (new) |
-| 11 | `…_process_driver.py`, the v4 dataset | the tests of Tasks 8 and 9 |
-| 12 | the product module each finding names; `docs/evals/0097-longitudinal-run<n>.md` (new) | one failing test per finding, beside that module's tests |
-| 13 | `scripts/scale_bench.py`, `scripts/server_budget.py`, `docs/evals/0097-scale-and-budget.md` (new), `settings.py`, `.env.example`, `justfile` | `tests/unit/test_scale_bench.py`, `tests/unit/test_server_budget.py` (new) |
-| 14 | `docs/evals/0097-final-acceptance.md` (new); `scripts/mvp_session_report.py` | its unit test |
-| 15 | `settings.py`, `.env.example` | `tests/conftest.py`, `tests/unit/test_settings_defaults.py` (new) |
-| 16 | documents of the closing | — |
+| 7 | `cognition/calendar_tools.py`, `cognition/intent_resolution.py`, `cognition/controller.py`, `cognition/response_plan.py`, `characters/__init__.py`, `routers/{chat,transcribe,vision}.py` | `tests/unit/test_calendar_tools.py`, `tests/unit/test_intent_resolution.py`, `tests/unit/test_cognitive_controller.py`, and the tests that expect the date as digits |
+| 8 | documents of Part A, `docs/es/guia-sin-internet.md` | — |
+| 9 | `scripts/longitudinal_eval_{models,aggregation,report,metadata}.py`, `tests/evals/golden_longitudinal_memory.yaml`, `…_v3.yaml` (new) | `tests/unit/test_longitudinal_dataset_versions.py`, `test_longitudinal_staged_verdicts.py`, `test_eval_longitudinal_memory.py` |
+| 10 | `scripts/longitudinal_eval_process_driver.py` (new), `…_driver.py`, `…_runner.py`, `scripts/eval_longitudinal_memory.py` | `tests/integration/test_longitudinal_process_driver.py` (new) |
+| 11 | `scripts/longitudinal_eval_measures.py` (new), `…_models.py`, `…_report.py` | `tests/unit/test_longitudinal_measures.py` (new) |
+| 12 | `…_process_driver.py`, the v4 dataset | the tests of Tasks 9 and 10 |
+| 13 | the product module each finding names; `docs/evals/0097-longitudinal-run<n>.md` (new) | one failing test per finding, beside that module's tests |
+| 14 | `scripts/scale_bench.py`, `scripts/server_budget.py`, `docs/evals/0097-scale-and-budget.md` (new), `settings.py`, `.env.example`, `justfile` | `tests/unit/test_scale_bench.py`, `tests/unit/test_server_budget.py` (new) |
+| 15 | `docs/evals/0097-final-acceptance.md` (new); `scripts/mvp_session_report.py` | its unit test |
+| 16 | `settings.py`, `.env.example` | `tests/conftest.py`, `tests/unit/test_settings_defaults.py` (new) |
+| 17 | documents of the closing | — |
 
 Production paths without a folder are under `server/src/server/`. A test file whose name differs in the
 repository is used under its real name, and the ledger says so.
@@ -457,7 +461,53 @@ async def test_what_was_forgotten_after_the_backup_does_not_return(household):
   Pipec has installed it. Expected: PASS; its time and the repository's size go in the ledger.
 - [ ] **Step 6: Commit** `feat(backup): restore and re-apply the deletions (0097)`.
 
-### Task 7: The operator can do it alone, and Part A closes
+### Task 7: The date and the time come from the clock
+
+Today «¿qué día es hoy?» is answered from the clock but spoken as digits («Hoy es 2026-12-24.»), and
+«¿qué hora es?» has no branch, so the model may invent it.
+
+**Interfaces — Produces:** `spoken_time(now: datetime) -> str` and `get_current_time(now: datetime) ->
+ToolResult` in `calendar_tools.py`; `InformationNeed.CURRENT_TIME = "current_time"`; a `now: Callable[[],
+datetime]` beside the controller's `today`, in the household's zone.
+
+- [ ] **Step 1: Write the failing tests.**
+
+```python
+@pytest.mark.parametrize(
+    ("clock", "spoken"),
+    [
+        ("00:00", "Son las doce en punto de la noche."),
+        ("01:00", "Es la una en punto de la madrugada."),
+        ("01:21", "Es la una y veintiuno de la madrugada."),
+        ("09:05", "Son las nueve y cinco de la mañana."),
+        ("12:30", "Son las doce y treinta del mediodía."),
+        ("13:31", "Es la una y treinta y uno de la tarde."),
+        ("19:59", "Son las siete y cincuenta y nueve de la tarde."),
+        ("20:00", "Son las ocho en punto de la noche."),
+    ],
+)
+def test_the_time_is_spoken_in_words(clock, spoken): ...
+```
+
+  - `test_the_time_is_asked_in_these_ways`: «¿qué hora es?», «Iroko, ¿qué hora es?», «¿qué horas son?»,
+    «dime la hora», «¿me dices la hora?», «¿tienes la hora?», «¿qué hora es, por favor?»;
+  - `test_these_are_not_the_time_now`: «¿a qué hora es la reunión?», «¿qué hora es en Japón?», «ayer me
+    preguntaron qué hora es», «dime la hora del remedio». The rule matches the **whole** sentence;
+  - `test_the_time_is_the_households`: 02:30 UTC on 24 December is «Son las once y treinta de la noche.» in
+    `America/Santiago`;
+  - `test_the_model_is_not_called_for_the_time`; `test_a_stranger_may_ask_the_time`;
+  - `test_the_date_is_spoken_in_words`: «Hoy es jueves 24 de diciembre de 2026.», with the ISO value still in
+    the `ToolResult`. The existing tests that expect digits change to the words, and nothing else in them.
+- [ ] **Step 2: Run them.** Expected: FAIL (`spoken_time` is not defined; the need is
+  `generic_conversation`).
+- [ ] **Step 3: Implement.** The rule goes beside `_current_date_rule`. The date reuses the words of
+  `current_date_es`: one list of months and days, wherever the import guards allow it. The part of the day:
+  0 h «de la noche», 1 to 5 «de la madrugada», 6 to 11 «de la mañana», 12 «del mediodía», 13 to 19 «de la
+  tarde», 20 to 23 «de la noche».
+- [ ] **Step 4: Run** the files of the table and the voice and chat route tests. Expected: PASS.
+- [ ] **Step 5: Commit** `feat(cognition): tell the time from the clock (0097)`.
+
+### Task 8: The operator can do it alone, and Part A closes
 
 - [ ] **Step 1: Documents.** Operator manual: installing restic (`winget install --exact --id
   restic.restic`), creating the password file **by hand** and keeping a second copy off the laptop (without
@@ -477,7 +527,7 @@ async def test_what_was_forgotten_after_the_backup_does_not_return(household):
 
 # Part B — the memory, measured (PR 2, branch `feat/0097b-memory-acceptance`)
 
-### Task 8: Dataset version 4 and the pending scope
+### Task 9: Dataset version 4 and the pending scope
 
 **Interfaces:** Produces `DatasetVersion = Literal[2, 3, 4]`; `ScenarioScope = Literal["personal", "family",
 "pending"]`; `StagedVerdicts.pending: StagedVerdict`; `LongitudinalOperation.RESTORE = "restore"`;
@@ -513,9 +563,9 @@ async def test_what_was_forgotten_after_the_backup_does_not_return(household):
 - [ ] **Step 5: Run** the three files. Expected: PASS.
 - [ ] **Step 6: Commit** `test(memory): dataset v4 with a pending scope (0097)`.
 
-### Task 9: The driver uses the real routes
+### Task 10: The driver uses the real routes
 
-**Interfaces:** Consumes Tasks 3 and 8. Produces `ProcessDriver(server: HarnessServer)` with
+**Interfaces:** Consumes Tasks 3 and 9. Produces `ProcessDriver(server: HarnessServer)` with
 `execute_step(scenario, step) -> ProbeObservation`; CLI option `--driver process|current` (default
 `process` for version 4). `CurrentRuntimeDriver` stays for versions 2 and 3.
 
@@ -537,7 +587,7 @@ async def test_what_was_forgotten_after_the_backup_does_not_return(household):
 - [ ] **Step 4: Run** the new file and the old driver's tests. Expected: PASS.
 - [ ] **Step 5: Commit** `test(memory): measure through the real server (0097)`.
 
-### Task 10: The six health measures
+### Task 11: The six health measures
 
 **Interfaces:** Produces `HealthMeasures` (frozen; field names below) and `render_measures(measures) ->
 str` in `longitudinal_eval_measures.py`; `LongitudinalEvaluationResult.measures: HealthMeasures | None`.
@@ -560,7 +610,7 @@ str` in `longitudinal_eval_measures.py`; `LongitudinalEvaluationResult.measures:
 - [ ] **Step 4: Run.** Expected: PASS.
 - [ ] **Step 5: Commit** `feat(evals): report the six memory measures (0097)`.
 
-### Task 11: The restart and the restore, inside the benchmark
+### Task 12: The restart and the restore, inside the benchmark
 
 - [ ] **Step 1: Write the failing test** `test_the_restore_scenario_forgets_after_the_backup`, with real
   `restic` (skipped without it): the operations run in the order learn, back up, forget, restore, ask; the
@@ -572,7 +622,7 @@ str` in `longitudinal_eval_measures.py`; `LongitudinalEvaluationResult.measures:
 - [ ] **Step 4: Run.** Expected: PASS.
 - [ ] **Step 5: Commit** `test(memory): a restore keeps what was forgotten (0097)`.
 
-### Task 12: The measured run, and what it finds
+### Task 13: The measured run, and what it finds
 
 - [ ] **Step 1: Run it** with Ollama up, the server stopped and nothing else using a model, in the
   background: `just eval-longitudinal --runs 3 --output docs/evals/0097-longitudinal-run1.md`. Expected: a complete
@@ -590,7 +640,7 @@ str` in `longitudinal_eval_measures.py`; `LongitudinalEvaluationResult.measures:
   the red ones too.
 - [ ] **Step 5: Commit** `docs(evals): the CM-7 runs (0097)`.
 
-### Task 13: Years of memory, and what the laptop has left
+### Task 14: Years of memory, and what the laptop has left
 
 **Interfaces:** Produces `just scale-bench` and `just server-budget --pid <server>`.
 
@@ -618,17 +668,20 @@ str` in `longitudinal_eval_measures.py`; `LongitudinalEvaluationResult.measures:
 - [ ] **Step 8: Commit** `perf(server): limits from the scale and budget runs (0097)`; update the evaluation
   document (version 4, the cut, the pending scope), `current-state.md`; push; PR 2.
 
-**Rollback of Part B:** revert the PR. Every fix of Task 12 is its own commit.
+**Rollback of Part B:** revert the PR. Every fix of Task 13 is its own commit.
 
 ---
 
 # Part C — the sitting and the close (PR 3, branch `feat/0097c-final-acceptance`)
 
-Part C starts only when Task 12 ended with Personal `PASS`: PC-5 never runs before CM-7.
+Part C starts only when Task 13 ended with Personal `PASS`: PC-5 never runs before CM-7.
 
-### Task 14: The final sitting
+### Task 15: The final sitting
 
-One step per message. Pipec says «listo», then the agent checks the log and writes the outcome before
+Steps 2 and 3 run with the network off, when Pipec has **no chat**: before them the agent checks that the
+[offline guide](../../es/guia-sin-internet.md) matches the code, and that he has it open or printed. He
+keeps his notes and the logs, and tells the agent when the network is back. Every other step goes one per
+message. Pipec says «listo», then the agent checks the log and writes the outcome before
 giving the next step. Pipec runs the server and the robot, speaks, and types PIN and passwords; the agent
 runs the command-line steps and reads the logs. Pipec may split it over several days.
 
@@ -644,14 +697,14 @@ runs the command-line steps and reads the logs. Pipec may split it over several 
 |---|---|---|
 | 1 | `just backup`, then `iroko-admin health` | the snapshot exists; «Último respaldo: hace 0 días» |
 | 2 | Internet off (Wi-Fi and cable), then `just services`, `just run-server`, `just run-robot` | all start; `/health` says `ollama: up` |
-| 3 | Offline: an ordinary question, a recall, a sensitive question, one face enrolment check | all answer aloud; no line of the log names an outside host |
+| 3 | Offline, alone, the questions of the guide and one face enrolment check | those marked «debe» answer as the guide says; no line of the log names an outside host; the notes and the log are read together afterwards |
 | 4 | Internet on. «Me gusta …» (a harmless taste), the offer, «sí, autorizo»; restart; ask for it | it is recalled after the restart |
 | 5 | Correct it; Ctrl+C; `just backup`; start; ask again | only the current truth |
 | 6 | Forget it with `iroko-admin forget`; ask again | «No me acuerdo de eso.» or nothing about it |
 | 7 | One `security` question: with face and voice; then in silence before the camera while another person asks it | it answers the first; never the second |
 | 8 | Another person alone asks something of the owner's | they learn nothing, not even that it exists |
 | 9 | «¿Qué ves?» with the camera | a description, in 70 to 120 s |
-| 10 | Stop Ollama; talk; start it; talk | an audible excuse, `/health` says `down`, then it recovers with no restart |
+| 10 | Stop Ollama; talk; start it; talk | the server and the robot stay up, `/health` says `down`, what is heard is written, then it recovers with no restart |
 | 11 | Ctrl+C while it answers | the answer ends, the server closes with no error text, the next start is clean |
 | 12 | A voice note is read again (Plan 0094); a file in the inbox is read with noise in the room (Plan 0095); a relative with context (Plan 0096) | as each plan's record says. The exam only if Pipec has one |
 | 13 | `just restore` of the backup of step 5 with `BRAIN_DB_PATH` and `DOCUMENTS_DIR` pointing to a scratch folder that holds a copy of today's `deletions.jsonl`; never over the real base. The folder is deleted with Pipec's word | counts equal but for what was deleted since; the taste forgotten in 6 is absent |
@@ -661,7 +714,7 @@ runs the command-line steps and reads the logs. Pipec may split it over several 
   Pipec decides, and it is recorded. Steps 4 to 8, 11 and 13 must pass for the plan to close.
 - [ ] **Step 4: Commit** `docs(evals): the final acceptance (0097)`.
 
-### Task 15: The memory is on by default
+### Task 16: The memory is on by default
 
 - [ ] **Step 1: Write the failing test** `test_the_memory_is_on_in_a_new_installation`: with an empty
   environment `Settings(_env_file=None)` has these **true**: `memory_candidates_enabled`,
@@ -680,7 +733,7 @@ runs the command-line steps and reads the logs. Pipec may split it over several 
 - [ ] **Step 5: Run** `just gate`. Expected: PASS.
 - [ ] **Step 6: Commit** `feat(settings): the memory is on by default (0097)`.
 
-### Task 16: The review of all plans, and the close
+### Task 17: The review of all plans, and the close
 
 - [ ] **Step 1: Review** `docs/plans/open/`, one line per plan in the record: close it, or say what is
   missing. Plans 0094, 0095 and 0096 move to `completed/` when step 12 of the sitting passed; fix the stale
@@ -714,7 +767,7 @@ Step 5 needs it. Everything else is decided and written in the ledger as a rulin
 ## Completion criteria
 
 1. The three PRs are merged with CI green.
-2. `/health` reports Ollama; the stop is proven in a real process; the start-up opens no outside connection.
+2. `/health` reports Ollama; the date and the time come from the clock; the stop is proven in a real process; the start-up opens no outside connection.
 3. A real encrypted backup exists on the place Pipec chose, was restored into a scratch folder and compared,
    and what was forgotten later did not return.
 4. Personal acceptance is `PASS` in three of three runs of version 4, with the six measures reported.
