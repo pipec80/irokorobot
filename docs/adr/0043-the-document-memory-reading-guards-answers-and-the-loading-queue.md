@@ -276,6 +276,21 @@ sections per background tick (F-9).
 *Note (Plan 0094, 2026-12-15):* F-8 is settled: a link that only points no longer refuses a PDF
 ([ADR 0042](0042-the-threat-model-of-a-loaded-file.md) decision 6).
 
+*Note (Plan 0094, 2026-12-23):*
+
+- **F-9 is settled:** one idle tick embeds until nothing is left or `DOCUMENT_BACKFILL_BUDGET_S` is
+  spent (149 sections in 42 s on hardware).
+- **F-17 is partly settled:** audio and video are cut into sections of about 160 characters, which
+  decision 5 may lengthen: a sentence with a prohibition or an exception keeps the one it governs,
+  up to the 1,200 of any section. A note with a «no» right before the answer is still a pointer.
+- **F-5 is partly settled:** in a question over every document, a hit found by its words must hold
+  two content words of the question, or one when the meaning is near (distance under 0.36; Pipec
+  chose it on a bench, 23 of 26 right). A loose question about a birthday can still quote an
+  unrelated text. A named document, a follow-up and a section in another language keep the old rule.
+- **Decision 5, two additions, no model:** a web address is said as «un enlace», with the guards
+  reading both the written and the spoken form; and for «¿qué es X?» a sentence that defines X is
+  quoted before one that only names it.
+
 ## Alternatives considered
 
 - **Keep the per-document PDF decision and raise its caps:** a mixed file would still lose its
@@ -322,7 +337,7 @@ sections per background tick (F-9).
 | Several documents with the same or near title («epicrisis médica 1, 2, 3»): the review's title rule and how a question picks one | **Done** in Plan 0093 (Tasks 7 and 11) |
 | Asking which documents are stored («¿qué documentos tienes?»); a follow-up that names no document («¿qué dice el informe sobre …?») | **Done** in Plan 0093 (Tasks 12 and 13) |
 | A sensitive held title asked with no cue still reaches the model | A later plan on the document voice paths (deviation 2 of Plan 0093) |
-| PDFs with link annotations refused whole (F-8) and the other findings of Plan 0093's sitting | Pipec's decision and the owners in the [acceptance record](../evals/0093-document-queue-acceptance.md) |
+| The findings of Plan 0093's sitting that Plan 0094 did not take (F-1 to F-4, F-6, F-10, F-13 to F-16) | Their owners in the [acceptance record](../evals/0093-document-queue-acceptance.md) |
 
 ## Review
 

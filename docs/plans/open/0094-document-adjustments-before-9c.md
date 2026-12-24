@@ -4,7 +4,12 @@
 > superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`)
 > syntax for tracking.
 
-> **Status:** **Ready** (2026-12-15). Written the same day with the writing-plans skill and
+> **Status:** **Implemented** (2026-12-23). Hardware steps 1 and 4 passed; step 2 is repeated and
+> step 3 is run in the last sitting of the line, with every other human check (Pipec, 2026-12-23), so
+> the plan stays under `open/` until then ([record](../../evals/0094-document-adjustments-acceptance.md)).
+> Three tasks were added during the execution and exit criteria 4 and 5 were amended (below).
+>
+> **Was Ready** (2026-12-15). Written the same day with the writing-plans skill and
 > reviewed once against the code by an independent reviewer (its findings are folded in); Pipec
 > approved P-1 to P-4 with every recommended option («Sí, apruebo»). Plan 0093 is closed and is not
 > reopened: this plan takes eight of its findings and nothing else. Executed on
@@ -356,6 +361,19 @@ text `_ACTIVE` is unchanged.
 - [ ] **Step 3:** Fix it only if the cause is a shared fixture or global that Tasks 1-6 touch; then
   commit `test: <what> no longer depends on the order (0094)`. Otherwise no code change.
 
+### Tasks added during the execution (approved by Pipec)
+
+- **Task 9 (2026-12-22): an exception in its own sentence.** «Dale dos cucharadas. Salvo si tiene
+  fiebre.» is quoted whole, in documents, recordings and the paper answer.
+- **Task 10 (2026-12-23): a web address is said as «un enlace».** `memory/spoken_links.py`. In doubt
+  the text is said: a lost word of a health text is worse than a heard address.
+- **Task 11 (2026-12-23): «¿qué es X?» gets the definition.** `cognition/definition_cues.py`; a
+  sentence that defines the term goes first, with no model.
+
+Task 7 ended in a change after all: the tests that hold a real child process carry the marker
+`process` and `just test` runs them in a second, serial pass. The audit ignores one Pillow advisory
+with no fixed version (CVE-2026-137940), whose module the project never uses.
+
 ### Task 8: Gate, hardware, close
 
 - [ ] **Step 1:** `just gate`. Expected: green; saved to `.superpowers/sdd/0094/gate-final.log`.
@@ -381,9 +399,11 @@ text `_ACTIVE` is unchanged.
    all-sources cue; «según mi papel en …» stays no cue.
 3. The F-12 and F-18 sentences are replaced; the existing guard tests and the Review Focus 3-4
    sentences are unchanged; a run of equal replacements is spoken once.
-4. The two F-5 phrases quote nothing unrelated under both gates; a hit holding two content words
-   still passes; named-title and dose tests pass.
-5. Audio and video sections are at most 160 characters (a longer sentence stays whole); a voice note
+4. *Amended (Pipec, 2026-12-22):* in a question over every document a hit found by its words holds two
+   content words, or one when its distance is under 0.36. The voice-note phrase of F-5 quotes nothing
+   unrelated; the birthday phrase still can (accepted). Named-title and dose tests pass.
+5. Audio and video sections are at most 160 characters (a longer sentence stays whole, and one with a
+   prohibition or an exception keeps what it governs, up to 1,200); a voice note
    with negations is read, in a test and on hardware; only audio and video sources are re-read.
 6. One idle tick embeds until nothing is stored or `DOCUMENT_BACKFILL_BUDGET_S` is spent; a turn
    waits at most one batch; on hardware the manual's 105 sections have vectors within 5 minutes of
