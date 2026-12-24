@@ -5,7 +5,7 @@ spent, and the stream keeps reply mode only when the request was a reply. Audio 
 WAV · 16000 Hz · mono · int16.
 """
 
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 import json
@@ -16,12 +16,14 @@ from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 import pytest
+from server.cognition.clock import utc_now
 from server.cognition.identity import PersonRecord
 from server.cognition.identity_sessions import IdentitySessionRegistry
 from server.cognition.owner_authentication import OwnerUnlockService, owner_unlock_service
 from server.cognition.response_plan import UNCLEAR_SPEECH_PHRASE
 from server.dependencies import get_owner_unlock_service
 from server.exceptions import UnclearSpeechError
+from server.idle_gate import idle_gate
 from server.main import app
 from server.memory.entity_labels import get_person_label
 from server.memory.household_authorization import get_active_role
@@ -107,6 +109,50 @@ def test_an_empty_transcript_is_still_a_422(
     )
 
     assert response.status_code == 422
+
+
+@pytest.fixture
+def quiet_house() -> Iterator[None]:
+    """The process's gate, armed and quiet for an hour, as at night with the robot on."""
+    idle_gate.started(utc_now() - timedelta(hours=1))
+    yield
+    idle_gate.stopped()
+
+
+@pytest.mark.integration
+@pytest.mark.usefixtures("quiet_house")
+@pytest.mark.parametrize("path", ["/transcribe", "/transcribe/stream"])
+@pytest.mark.parametrize("heard", ["", None], ids=["empty", "unclear"])
+def test_noise_does_not_restart_the_quiet_period(
+    client: TestClient,
+    silence_wav_bytes: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    heard: str | None,
+) -> None:
+    """Plan 0095, F-16: the document queue keeps reading while the house makes noise."""
+    if heard is not None:
+        monkeypatch.setattr(stt, "transcribe", AsyncMock(return_value=heard))
+
+    response = client.post(path, files={"audio": ("a.wav", silence_wav_bytes, "audio/wav")})
+
+    assert response.status_code == (422 if heard == "" else 200)
+    assert idle_gate.is_idle(utc_now())
+
+
+@pytest.mark.integration
+@pytest.mark.usefixtures("quiet_house")
+@pytest.mark.parametrize("path", ["/transcribe", "/transcribe/stream"])
+def test_a_short_real_answer_restarts_the_quiet_period(
+    client: TestClient, silence_wav_bytes: bytes, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """«Sí» is a turn: it reaches the controller (here the double that raises) and counts."""
+    monkeypatch.setattr(stt, "transcribe", AsyncMock(return_value="sí"))
+
+    with pytest.raises(AssertionError, match="the controller"):
+        client.post(path, files={"audio": ("a.wav", silence_wav_bytes, "audio/wav")})
+
+    assert not idle_gate.is_idle(utc_now())
 
 
 @pytest.fixture

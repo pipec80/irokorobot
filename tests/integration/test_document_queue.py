@@ -28,7 +28,7 @@ import httpx
 import numpy as np
 from PIL import Image
 import pytest
-from server.idle_gate import IdleGate
+from server.idle_gate import IdleGate, InFlightMiddleware, heard_nothing
 from server.memory import (
     document_gate,
     document_jobs,
@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from server.memory.document_gate import DocumentFileFormat, FormatRule
     from server.memory.document_range import UnitSink
     from server.memory.document_range_media import Transcribe
+    from server.request_context import Receive, Scope, Send
 
 pytestmark = [pytest.mark.integration, pytest.mark.process]
 
@@ -942,6 +943,33 @@ async def test_a_request_mid_batch_kills_the_child_and_the_units_are_read_again_
     assert resumed.calls[0] == (2, _BATCH)  # read again from where it stopped
     assert await _state(job_id) == "read"
     assert [text for _index, text, _confidence in await _unit_texts(job_id)] == texts
+
+
+async def test_noise_mid_batch_interrupts_it_and_the_next_tick_goes_on_without_waiting(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Plan 0095, F-16: a request always comes first, but noise costs no quiet period."""
+
+    async def noise(scope: Scope, _receive: Receive, _send: Send) -> None:
+        await asyncio.sleep(0)  # long enough for the batch to see the request
+        heard_nothing(scope)
+
+    texts = _pages(9)
+    stalled = _use(monkeypatch, _Fake(texts, stall_after=2))
+    job_id = await _queue_job(world)
+    served = InFlightMiddleware(noise, gate=world.gate, clock=lambda: _DAY)
+
+    tick = asyncio.create_task(document_queue.run_tick(_DAY, world.transcribe, world.http_client))
+    await asyncio.wait_for(stalled.started.wait(), timeout=5)
+    await served({"type": "http", "path": "/transcribe"}, AsyncMock(), AsyncMock())
+    await asyncio.wait_for(tick, timeout=5)
+
+    assert stalled.saw_cancel
+    assert (await _row(job_id))[:3] == ("reading", "light", 2)
+    resumed = _use(monkeypatch, _Fake(texts))
+    await _tick(world, _DAY, 3)
+    assert resumed.calls[0] == (2, _BATCH)
+    assert await _state(job_id) == "read"
 
 
 async def test_a_job_killed_at_a_unit_and_resumed_after_a_restart_has_the_same_units(

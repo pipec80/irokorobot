@@ -9,12 +9,18 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 import httpx
 import pytest
-from server.idle_gate import PROBE_PATHS, IdleGate, InFlightMiddleware, idle_gate
+from server.idle_gate import (
+    PROBE_PATHS,
+    IdleGate,
+    InFlightMiddleware,
+    heard_nothing,
+    idle_gate,
+)
 from server.settings import Settings, settings
 
 from server import main
@@ -284,6 +290,61 @@ def test_a_request_that_ends_in_an_error_still_starts_the_quiet_period() -> None
 
     with TestClient(_app(gate, routes), raise_server_exceptions=False) as client:
         client.get("/boom")
+
+    assert not gate.is_idle(_T0 + _QUIET - timedelta(seconds=1))
+    assert gate.is_idle(_T0 + _QUIET)
+
+
+@pytest.mark.api
+@pytest.mark.parametrize("refused", [False, True], ids=["answered", "refused"])
+def test_a_request_that_heard_nothing_leaves_the_quiet_period_where_it_was(refused: bool) -> None:
+    """House noise is no turn (Plan 0095, F-16): a 422 of silence and a «no te entendí»."""
+    gate = _gate()
+    gate.started(_T0 - 10 * _QUIET)
+
+    def routes(app: FastAPI) -> None:
+        @app.get("/noise")
+        def noise(request: Request) -> dict[str, bool]:
+            heard_nothing(request.scope)
+            if refused:
+                raise HTTPException(status_code=422, detail="canary")
+            return {"ok": True}
+
+    with TestClient(_app(gate, routes)) as client:
+        assert client.get("/noise").status_code == (422 if refused else 200)
+
+    assert not gate.busy.is_set()
+    assert gate.is_idle(_T0)
+
+
+@pytest.mark.api
+async def test_noise_beside_a_real_turn_does_not_hide_the_turn() -> None:
+    """The mark belongs to one request, whichever of the two ends last."""
+    gate = _gate()
+    gate.started(_T0 - 10 * _QUIET)
+    release = asyncio.Event()
+    entered = asyncio.Event()
+
+    def routes(app: FastAPI) -> None:
+        @app.get("/noise")
+        async def noise(request: Request) -> dict[str, bool]:
+            heard_nothing(request.scope)
+            entered.set()
+            await release.wait()
+            return {"ok": True}
+
+        @app.get("/turn")
+        async def turn() -> dict[str, bool]:
+            return {"ok": True}
+
+    transport = httpx.ASGITransport(app=_app(gate, routes))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        pending = asyncio.create_task(client.get("/noise"))
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        await client.get("/turn")
+        assert gate.busy.is_set()  # the noise is still in flight
+        release.set()
+        await asyncio.wait_for(pending, timeout=5)
 
     assert not gate.is_idle(_T0 + _QUIET - timedelta(seconds=1))
     assert gate.is_idle(_T0 + _QUIET)

@@ -9,7 +9,8 @@ request in flight, a quiet period*.
 The gate owns the two conditions that live in this process:
 
 * no request in flight (``InFlightMiddleware`` counts them), and
-* ``DOCUMENT_QUEUE_QUIET_S`` since the later of start-up and the last turn that ended.
+* ``DOCUMENT_QUEUE_QUIET_S`` since the later of start-up and the last turn that ended (a request
+  marked by ``heard_nothing`` is no turn).
 
 The third, no open conversation record, is a database read (``has_open_record``), so it stays
 with the callers (``conversation_jobs.run_once`` and the document queue): this module imports
@@ -33,10 +34,12 @@ if TYPE_CHECKING:
 
     from server.request_context import ASGIApp, Receive, Scope, Send
 
-__all__ = ["PROBE_PATHS", "IdleGate", "InFlightMiddleware", "idle_gate"]
+__all__ = ["PROBE_PATHS", "IdleGate", "InFlightMiddleware", "heard_nothing", "idle_gate"]
 
 #: Liveness and readiness are polled by a supervisor, not asked by a person: they are not turns.
 PROBE_PATHS: Final = frozenset({"/health", "/ready"})
+#: The key of ``scope["state"]`` that ``heard_nothing`` sets and the middleware reads.
+_HEARD_NOTHING: Final = "heard_nothing"
 #: The ASGI scope types that are a person (or the robot) talking to the server.
 _COUNTED_SCOPES: Final = frozenset({"http", "websocket"})
 
@@ -104,6 +107,18 @@ class IdleGate:
 idle_gate: Final = IdleGate(timedelta(seconds=settings.document_queue_quiet_s))
 
 
+def heard_nothing(scope: Scope) -> None:
+    """Mark the request as one in which nobody was heard: it does not restart the quiet period.
+
+    House noise reaches the voice routes as an empty or an unclear transcript (Plan 0095, F-16);
+    each one restarted the two minutes, so the document queue never read with the robot on.
+
+    Args:
+        scope: The request's ASGI scope (``request.scope``).
+    """
+    scope.setdefault("state", {})[_HEARD_NOTHING] = True
+
+
 class InFlightMiddleware:
     """Count every request in flight on a gate, until its response is fully sent.
 
@@ -141,9 +156,12 @@ class InFlightMiddleware:
         if scope["type"] not in _COUNTED_SCOPES or scope.get("path") in PROBE_PATHS:
             await self.app(scope, receive, send)
             return
+        # The one dict every layer below shares, even where Starlette copies the scope.
+        state = scope.setdefault("state", {})
         self._gate.request_started()
         try:
             await self.app(scope, receive, send)
         finally:
             self._gate.request_finished()
-            self._gate.turn_ended(self._clock())
+            if not state.get(_HEARD_NOTHING):
+                self._gate.turn_ended(self._clock())
