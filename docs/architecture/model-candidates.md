@@ -132,7 +132,7 @@ be confirmed. Naturalness is judged by listening; no document backs it for Spani
 |---|---|---|---|
 | Scene, today | `qwen3-vl:2b-instruct` (Ollama) | Apache-2.0 | 70 to 110 s per image on this laptop |
 | Scene, lighter | SmolVLM2 (256M, 500M, 2.2B), LFM2-VL / LFM2.5-VL (450M, 1.6B), moondream2 | Apache-2.0; LFM licence to check | Far fewer image tokens: possibly an order of magnitude faster on the CPU (estimate, not measured); weaker in Spanish; llama.cpp, Ollama unconfirmed |
-| Read printed text | PP-OCRv6 through RapidOCR (ONNX); GLM-OCR 0.9B | Apache-2.0; GLM to check | 0.2 to 2 s per image on a CPU in third-party benchmarks; ADR 0034 rejected a dedicated OCR "now", Plan 0090 decides it |
+| Read printed text | PP-OCRv6 through RapidOCR (ONNX); GLM-OCR 0.9B | Apache-2.0; GLM to check | 0.2 to 2 s per image on a CPU in third-party benchmarks; ADR 0034 rejected a dedicated OCR "now", Plan 0090 decides it. PP-OCRv6 *medium* was measured on 2026-12-24 and not adopted ([bench](../evals/0090-ocr-medium-bench.md)) |
 | Handwriting | any of the above | — | Hard for all: in a 2026 prescription test (English) no OCR reached 25 % exact match. Measured, never promised |
 | QR and barcodes | zxing-cpp | Apache-2.0 | Deterministic, milliseconds, Windows and ARM; no model |
 | Large multimodal | Nemotron 3.5 Bolt E4B, Gemma 4 E2B | — | Ollama tag about 7.9 GB / about 4.6 GB: do not fit this laptop; board candidates |
