@@ -219,7 +219,9 @@ async def test_each_source_lands_in_exactly_one_list_by_the_stage_that_changed(
     context = await _source(owner, _data("contexto"), _with("header-v1", "header-v0"))
     model = await _source(owner, _data("modelo"), _with("canary-embed", "canary-old"))
     extractor = await _source(owner, _data("extractor"), _with("pages-v2", "pages-v1"))
-    chunker = await _source(owner, _data("chunker"), _with("sections-v2", "sections-v1"))
+    chunker = await _source(
+        owner, _data("chunker"), _with("sections-v3", "sections-v2"), fmt="audio"
+    )
     both = await _source(
         owner, _data("ambos"), _with("header-v1", "header-v0").replace("pages-v2", "pages-v1")
     )
@@ -233,6 +235,48 @@ async def test_each_source_lands_in_exactly_one_list_by_the_stage_that_changed(
     assert plan.reread == [extractor, both, legacy]
     assert plan.without_original == [chunker]
     assert current not in {*plan.reembed, *plan.reread, *plan.without_original}
+
+
+async def test_a_chunker_change_rereads_only_audio_and_video(world: _World, owner: int) -> None:
+    """Plan 0094 P-4: the new cut is for recordings; every other source only moves its version."""
+    old = _with("sections-v3", "sections-v2")
+    pdf = await _source(owner, _data("papel"), old, fmt="pdf", bodies=("zzuno", "zzdos"))
+    audio = await _source(owner, _data("nota"), old, fmt="audio")
+    video = await _source(owner, _data("cinta"), old, fmt="video")
+    for data in ("papel", "nota", "cinta"):
+        _keep(world, _data(data))
+    calls: list[str] = []
+    async with _client(calls) as client:
+        assert await backfill_sections(client) == 4
+        calls.clear()
+
+        plan = await plan_rereads()
+        assert (plan.reembed, plan.reread, plan.without_original) == ([pdf], [audio, video], [])
+        assert await prepare_reembeds() == 0  # its header did not change: no section is forgotten
+        assert await backfill_sections(client) == 0
+        assert await complete_reembeds() == 1
+
+    assert calls == []
+    assert await _version_of(pdf) == _current()
+    assert await _models_of(pdf) == ["canary-embed", "canary-embed"]
+    assert [await _version_of(audio), await _version_of(video)] == [old, old]
+
+
+async def test_a_chunker_with_no_list_of_formats_rereads_every_format(
+    world: _World, owner: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A later chunker that names no formats is safe by default: every file is read again."""
+    source = await _source(owner, _data("otro"), _current(), fmt="pdf")
+    _keep(world, _data("otro"))
+    monkeypatch.setattr(
+        document_store,
+        "_PIPELINE_STAGES",
+        document_store._PIPELINE_STAGES.replace("sections-v3", "sections-v9"),
+    )
+
+    plan = await plan_rereads()
+
+    assert (plan.reembed, plan.reread) == ([], [source])
 
 
 async def test_a_source_that_needs_the_reader_again_but_has_no_file_to_come_from_is_not_listed(
@@ -766,7 +810,7 @@ async def test_a_re_read_whose_result_equals_what_is_stored_still_updates_the_ve
     data = _data("m")
     old_body = "zzreceta tibia del canario. zzhorno tibio del canario."
     await _source(
-        owner, data, _with("sections-v2", "sections-v1"), bodies=(old_body,)
+        owner, data, _with("pages-v2", "pages-v1"), bodies=(old_body,)
     )  # the same text the reader gives now
     _keep(world, data)
     _use(monkeypatch, _Fake([_PAGE]))

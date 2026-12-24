@@ -124,6 +124,7 @@ from server.memory.reading_offer import READING_SLOT, keep_reading
 from server.memory.recall_access import recall_reply
 from server.memory.recall_store import occurred_time_on
 from server.memory.sensitive_access import sensitive_reply
+from server.memory.spoken_links import say_links
 from server.memory.write_types import WriteChannel
 from server.pipeline import (
     _elapsed_ms,
@@ -813,8 +814,9 @@ def _reading_on() -> bool:
 
 
 def _cap_reading(text: str) -> str:
-    """The read text as it is spoken: at most ``_MAX_READING_CHARS`` (about 25 s of speech)."""
-    flat = " ".join(text.split())
+    """The read text as it is spoken: a web address said as a link, at most
+    ``_MAX_READING_CHARS`` (about 25 s of speech)."""
+    flat = say_links(" ".join(text.split()))
     if len(flat) <= _MAX_READING_CHARS:
         return flat
     return flat[: _MAX_READING_CHARS - 1].rsplit(" ", 1)[0] + "…"
@@ -845,7 +847,10 @@ def _text_reader(
         except VisionError as exc:
             logger.warning("Reading failed (%s)", type(exc).__name__)
             return ReadingReply(outcome=ReadingOutcome.FAILED)
-        if flags_secret(paper):
+        # Also as it is spoken: a link said apart from a code glued to it leaves it in the clear.
+        flat = " ".join(paper.split())
+        said = say_links(flat)
+        if flags_secret(paper) or (said != flat and flags_secret(said)):
             return ReadingReply(outcome=ReadingOutcome.SECRET)
         spoken = _cap_reading(paper)
         try:

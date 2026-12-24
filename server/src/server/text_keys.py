@@ -17,6 +17,7 @@ __all__ = [
     "comparison_key",
     "fold_name",
     "normalize_spanish",
+    "visible_text",
 ]
 
 #: Articles a spoken object may begin with; the comparison key drops them.
@@ -80,6 +81,11 @@ def normalize_spanish(message: str) -> str:
         character for character in decomposed if not unicodedata.combining(character)
     ).casefold()
     return _NON_WORD_RUN.sub(" ", stripped).strip()
+
+
+def visible_text(text: str) -> str:
+    """*text* without invisible format characters (a zero-width space splits no word)."""
+    return "".join(character for character in text if unicodedata.category(character) != "Cf")
 
 
 def comparison_key(phrase: str) -> str:

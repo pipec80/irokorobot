@@ -17,17 +17,22 @@ sentence is joined with the neighbour; the residual is a secret word more than o
 a value that starts the next section, which this deterministic guard does not see. A value
 introduced without its own secret word («y la del router es la siguiente.» | «Zorro4821») is not
 caught, cut or whole: the detector needs the secret word within eight words of the value.
+
+A recording's sections are short, so a code said with its label and repeated bare a little later
+would sit in a section with nothing to flag it: there, every section within ``SECTION_MAX_CHARS``
+characters of a flagged one is dropped too (a repeat farther away stays, as before).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from itertools import accumulate
 import re
 import time
 from typing import TYPE_CHECKING, Final
 
 from server.memory.document_clean import clean_document
-from server.memory.document_extract import DOUBTFUL_OCR_BELOW, DocumentRefusedError
+from server.memory.document_extract import DOUBTFUL_OCR_BELOW, MINUTES, DocumentRefusedError
 from server.memory.document_gate import EMPTY, NO_TEXT, NO_TEXT_IN_IMAGE
 from server.memory.document_secrets import flags_secret, flags_secret_joined
 from server.memory.document_sections import SECTION_MAX_CHARS, cut_sections
@@ -95,7 +100,8 @@ class IngestionReport:
         pages_empty: Pages with no text.
         pages_doubtful: OCR pages whose lowest line score is under ``DOUBTFUL_OCR_BELOW``.
         repeated_lines: Header and footer lines the cleaning removed.
-        sections_dropped: Sections not kept because they held a code, a key or an account number.
+        sections_dropped: Sections not kept because they held a code, a key or an account number
+            (in a recording, also the sections near one).
         seconds: Time from the start of the reading to the end of the cutting.
     """
 
@@ -216,6 +222,21 @@ def _flagged(sections: Sequence[NewSection]) -> set[int]:
     return dropped
 
 
+def _near(sections: Sequence[NewSection], flagged: set[int]) -> set[int]:
+    """The sections within ``SECTION_MAX_CHARS`` characters of a *flagged* one, those included.
+
+    The distance is the text between the two, on either side, the sections read one after the
+    other: what a single section of that size held together with the code.
+    """
+    ends = list(accumulate(len(section.body) + 1 for section in sections))
+    spans = [(end - len(s.body) - 1, end - 1) for s, end in zip(sections, ends, strict=True)]
+    return {
+        i
+        for i, (start, end) in enumerate(spans)
+        if any(max(start - spans[j][1], spans[j][0] - end) <= SECTION_MAX_CHARS for j in flagged)
+    }
+
+
 def _raw_text_flags(text: ExtractedText, touched: set[int | None], *, dropped: bool) -> bool:
     """Whether the raw, uncleaned text still holds a code the section checks did not drop.
 
@@ -249,6 +270,8 @@ def prepare_document(
     """
     cut = cut_sections(text, max_chars=SECTION_MAX_CHARS)
     dropped = _flagged(cut)
+    if text.format in MINUTES:
+        dropped = _near(cut, dropped)
     kept = [section for i, section in enumerate(cut) if i not in dropped]
     # Fail closed: a code the section and boundary checks missed refuses the document, and so does
     # the raw text (the cleaning can remove a label from its value).

@@ -48,9 +48,11 @@ typecheck:
     uv run pyright
 
 # Auditoría profunda de seguridad (Ruff S + pip-audit)
+# CVE-2026-137940 (Pillow, ImageMath): sin version corregida y el proyecto no usa ImageMath.
+# Quitar --ignore-vuln, aqui y en ci.yml, cuando salga la correccion (Plan 0094).
 audit:
     uv run ruff check --select S server/src robot/src
-    uv run pip-audit --local
+    uv run pip-audit --local --ignore-vuln CVE-2026-137940
     @echo "Security audit complete."
 
 # Gate de calidad completo antes de mergear a main (equivalente local de CI)
@@ -61,9 +63,10 @@ gate: lint typecheck test audit
 # 🧪 TESTING
 # -----------------------------------------------------------------------------
 
-# Ejecuta todos los tests en paralelo
+# Ejecuta todos los tests: en paralelo, y aparte y en serie los que abren un proceso con limite de tiempo
 test:
-    uv run pytest -n auto
+    uv run pytest -n auto -m "not process"
+    uv run pytest -n0 -m process
 
 # Ejecuta tests en modo debug (sin xdist, con output verbose)
 test-debug:
@@ -71,7 +74,8 @@ test-debug:
 
 # Ejecuta tests en paralelo con cobertura HTML y gate mínimo
 test-cov:
-    uv run pytest -n auto --cov=server/src --cov=robot/src --cov-report=html --cov-fail-under=80
+    uv run pytest -n auto -m "not process" --cov=server/src --cov=robot/src --cov-report=
+    uv run pytest -n0 -m process --cov=server/src --cov=robot/src --cov-append --cov-report=html --cov-fail-under=80
     @echo "Coverage report: docs/coverage_report/index.html"
 
 # -----------------------------------------------------------------------------

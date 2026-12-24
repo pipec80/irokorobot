@@ -100,6 +100,14 @@ def pieces(monkeypatch: pytest.MonkeyPatch) -> _Pieces:
     return fakes
 
 
+@pytest.fixture
+def backfill(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    """One batch of the document backfill, faked: it returns how many vectors it stored."""
+    fake = AsyncMock()
+    monkeypatch.setattr(conversation_jobs, "backfill_sections", fake)
+    return fake
+
+
 async def _tick(client: httpx.AsyncClient | None = None) -> None:
     await conversation_jobs.run_once(client or httpx.AsyncClient(), _START)
 
@@ -226,3 +234,77 @@ async def test_expiring_pending_topics_calls_no_model_so_a_closed_gate_does_not_
 
     expire.assert_awaited_once()
     assert pieces.called == []
+
+
+@pytest.mark.usefixtures("database")
+async def test_the_document_backfill_runs_batches_until_nothing_is_stored(
+    gate: IdleGate, clock: _Clock, backfill: AsyncMock
+) -> None:
+    clock.now = _START + 10 * _QUIET
+    backfill.side_effect = [5, 5, 3, 0]
+
+    await _tick()
+
+    assert backfill.await_count == 4
+
+
+@pytest.mark.usefixtures("database")
+async def test_the_document_backfill_stops_at_its_budget(
+    gate: IdleGate, clock: _Clock, backfill: AsyncMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "document_backfill_budget_s", 60.0)
+    clock.now = _START + 10 * _QUIET
+
+    async def a_batch_of_forty_seconds(*_args: object) -> int:
+        clock.now += timedelta(seconds=40)
+        return 5 if backfill.await_count < 6 else 0
+
+    backfill.side_effect = a_batch_of_forty_seconds
+
+    await _tick()
+
+    assert backfill.await_count == 2
+
+
+@pytest.mark.usefixtures("database")
+async def test_the_document_backfill_stops_when_a_turn_arrives(
+    gate: IdleGate,
+    clock: _Clock,
+    backfill: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("INFO", logger=conversation_jobs.logger.name)
+    complete = AsyncMock(return_value=0)
+    monkeypatch.setattr(conversation_jobs, "complete_reembeds", complete)
+    clock.now = _START + 10 * _QUIET
+
+    async def a_turn_arrives_during_the_batch(*_args: object) -> int:
+        gate.request_started()
+        return 5 if backfill.await_count < 4 else 0
+
+    backfill.side_effect = a_turn_arrives_during_the_batch
+
+    await _tick()
+
+    assert backfill.await_count == 1
+    complete.assert_awaited_once()
+    outcomes = [
+        r.__dict__["outcome"]
+        for r in caplog.records
+        if r.__dict__.get("piece") == "document_sections"
+    ]
+    assert outcomes == ["embedded"]
+
+
+@pytest.mark.usefixtures("database")
+async def test_the_document_backfill_stops_when_the_model_is_down(
+    gate: IdleGate, clock: _Clock, backfill: AsyncMock
+) -> None:
+    """A batch that stores nothing ends the loop, though its sections are still pending."""
+    clock.now = _START + 10 * _QUIET
+    backfill.side_effect = [0]
+
+    await _tick()
+
+    assert backfill.await_count == 1

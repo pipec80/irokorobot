@@ -1,6 +1,9 @@
-"""Decisions of ``streaming_render`` that need no TTS (Plan 0059)."""
+"""Decisions of ``streaming_render`` that need no real TTS (Plans 0059, 0094)."""
+
+from unittest.mock import AsyncMock
 
 import pytest
+from server.claim_guard import ACTION_REPLACEMENT, DOCUMENT_REPLACEMENT
 from server.streaming_protocol import StreamProtocolError
 from server.streaming_render import (
     StreamFallbackReason,
@@ -8,7 +11,10 @@ from server.streaming_render import (
     _consume_body,
     classify_stream_end,
     llm_elapsed_ms,
+    synthesize_model_sentence,
 )
+
+from server import tts
 
 _FENCE = "`" * 3  # built, not written: this file also lives inside a Markdown code fence
 
@@ -146,3 +152,20 @@ def test_the_llm_time_is_what_remains_and_never_negative(
     total_ms: int, stt_ms: int, tts_ms: int, expected: int
 ) -> None:
     assert llm_elapsed_ms(total_ms, stt_ms, tts_ms) == expected
+
+
+@pytest.mark.unit
+async def test_two_document_replacements_in_a_row_are_spoken_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tts, "synthesize", AsyncMock(return_value=("UklGRg==", 5)))
+    state = _state(emotion="neutral")
+
+    first = await synthesize_model_sentence("Según tus documentos, sí.", state)
+    second = await synthesize_model_sentence("Según tu manual, no.", state)
+    third = await synthesize_model_sentence("Lo borraré ahora.", state)
+
+    assert first is not None
+    assert second is None
+    assert third is not None  # a different replacement is a different thing to say
+    assert state.response_parts == [DOCUMENT_REPLACEMENT, ACTION_REPLACEMENT]

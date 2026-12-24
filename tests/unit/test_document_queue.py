@@ -258,7 +258,8 @@ def test_a_recording_counts_its_sections_the_way_docs_add_stores_it(
     stored: DocumentFileFormat,
 ) -> None:
     """``docs add`` joins the minutes into one page before the store cuts it (not a page each)."""
-    units = _minutes(30, silent=frozenset({3, 11}))
+    # One short sentence a minute: several of them share one section once joined.
+    units = _units(*("" if n in {3, 11} else f"minuto {n} palabra canaria." for n in range(30)))
     joined = "\n".join(unit.text for unit in units if unit.text)
     as_stored = ExtractedText(stored, (joined,), (None,))
     expected = len(

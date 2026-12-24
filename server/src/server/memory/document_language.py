@@ -90,7 +90,6 @@ _EN: Final = frozenset(
         "must",
         "may",
         "have",
-        "has",
         "does",
         "we",
         "they",
@@ -101,7 +100,6 @@ _EN: Final = frozenset(
         "then",
         "out",
         "up",
-        "he",
         "she",
     ]
 )
@@ -113,8 +111,6 @@ _PT: Final = frozenset(
         "uns",
         "umas",
         "do",
-        "da",
-        "dos",
         "das",
         "na",
         "nas",

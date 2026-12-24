@@ -8,11 +8,18 @@ from __future__ import annotations
 import ast
 from datetime import UTC, datetime
 from pathlib import Path
+import random
 
 import pytest
-from server.memory import document_office, document_sections
+from server.memory import document_answer, document_office, document_sections
 from server.memory.document_extract import DocumentRefusedError, ExtractedText
-from server.memory.document_sections import SECTION_MAX_CHARS, cut_sections
+from server.memory.document_sections import (
+    AUDIO_SECTION_MAX_CHARS,
+    LEAD_MARKERS,
+    SECTION_MAX_CHARS,
+    cut_sections,
+    holds_a_marker,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -181,6 +188,70 @@ def test_a_csv_a_photo_and_a_recording_are_cut_by_page(stored: str) -> None:
     sections = cut_sections(ExtractedText(format=stored, pages=pages), max_chars=1200)  # type: ignore[arg-type]  # the parametrized literal
 
     assert [s.body for s in sections] == list(pages)
+
+
+def _spoken_page(tag: str) -> str:
+    """About 600 characters of punctuated canary sentences, as one window of a transcript."""
+    return "\n".join(
+        f"El canario {tag} canta la nota {n}  en la jaula del patio." for n in range(12)
+    )
+
+
+@pytest.mark.parametrize("stored", ["audio", "video"])
+def test_an_audio_transcript_is_cut_into_short_sections(stored: str) -> None:
+    """Plan 0094 F-17: a recording stored as one long section could never be read aloud."""
+    pages = (_spoken_page("uno"), _spoken_page("dos"))
+
+    sections = cut_sections(
+        ExtractedText(format=stored, pages=pages),  # type: ignore[arg-type]  # the parametrized literal
+        max_chars=SECTION_MAX_CHARS,
+    )
+
+    assert max(len(s.body) for s in sections) <= AUDIO_SECTION_MAX_CHARS
+    assert all(s.body.endswith(".") for s in sections)  # whole sentences only
+    assert " ".join(s.body for s in sections) == " ".join(" ".join(p.split()) for p in pages)
+
+
+def test_an_audio_sentence_longer_than_the_cap_is_never_cut() -> None:
+    """An exception never leaves what it excepts: the sentence stays whole."""
+    sentence = f"{'zzpalabra ' * 29}zzfinal a."
+    assert len(sentence) == 300
+
+    (section,) = cut_sections(
+        ExtractedText(format="audio", pages=(sentence,)), max_chars=SECTION_MAX_CHARS
+    )
+
+    assert section.body == sentence
+
+
+def test_an_audio_sentence_over_the_section_cap_is_cut_only_at_that_cap() -> None:
+    """A transcript with no punctuation is one sentence: cut at the section cap, not shorter."""
+    words = " ".join(["zzpalabra"] * 300)
+
+    sections = cut_sections(
+        ExtractedText(format="audio", pages=(words,)), max_chars=SECTION_MAX_CHARS
+    )
+
+    lengths = [len(s.body) for s in sections]
+    assert max(lengths) <= SECTION_MAX_CHARS
+    assert all(length > AUDIO_SECTION_MAX_CHARS for length in lengths[:-1])
+    assert " ".join(s.body for s in sections) == words
+
+
+def test_a_pdf_keeps_the_section_cap() -> None:
+    page = " ".join(["Una frase canaria de prueba."] * 34)
+    assert 900 < len(page) <= SECTION_MAX_CHARS
+
+    (section,) = cut_sections(
+        ExtractedText(format="pdf", pages=(page,)), max_chars=SECTION_MAX_CHARS
+    )
+
+    assert section.body == page
+
+
+def test_the_audio_cap_is_the_answer_lead_in_cap() -> None:
+    """A sentence packed into a transcript's section can always be quoted as a lead-in."""
+    assert AUDIO_SECTION_MAX_CHARS == document_answer._LEAD_IN_MAX_CHARS
 
 
 def test_a_long_pdf_may_hold_up_to_4000_sections() -> None:
@@ -369,3 +440,173 @@ def test_the_reading_cap_and_the_note_title() -> None:
         "Nota del 23 de noviembre: Comprar pan y leche hoy"
     )
     assert transcribe._note_title("Pagar 3 cuentas", now) == "Nota del 23 de noviembre"
+
+
+def test_a_warning_grows_its_recording_section_only_up_to_the_section_cap() -> None:
+    """The answer lets «nunca» govern the rest of the paragraph, so they are kept together."""
+    warning = "Nunca toques la llave del canario."
+    note = " ".join([warning, *(f"Sigue el paso {n} del patio." for n in range(20))])
+
+    sections = cut_sections(ExtractedText(format="audio", pages=(note,)), max_chars=400)
+
+    assert sections[0].body.startswith(warning)
+    assert AUDIO_SECTION_MAX_CHARS < len(sections[0].body) <= 400
+    assert all(len(s.body) <= AUDIO_SECTION_MAX_CHARS for s in sections[1:])
+    assert " ".join(s.body for s in sections) == note
+
+
+def test_a_closing_lead_in_keeps_the_next_sentence_in_a_recording() -> None:
+    lead = "El frasco azul no va en la cocina."
+    following = f"Va en el estante {'alto ' * 30}del patio."
+
+    (section,) = cut_sections(
+        ExtractedText(format="audio", pages=(f"{lead} {following}",)),
+        max_chars=SECTION_MAX_CHARS,
+    )
+
+    assert section.body == f"{lead} {following}"
+
+
+def test_a_full_recording_section_keeps_an_exception_with_what_it_limits() -> None:
+    """A warning keeps the body open up to the cap; the exception falls on the cut."""
+    filler = " ".join(f"El canario número {n} canta en el patio." for n in range(10, 38))
+    pair = "Dale dos cucharadas al día. Salvo si tiene fiebre."
+    note = f"Nunca dejes la reja abierta de noche. {filler} {pair}"
+    assert note.index("Salvo") <= SECTION_MAX_CHARS < len(note)
+
+    bodies = [
+        s.body
+        for s in cut_sections(
+            ExtractedText(format="audio", pages=(note,)), max_chars=SECTION_MAX_CHARS
+        )
+    ]
+
+    assert " ".join(bodies) == note
+    assert all(0 < len(body) <= SECTION_MAX_CHARS for body in bodies)
+    assert pair in bodies[-1]
+
+
+@pytest.mark.parametrize("seed", range(200))
+def test_a_long_recording_keeps_each_exception_with_what_it_limits(seed: int) -> None:
+    """Nothing lost or reordered; a cut falls before an exception, or after a lead-in, only when
+    the whole chain around it cannot fit in one section."""
+    rng = random.Random(seed)  # noqa: S311 - a reproducible canary, not a secret
+    said = (
+        "El canario canta en el patio de la casa mientras amanece.",
+        f"La jaula {'queda junto a la ventana del fondo y ' * 5}nada más.",
+        "No la abras de noche.",
+        "Nunca mezcles esas cosas.",
+        "Salvo si llueve.",
+        f"Pero no {'cuando el doctor canario lo haya dicho antes ni ' * 4}nunca.",
+        "Excepto los domingos.",
+    )
+    target = rng.randint(SECTION_MAX_CHARS, 4000)
+    spoken = [rng.choice(said)]
+    while len(" ".join(spoken)) < target:
+        spoken.append(rng.choice(said))
+    note = " ".join(spoken)
+
+    bodies = [
+        s.body
+        for s in cut_sections(
+            ExtractedText(format="audio", pages=(note,)), max_chars=SECTION_MAX_CHARS
+        )
+    ]
+
+    assert " ".join(bodies) == note
+    assert all(0 < len(body) <= SECTION_MAX_CHARS for body in bodies)
+    limits = [s.startswith(("Salvo", "Pero", "Excepto")) for s in spoken]
+    # A link between a sentence and the next: the first governs it, or the second limits it.
+    joined = [
+        holds_a_marker(spoken[i - 1], LEAD_MARKERS) or limits[i] for i in range(1, len(spoken))
+    ]
+    cuts = set()
+    done = 0
+    for body in bodies[:-1]:
+        done += len(body) + 1
+        cuts.add(done)
+    at = 0
+    for index in range(1, len(spoken)):
+        at += len(spoken[index - 1]) + 1
+        if at not in cuts or not joined[index - 1]:
+            continue
+        first, last = index - 1, index
+        while first and joined[first - 1]:
+            first -= 1
+        while last < len(spoken) - 1 and joined[last]:
+            last += 1
+        assert len(" ".join(spoken[first : last + 1])) > SECTION_MAX_CHARS, spoken[
+            index - 1 : index + 1
+        ]
+
+
+@pytest.mark.parametrize("between", ["2.", "¡Ojo!", "Eso sí.", "---"])
+def test_a_recording_keeps_the_exception_over_what_stands_between(between: str) -> None:
+    dose = f"Dale dos cucharadas al día {'con agua tibia del hervidor ' * 6}y nada más."
+    note = f"{dose} {between} Salvo si tiene fiebre."
+
+    (section,) = cut_sections(
+        ExtractedText(format="audio", pages=(note,)), max_chars=SECTION_MAX_CHARS
+    )
+
+    assert section.body == note
+
+
+@pytest.mark.parametrize("seed", range(200))
+def test_a_long_listed_recording_keeps_each_exception_with_what_it_limits(seed: int) -> None:
+    rng = random.Random(seed)  # noqa: S311 - a reproducible canary, not a secret
+    said = (
+        "El canario canta en el patio de la casa mientras amanece.",
+        f"La jaula {'queda junto a la ventana del fondo y ' * 5}nada más.",
+        "Salvo si llueve.",
+        "Excepto los domingos.",
+    )
+    between = ("2.", "12)", "¡Ojo!", "Eso sí.", "...")
+    target = rng.randint(SECTION_MAX_CHARS, 3000)
+    spoken = [rng.choice(said)]
+    while len(" ".join(spoken)) < target:
+        if rng.random() < 0.3:
+            spoken.append(rng.choice(between))
+        spoken.append(rng.choice(said))
+    note = " ".join(spoken)
+
+    bodies = [
+        s.body
+        for s in cut_sections(
+            ExtractedText(format="audio", pages=(note,)), max_chars=SECTION_MAX_CHARS
+        )
+    ]
+
+    assert " ".join(bodies) == note
+    assert all(0 < len(body) <= SECTION_MAX_CHARS for body in bodies)
+    real = [i for i, sentence in enumerate(spoken) if sentence not in between]
+    offsets = [len(" ".join(spoken[:i])) + 1 if i else 0 for i in range(len(spoken))]
+    cuts: list[int] = []
+    for body in bodies[:-1]:
+        cuts.append((cuts[-1] if cuts else 0) + len(body) + 1)
+    limits = [spoken[i].startswith(("Salvo", "Excepto")) for i in real]
+    for k in range(1, len(real)):
+        parted = any(offsets[real[k - 1]] < cut <= offsets[real[k]] for cut in cuts)
+        if not (parted and limits[k]):
+            continue
+        first, last = k - 1, k
+        while first and (limits[first] or spoken[real[first - 1]].startswith(("Salvo", "Excepto"))):
+            first -= 1
+        while last < len(real) - 1 and (
+            limits[last + 1] or spoken[real[last]].startswith(("Salvo", "Excepto"))
+        ):
+            last += 1
+        chain = " ".join(spoken[real[first] : real[last] + 1])
+        assert len(chain) > SECTION_MAX_CHARS, (spoken[real[k - 1]], spoken[real[k]])
+
+
+def test_many_marks_before_a_limit_are_joined_in_one_pass() -> None:
+    """Thousands of empty list marks took minutes when each one was joined to the next."""
+    marks = ["1."] * 20_000
+    text = "\n\n".join(["Dale dos.", *marks, "Salvo si llueve."])
+
+    blocks = document_sections._paragraph_blocks(text)
+
+    assert blocks == [
+        document_sections.ROW_SEPARATOR.join(["Dale dos.", *marks, "Salvo si llueve."])
+    ]

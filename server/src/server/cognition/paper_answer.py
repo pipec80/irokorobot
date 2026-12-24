@@ -23,7 +23,16 @@ from server.cognition.response_plan import (
     PAPER_ANSWER_OPENING,
     PAPER_NOT_INTERPRETED,
 )
-from server.memory.document_answer import body_sentences, cap_answer
+from server.memory.document_answer import (
+    EXCEPTION_MAX_CHARS,
+    MAX_ANSWER_CHARS,
+    BodySentence,
+    body_sentences,
+    cap_answer,
+    holds_a_limit,
+)
+from server.memory.document_sections import stands_between
+from server.memory.spoken_links import say_links
 from server.text_keys import normalize_spanish
 
 __all__ = ["word_paper"]
@@ -48,27 +57,47 @@ _START_SENTENCES: Final = 2
 
 
 def _best(
-    candidates: list[str],
+    candidates: list[BodySentence],
     pattern: re.Pattern[str],
     ranks: tuple[tuple[str, ...], ...],
     excluded: tuple[str, ...] = (),
-) -> str | None:
-    """The first sentence holding *pattern* and a word of the strongest rank found; else None."""
+) -> BodySentence | None:
+    """The first sentence holding *pattern* and a word of the strongest rank found; else None.
+
+    A sentence and those that limit it are looked at one at a time: «Salvo error de emisión.»
+    does not turn a due date into an emission date, and an amount said only in a limit is found.
+    """
     holding = [
-        (sentence, normalize_spanish(sentence))
-        for sentence in candidates
+        (candidate, normalize_spanish(sentence))
+        for candidate in candidates
+        for sentence in candidate.apart
         if pattern.search(sentence)
     ]
     for words in ranks:
-        for sentence, folded in holding:
+        for candidate, folded in holding:
             if any(word in folded for word in words) and not any(w in folded for w in excluded):
-                return sentence
+                return candidate
     return None
 
 
 def _quoted(sentences: list[str]) -> str:
-    joined = ". ".join(sentence.rstrip(".") for sentence in sentences)
-    return f"{PAPER_ANSWER_OPENING} {cap_answer(joined)}"
+    """The answer quoting *sentences*, capped. The cap never cuts a sentence from the one that
+    limits it: the quote stops before the pair, or reads it whole when it comes first."""
+    quote, said = "", False
+    for index, sentence in enumerate(sentences):
+        bare = say_links(sentence).rstrip(".")  # an address is never read out
+        longer = f"{quote}. {bare}" if index else bare
+        if len(longer) > MAX_ANSWER_CHARS:
+            if len(quote) <= MAX_ANSWER_CHARS and holds_a_limit(quote):
+                return f"{PAPER_ANSWER_OPENING} {quote}…"  # a pair is never cut
+            if holds_a_limit(sentence):
+                if said:  # stop before the pair, with the mark of a quote that goes on
+                    return f"{PAPER_ANSWER_OPENING} {cap_answer(quote + '…')}"
+                if len(longer) > EXCEPTION_MAX_CHARS:
+                    return NOT_IN_PAPER
+                return f"{PAPER_ANSWER_OPENING} {longer}"
+        quote, said = longer, said or not stands_between(sentence)
+    return f"{PAPER_ANSWER_OPENING} {cap_answer(quote)}"
 
 
 def word_paper(paper: str, ask: PaperAsk) -> str:
@@ -83,18 +112,22 @@ def word_paper(paper: str, ask: PaperAsk) -> str:
         asks to interpret, or «Eso no aparece en lo que leí.».
     """
     candidates = body_sentences(paper)
-    found: list[str]
+    spoken = [candidate.text for candidate in candidates if candidate.readable]
+    best: BodySentence | None = None
+    found: list[str] = []
     match ask:
         case PaperAsk.INTERPRET:
             return PAPER_NOT_INTERPRETED
         case PaperAsk.AMOUNT:
-            found = [s] if (s := _best(candidates, _AMOUNT, _AMOUNT_WORDS)) else []
+            best = _best(candidates, _AMOUNT, _AMOUNT_WORDS)
         case PaperAsk.DUE_DATE:
-            found = [s] if (s := _best(candidates, _DATE, _DATE_WORDS, _NOT_DUE)) else []
+            best = _best(candidates, _DATE, _DATE_WORDS, _NOT_DUE)
         case PaperAsk.SENDER:
-            found = candidates[:1]
+            found = spoken[:1]
         case PaperAsk.TOPIC:
-            found = candidates[:_START_SENTENCES]
+            found = spoken[:_START_SENTENCES]
         case PaperAsk.CONTENT:
-            found = candidates
+            found = spoken
+    if best is not None and best.readable:
+        found = [best.text]  # an unreadable best one gives way to no weaker sentence
     return _quoted(found) if found else NOT_IN_PAPER

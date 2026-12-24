@@ -1,12 +1,14 @@
 """The document cue: a closed grammar, no model (Plan 0088 D-11, ADR 0034 decision 3).
 
-A **strong** cue says the owner's possession: «según mis documentos / papeles …», «busca en mis
-documentos …», «¿qué dice mi {tipo} de {nombre} sobre …?», «en mi {tipo} de {nombre}, …». A
-**weak** one does not: «¿qué dice el/la {tipo} de {nombre} sobre …?», «en el/la {tipo} de
-{nombre}, ¿…?». ``{tipo}`` is a closed list. The cue's ``named`` words find the document by its
-title; ``query`` is what to look for inside it. A closed outline question («¿qué temas trae el
-{tipo} de {nombre}?», «¿de qué trata …?», «¿qué contiene …?») has no query: its cue sets
-``outline`` and asks for the document's outline (Plan 0092). Pure: no I/O.
+A **strong** cue says the owner's possession: «según {colección} …» and «busca en {colección} …»,
+where the collection is «mis documentos», «mis papeles», «mi documento» or «mi documentación»;
+also «¿qué dice mi {tipo} de {nombre} sobre …?» and «en mi {tipo} de {nombre}, …». «mi papel»
+(singular) is no collection: it also means «my role». A **weak** one does not say possession:
+«¿qué dice el/la {tipo} de {nombre} sobre …?», «en el/la {tipo} de {nombre}, ¿…?». ``{tipo}`` is
+a closed list. The cue's ``named`` words find the document by its title; ``query`` is what to
+look for inside it. A closed outline question («¿qué temas trae el {tipo} de {nombre}?», «¿de qué
+trata …?», «¿qué contiene …?») has no query: its cue sets ``outline`` and asks for the document's
+outline (Plan 0092). Pure: no I/O.
 """
 
 from __future__ import annotations
@@ -18,13 +20,17 @@ from enum import StrEnum
 import re
 from typing import Final
 
+from server.cognition.definition_cues import defined_term
+from server.cognition.document_types import DOCUMENT_TYPES
 from server.cognition.household_request import has_question_mark, states_a_request
 from server.cognition.recall_cues import CueStrength, content_words, specific_words
 from server.cognition.spoken_dates import day_month_label
 from server.text_keys import normalize_spanish
 
 __all__ = [
+    "COUNT_ONLY_FRAMING_WORDS",
     "DOCUMENT_TYPES",
+    "FRAMING_WORDS",
     "NUMBER_WORDS",
     "DocumentCue",
     "NamedDate",
@@ -37,24 +43,24 @@ __all__ = [
     "number_tokens",
 ]
 
-#: The closed list of document types a cue may name (folded).
-DOCUMENT_TYPES: Final = (
-    "manual",
-    "receta",
-    "documento",
-    "instructivo",
-    "guia",
-    "carta",
-    "informe",
-    "contrato",
-    "nota",
-    "folleto",
-    "papel",
-    # A real session asked about «la epicrisis» of a stored file (Plan 0092 Task 18).
-    "epicrisis",
-)
 _TYPES: Final = "|".join(DOCUMENT_TYPES)
-_COLLECTION: Final = r"mis (?:documentos|papeles)"
+#: Words of a question that only frame it, folded: they say nothing about what it asks. The
+#: answer's scoring and the search's word-hit count both leave them out.
+FRAMING_WORDS: Final = frozenset(
+    {"dice", "dicen", "segun", "documento", "documentos", "documentacion", "papeles"}
+)
+#: Left out of the word-hit count alone (Plan 0094, F-5), since the answer scores with them:
+#: asking and command words, the other forms of «decir», and the English function words.
+COUNT_ONLY_FRAMING_WORDS: Final = frozenset(
+    {
+        "cuanto", "cuanta", "cuantos", "cuantas", "busca", "buscar", "buscame", "dura", "duran",
+        "dime", "diga", "digan", "dijo", "dijeron", "decia", "decian", "decir",
+        "tengo", "tiene", "tienes", "hay", "debo", "necesito", "quiero", "saber", "significa",
+        "cuesta", "vence", "esta",
+        "the", "of", "an", "in", "on", "to", "is", "and",
+    }
+)  # fmt: skip
+_COLLECTION: Final = r"(?:mis? (?:documentos?|documentacion)|mis papeles)"
 _ALL_SOURCES: Final = (
     re.compile(rf"(?:^| )segun {_COLLECTION} (?P<query>.+)$"),
     re.compile(rf"(?:^| )busca(?:me)? en {_COLLECTION} (?P<query>.+)$"),
@@ -173,6 +179,8 @@ class DocumentCue:
             document's outline, not a quoted sentence.
         listing: ``True`` for «¿qué documentos tienes?»: the answer is the count and the first
             titles of the owner's documents (Plan 0093 D-26); no name, no query.
+        term: The term of a definition question (``definition_cues.defined_term``, read on the
+            whole message, as the answer reads it), else ``None``.
         followup: ``True`` for «¿y qué dice el informe sobre …?»: no document is named, so the
             route reads the one of its follow-up slot, or nothing (Plan 0093 D-27).
     """
@@ -187,6 +195,7 @@ class DocumentCue:
     picked: frozenset[str] = frozenset()
     listing: bool = False
     followup: bool = False
+    term: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -268,6 +277,7 @@ def _cue(
         named_number=split.number,
         named_date=split.day,
         picked=split.picked,
+        term=defined_term(message),
     )
 
 

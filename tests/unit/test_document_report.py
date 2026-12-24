@@ -641,3 +641,46 @@ def test_the_line_for_no_match_says_so_and_a_match_never_shows_a_text() -> None:
 def test_the_report_lines_can_leave_out_the_time_of_the_cut() -> None:
     assert any(line.startswith("Lectura: ") for line in report_lines(_BASE))
     assert not any(line.startswith("Lectura: ") for line in report_lines(_BASE, with_time=False))
+
+
+# --- a recording's sections are short (Plan 0094 Task 5 review) ---------------------------------
+
+_LABELLED = "La clave del wifi es Zorro4821."
+_BARE = "Zorro4821."
+
+
+def _harmless(first: int, count: int) -> str:
+    return " ".join(
+        f"El canario canta la nota {n} en el patio." for n in range(first, first + count)
+    )
+
+
+@pytest.mark.parametrize("stored", ["audio", "video"])
+def test_a_code_repeated_without_its_label_in_a_recording_is_never_kept(stored: str) -> None:
+    """A section of up to 1,200 characters held both; the short ones do not."""
+    note = f"{_LABELLED} {_harmless(0, 5)} {_BARE}"
+    text = ExtractedText(format=stored, pages=(note,))  # type: ignore[arg-type]  # parametrized
+
+    with pytest.raises(DocumentRefusedError) as raised:  # every section is near the code
+        prepare_document(text, started_at=time.monotonic())
+
+    assert raised.value.reason == HOLDS_A_CODE
+
+
+@pytest.mark.parametrize("first, second", [(_LABELLED, _BARE), (_BARE, _LABELLED)])
+def test_a_recording_keeps_what_is_far_from_its_code(first: str, second: str) -> None:
+    opening = "La jaula canaria abre la nota."
+    closing = "El horno canario queda tibio al final."
+    note = " ".join(
+        [opening, _harmless(0, 40), first, _harmless(40, 5), second, _harmless(45, 40), closing]
+    )
+
+    sections, report = prepare_document(
+        ExtractedText(format="audio", pages=(note,)), started_at=time.monotonic()
+    )
+
+    kept = " ".join(s.body for s in sections)
+    assert opening in kept
+    assert closing in kept
+    assert "Zorro4821" not in kept
+    assert report.sections_dropped > 1

@@ -191,3 +191,162 @@ def test_the_quoted_amount_stays_as_written_and_is_spoken_in_pesos() -> None:
 def test_the_answer_is_capped() -> None:
     paper = "Total a pagar: $1.000 " + "y algo más del papel " * 40
     assert len(word_paper(paper, PaperAsk.AMOUNT)) <= len("Según el papel: ") + 220
+
+
+_DUE = "Total a pagar: $12.345."
+_UNLESS = "Salvo pago antes del día 5."
+
+
+@pytest.mark.parametrize(
+    "ask", [PaperAsk.AMOUNT, PaperAsk.SENDER, PaperAsk.TOPIC, PaperAsk.CONTENT]
+)
+def test_a_paper_s_exception_in_the_next_sentence_is_read_too(ask: PaperAsk) -> None:
+    assert _UNLESS.removesuffix(".") in word_paper(f"{_DUE}\n{_UNLESS}", ask)
+
+
+def test_a_due_date_is_read_with_its_exception() -> None:
+    paper = "Vence: 15-12-2026\nSalvo que sea feriado."
+
+    assert "Salvo que sea feriado" in word_paper(paper, PaperAsk.DUE_DATE)
+
+
+def test_a_long_pair_of_a_paper_is_read_whole_past_the_cap() -> None:
+    limit = f"Salvo {'pago adelantado canario o ' * 9}convenio."
+
+    text = word_paper(f"{_DUE}\n{limit}", PaperAsk.AMOUNT)
+
+    assert text.endswith(f"{limit.removesuffix('.')}")
+
+
+def test_a_paper_s_pair_over_the_exception_limit_is_not_half_read() -> None:
+    limit = f"Salvo {'pago adelantado canario o ' * 18}convenio."
+
+    assert word_paper(f"{_DUE}\n{limit}", PaperAsk.AMOUNT) == NOT_IN_PAPER
+
+
+def test_the_cap_never_leaves_a_paper_s_sentence_without_its_exception() -> None:
+    before = f"Canario {'con mucho detalle del período ' * 6}fin."
+    text = word_paper(f"{before}\n{_DUE}\n{_UNLESS}", PaperAsk.CONTENT)
+
+    assert "12.345" not in text
+    assert text.endswith("fin…")
+
+
+def test_a_paper_s_sentence_whose_exception_cannot_be_read_is_left_out() -> None:
+    paper = f"{_DUE}\nSalvo que uses la clave del wifi: zorro4821."
+
+    assert word_paper(paper, PaperAsk.AMOUNT) == NOT_IN_PAPER
+
+
+@pytest.mark.parametrize(
+    "paper",
+    [
+        f"1. {_DUE}\n2. {_UNLESS}",
+        f"1) {_DUE}\n\n2) {_UNLESS}",
+        f"a) {_DUE}\nb) {_UNLESS}",
+        f"{_DUE}\n¡Ojo!\n{_UNLESS}",
+        f"{_DUE}\n---\n{_UNLESS}",
+    ],
+    ids=["dot", "paren_blank", "letter", "ojo", "rule"],
+)
+@pytest.mark.parametrize("ask", [PaperAsk.AMOUNT, PaperAsk.TOPIC, PaperAsk.CONTENT])
+def test_a_paper_s_listed_exception_is_read_too(paper: str, ask: PaperAsk) -> None:
+    text = word_paper(paper, ask)
+
+    assert "12.345" in text
+    assert _UNLESS.removesuffix(".") in text
+
+
+@pytest.mark.parametrize(
+    "paper, limit, other",
+    [
+        (
+            "Vence el 15-12-2026.\nSalvo error de emisión.\nFecha del pago anterior: 10-11-2026.",
+            "Salvo error de emisión",
+            "10-11-2026",
+        ),
+        (
+            "Pagar hasta el 15-12-2026.\nExcepto boletas emitidas antes de julio.\n"
+            "Fecha de lectura: 01-12-2026.",
+            "Excepto boletas emitidas antes de julio",
+            "01-12-2026",
+        ),
+        (
+            "Vence el 15-12-2026.\nSalvo error de emisión.",
+            "Salvo error de emisión",
+            "10-11-2026",
+        ),
+    ],
+    ids=["emission", "issued", "no_other_date"],
+)
+def test_an_exception_never_takes_the_due_date_from_its_line(
+    paper: str, limit: str, other: str
+) -> None:
+    text = word_paper(paper, PaperAsk.DUE_DATE)
+
+    assert "15-12-2026" in text
+    assert limit in text
+    assert other not in text
+
+
+@pytest.mark.parametrize(
+    "paper, ask",
+    [
+        (
+            "Total a pagar: $12.345.\nSalvo que uses la clave del wifi: zorro4821.\n"
+            "Total del mes anterior: $9.000.",
+            PaperAsk.AMOUNT,
+        ),
+        (
+            "Vence el 15-12-2026.\nSalvo que uses la clave del wifi: zorro4821.\n"
+            "Fecha de lectura: 01-12-2026.",
+            PaperAsk.DUE_DATE,
+        ),
+    ],
+    ids=["amount", "due_date"],
+)
+def test_a_pair_that_cannot_be_read_never_gives_way_to_a_weaker_line(
+    paper: str, ask: PaperAsk
+) -> None:
+    assert word_paper(paper, ask) == NOT_IN_PAPER
+
+
+def test_a_line_unreadable_by_itself_is_still_passed_over() -> None:
+    paper = "Total a pagar con la clave del wifi: zorro4821, $1.\nTotal del mes anterior: $9.000."
+
+    assert "9.000" in word_paper(paper, PaperAsk.AMOUNT)
+
+
+@pytest.mark.parametrize("length", [219, 220])
+def test_a_pair_that_fills_the_cap_keeps_its_last_word(length: int) -> None:
+    head = "Total a pagar: $12.345 por el mes"
+    limit = ". Salvo si tiene fiebre"
+    pair = f"{head} {'x' * (length - len(head) - len(limit) - 1)}{limit}"
+    assert len(pair) == length
+
+    text = word_paper(f"{pair}.\nOtra línea común con texto.", PaperAsk.CONTENT)
+
+    assert text.endswith(f"{pair}…")
+
+
+def test_a_list_mark_is_never_the_whole_quotation() -> None:
+    dose = f"Dale dos cucharadas al día {'con agua tibia del hervidor ' * 7}y nada más."
+
+    text = word_paper(f"1. {dose}\n2. Salvo si tiene fiebre.", PaperAsk.TOPIC)
+
+    assert dose.removesuffix(".") in text
+    assert "Salvo si tiene fiebre" in text
+
+
+def test_an_amount_said_only_in_a_limit_is_found_with_what_it_limits() -> None:
+    """Never the weaker amount of another line (Plan 0094 Task 9)."""
+    paper = (
+        "Cuenta canaria nueva.\nSolo si paga antes, total a pagar: $10.000.\n"
+        "Monto del mes anterior: $9.000."
+    )
+
+    answer = word_paper(paper, PaperAsk.AMOUNT)
+
+    assert "$10.000" in answer
+    assert "Cuenta canaria nueva" in answer
+    assert "$9.000" not in answer

@@ -16,11 +16,16 @@ compared one by one and each source needs exactly one of two things:
   configured model's vector or was refused by it. A changed *model* needs no preparation: its
   sections already carry the old model name, and ``count_sections_of_another_model`` keeps the
   document search to words until they are all embedded.
-* **A re-read** (the extractor or the chunker changed, or the source is ``legacy``): the source with
-  a kept original gets a heavy-lane job whose file is a **copy** of it (``queue_rereads``); the
+* **A re-read** (the extractor changed, the chunker changed for the source's format, or the source
+  is ``legacy``): the source with a kept original gets a heavy-lane job whose file is a **copy**
+  of it (``queue_rereads``); the
   original stays in ``originals/``. The job waits in ``docs pending`` for the owner (D-23). A source
   without an original is listed by ``docs queue`` («sin original») and the same file dropped again
   in the inbox becomes its re-read (D-24, ``document_inbox``).
+
+A chunker change that cut only some formats differently (``_CHUNKER_FORMATS``, Plan 0094 P-4)
+asks nothing of the other sources: they go the first way with no section forgotten and no model
+call, and ``complete_reembeds`` moves their version.
 
 A re-read the owner cancelled or the worker refused is remembered by the ended job's row, which keeps
 its hash, its state and the pipeline version it was queued for: a source with such a row for the
@@ -96,6 +101,10 @@ _TEMP_PREFIX: Final = ".reread-"
 # tells a copy of ours from a file the owner left, so only ours is ever swept.
 _COPY_STEM: Final = f"{ORIGINAL_STEM}-reread"
 _KEYS: Final = ("extractor", "chunker", "contextualizer", "embedding")
+# The formats a chunker change cut differently, by the chunker that made the change (Plan 0094
+# P-4). A chunker not named here counts for every format. An entry names every format cut
+# differently since any chunker a stored source may still carry.
+_CHUNKER_FORMATS: Final = {"sections-v3": frozenset({"audio", "video"})}
 
 
 @dataclass(frozen=True)
@@ -118,7 +127,8 @@ class RereadPlan:
     """What each source read by another pipeline version than the current one needs.
 
     Attributes:
-        reembed: Sources whose sections are embedded again in place (no original needed).
+        reembed: Sources whose file is not needed: their sections are embedded again in place, or
+            only their version moves.
         reread: Sources that have a kept original and no re-read job alive or ended yet.
         without_original: Sources that need a re-read and have no original: the owner must leave
             the file again (a source with such a job alive is not here).
@@ -155,12 +165,18 @@ def _current_stages() -> Stages:
     return stages
 
 
-def _needs_the_file(stored: Stages | None, current: Stages) -> bool:
-    """Whether the stages that read the file differ: the sections must come from the file again."""
-    return stored is None or (stored.extractor, stored.chunker) != (
-        current.extractor,
-        current.chunker,
-    )
+def _needs_the_file(stored: Stages | None, current: Stages, fmt: str) -> bool:
+    """Whether a source's sections must come from its file again.
+
+    Always with no stages (``legacy``) or another extractor; with another chunker only when that
+    chunker cuts the source's format *fmt* differently (``_CHUNKER_FORMATS``).
+    """
+    if stored is None or stored.extractor != current.extractor:
+        return True
+    if stored.chunker == current.chunker:
+        return False
+    formats = _CHUNKER_FORMATS.get(current.chunker)
+    return formats is None or fmt in formats
 
 
 async def _has_original(sha256: str) -> bool | None:
@@ -182,7 +198,7 @@ async def _classify() -> _Classified:
     ended = await reread_source_ids(_ENDED, pipeline_version=current_pipeline_version())
     unknown = 0
     for source in sources:
-        if not _needs_the_file(parse_version(source.version), current):
+        if not _needs_the_file(parse_version(source.version), current, source.format):
             result.reembed.append(source)
         elif source.format == _CAMERA or source.id in alive:
             continue  # a capture was never a file; a job alive already holds the bytes
@@ -202,13 +218,13 @@ async def _classify() -> _Classified:
 
 
 async def _to_reembed() -> list[tuple[PipelineSource, Stages]]:
-    """The sources that only need new vectors, with their stages; ``originals/`` is not looked at."""
+    """The sources whose file is not needed, with their stages; ``originals/`` is not looked at."""
     current = _current_stages()
     return [
         (source, stored)
         for source in await other_pipeline_sources()
         if (stored := parse_version(source.version)) is not None
-        and not _needs_the_file(stored, current)
+        and not _needs_the_file(stored, current, source.format)
     ]
 
 

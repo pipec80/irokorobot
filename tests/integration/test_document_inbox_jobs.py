@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock
 import pytest
 from server.memory import document_inbox_jobs as inbox_jobs, document_jobs, document_store
 from server.memory.declarative import upsert_entity
+from server.memory.document_gate import ACTIVE
 from server.memory.document_jobs import DUPLICATE, JobState, Lane
 from server.settings import settings
 
@@ -184,6 +185,18 @@ async def test_a_database_error_leaves_the_caller_to_give_the_file_back(
 
     with pytest.raises(sqlite3.OperationalError):
         await _record(owner)
+
+
+async def test_bytes_refused_for_active_content_can_be_dropped_again(owner: int) -> None:
+    """Plan 0094 (F-11): an ended job frees its hash, so the same file is processed again."""
+    first = await _record(owner)
+    assert first.job_id is not None
+    await document_jobs.finish(first.job_id, JobState.REFUSED, reason=ACTIVE)
+
+    again = await _record(owner)
+
+    assert again.refusal is None
+    assert again.job_id not in (None, first.job_id)
 
 
 async def test_cancel_ends_the_job_with_no_reason(owner: int) -> None:

@@ -13,7 +13,7 @@ from enum import StrEnum
 import logging
 
 from server import llm, tts
-from server.claim_guard import REPLACEMENT, replace_if_claim
+from server.claim_guard import REPLACEMENTS, replace_if_claim
 from server.conversation_log import log_spoken
 from server.pipeline import _elapsed_ms
 from server.schemas_streaming import (
@@ -122,9 +122,9 @@ class StreamState:
     # Synthesis time of the offer's audio. It is already inside `tts_ms_total`; it is kept
     # apart so the overhead above can subtract it and count it only once.
     offer_tts_ms: int = 0
-    # Whether the last model sentence spoken was the claim-guard replacement, so a run of
-    # claims across deltas is spoken as one replacement (Plan 0064).
-    last_sentence_replaced: bool = False
+    # The last model sentence spoken, after the claim guard: a run of the same replacement
+    # across deltas is spoken once (Plans 0064, 0094).
+    last_model_sentence: str | None = None
     # Whether the offer's audio event was actually emitted on this turn (Plan 0067); a
     # committed offer whose synthesis failed leaves it false. Read by `_done_event`.
     offer_spoken: bool = False
@@ -158,10 +158,11 @@ async def synthesize_sentence(sentence: str, state: StreamState) -> str:
 async def synthesize_model_sentence(sentence: str, state: StreamState) -> str | None:
     """Synthesize one sentence the model wrote, after the claim guard (Plan 0064).
 
-    Nothing the model says stores anything, so a sentence that claims it does is spoken as
-    ``REPLACEMENT`` instead. A run of such sentences across deltas collapses into one. Only
-    model text goes through here: the fallback phrase, the offer and every deterministic
-    plan keep using :func:`synthesize_sentence` and reach the wire byte for byte.
+    A sentence that claims a memory action, a document source or an action the model cannot
+    do is spoken as its replacement instead. A run of the same replacement across deltas
+    collapses into one. Only model text goes through here: the fallback phrase, the offer and
+    every deterministic plan keep using :func:`synthesize_sentence` and reach the wire byte
+    for byte.
 
     Audio contract: the clip is one base64 WAV — 16 000 Hz, mono, int16.
 
@@ -173,10 +174,9 @@ async def synthesize_model_sentence(sentence: str, state: StreamState) -> str | 
         The NDJSON audio line, or ``None`` when the sentence is a repeated replacement.
     """
     spoken = replace_if_claim(sentence)
-    replaced = spoken == REPLACEMENT
-    if replaced and state.last_sentence_replaced:
+    if spoken in REPLACEMENTS and spoken == state.last_model_sentence:
         return None
-    state.last_sentence_replaced = replaced
+    state.last_model_sentence = spoken
     return await synthesize_sentence(spoken, state)
 
 

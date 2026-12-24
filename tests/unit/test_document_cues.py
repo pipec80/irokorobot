@@ -67,6 +67,24 @@ pytestmark = pytest.mark.unit
             (),
             "el horario del gimnasio",
         ),
+        (
+            "Según mi documentación, ¿cuántos pines GPIO tiene la placa?",
+            CueStrength.STRONG,
+            (),
+            "cuantos pines gpio tiene la placa",
+        ),
+        (
+            "según mi documento quédate con la última nota",
+            CueStrength.STRONG,
+            (),
+            "quedate con la ultima nota",
+        ),
+        (
+            "Busca en mi documentación el horario del gimnasio.",
+            CueStrength.STRONG,
+            (),
+            "el horario del gimnasio",
+        ),
     ],
 )
 def test_each_shape_gives_its_strength_names_and_query(
@@ -88,6 +106,7 @@ def test_each_shape_gives_its_strength_names_and_query(
         "¿Qué dice la receta del pan?",
         "El manual de la lavadora es largo.",
         "¿Qué te conté del manual de la lavadora?",
+        "Según mi papel en la obra, debo llegar temprano.",
         "",
     ],
 )

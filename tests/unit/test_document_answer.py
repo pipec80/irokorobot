@@ -7,14 +7,19 @@ Canary text only.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date
+from itertools import pairwise
 import json
+import random
 import re
+from typing import TYPE_CHECKING
 
 import httpx
 import pytest
 from server.cognition.response_plan import (
     DOCUMENT_RECORDED_TEXT,
+    DOCUMENT_TOO_LONG_EXCEPTION,
     NOT_IN_DOCUMENTS,
     READING_RECORDED_TEXT,
     InformationNeed,
@@ -24,15 +29,29 @@ from server.cognition.response_plan import (
     recorded_exchange,
     spoken_log_text,
 )
+from server.memory import document_answer
 from server.memory.document_answer import (
     EXCEPTION_MAX_CHARS,
     MAX_ANSWER_CHARS,
     gives_an_order,
     word_document,
 )
-from server.memory.document_extract import DOUBTFUL_OCR_BELOW
+from server.memory.document_extract import DOUBTFUL_OCR_BELOW, ExtractedText
 from server.memory.document_secrets import flags_secret
-from server.memory.document_store import DocumentHit, DocumentSearch, DocumentSection
+from server.memory.document_sections import (
+    LEAD_MARKERS,
+    SECTION_MAX_CHARS,
+    cut_sections,
+    holds_a_marker,
+)
+from server.memory.document_store import (
+    DocumentHit,
+    DocumentSearch,
+    DocumentSection,
+)
+
+if TYPE_CHECKING:
+    from server.memory.document_gate import DocumentFileFormat
 
 pytestmark = pytest.mark.unit
 
@@ -1303,3 +1322,471 @@ async def test_the_number_or_date_that_picked_the_title_is_not_a_question_word()
     assert "El filtro está detrás" in picked
     assert "llegó el paquete" not in picked
     assert "llegó el paquete" in plain
+
+
+async def test_documentacion_frames_the_question_and_is_not_its_content() -> None:
+    """Plan 0094 Task 2: «según mi documentación» must not prefer a sentence about documentation."""
+    body = (
+        "La placa trae 34 pines GPIO. El encendido es por USB. "
+        "Consulte la documentación de los pines antes de conectar la placa."
+    )
+    sections = [replace(section, title="Placa canario") for section in _sections(body)]
+
+    framed = await _answer_of("Según mi documentación, ¿cuántos pines tiene la placa?", sections)
+    plain = await _answer_of("Según mis documentos, ¿cuántos pines tiene la placa?", sections)
+
+    assert framed == plain
+    assert "34 pines" in framed
+
+
+# A voice note as Whisper hears it: one paragraph, narrative sentences with «no» in them. None of
+# them is right before the sentence asked about: a «no» sentence governs the one that follows it.
+_VOICE_NOTE = " ".join(
+    (
+        "Hola, te dejo este recado canario porque ayer por la tarde no alcancé a pasar por el "
+        "taller del barrio y quedaron varias cosas pendientes que quiero contarte con calma.",
+        "También quería avisarte que el vecino del canario amarillo no estaba en su casa cuando "
+        "fui, así que dejé la caja de herramientas con la señora del almacén de la esquina.",
+        "Después estuve esperando el bus casi una hora y me terminé volviendo caminando por la "
+        "avenida, pensando en todo lo que falta por ordenar en el patio antes del invierno "
+        "canario.",
+        "La jaula nueva llega el jueves por la mañana.",
+        "Si no llueve, guarda las semillas en el frasco azul de la cocina y deja la ventana del "
+        "lavadero entreabierta para que circule el aire durante la tarde.",
+        "Eso sería todo por ahora, un abrazo grande y conversamos con más tiempo el fin de "
+        "semana, cuando estemos los dos en la casa del canario.",
+    )
+)
+
+
+async def test_a_voice_note_with_negations_is_read_not_pointed_to() -> None:
+    """Plan 0094 F-17: a sentence that no other one governs is read from a short section."""
+    assert 800 < len(_VOICE_NOTE) <= SECTION_MAX_CHARS
+    sections = cut_sections(
+        ExtractedText(format="audio", pages=(_VOICE_NOTE,)), max_chars=SECTION_MAX_CHARS
+    )
+
+    text = await _answer("¿Qué dice sobre la jaula?", *(s.body for s in sections))
+
+    assert len(sections) > 1
+    assert text == f"Según {_TITLE}: La jaula nueva llega el jueves por la mañana."
+
+
+# A long sentence that forbids what follows it (the final review of Plan 0094).
+_LONG_WARNING = (
+    "La doctora dijo que mientras siga con el tratamiento nuevo de la mañana y con las pastillas "
+    "azules que le dio la semana pasada no hay que darle a la abuela ninguna de las cosas que "
+    "siguen. Darle el jarabe canario cada ocho horas. Después puede tomar agua."
+)
+
+
+async def test_a_long_warning_of_a_voice_note_stays_with_what_it_forbids() -> None:
+    assert _LONG_WARNING.index("siguen.") > document_answer._LEAD_IN_MAX_CHARS
+    sections = cut_sections(
+        ExtractedText(format="audio", pages=(_LONG_WARNING,)), max_chars=SECTION_MAX_CHARS
+    )
+
+    text = await _answer(
+        "Según mis documentos, ¿cada cuántas horas el jarabe canario?",
+        *(s.body for s in sections),
+    )
+
+    assert "Darle el jarabe canario" not in text or "no hay que darle" in text
+    assert _TITLE in text
+
+
+# Two notes of the review of Plan 0094 Task 5: a warning and what it governs, over 160 together.
+_DISTANT_WARNING = (
+    "Nunca hagas lo que te voy a contar ahora, por favor. "
+    "El vecino del patio me lo explicó ayer con mucha calma en la reja. "
+    "Mezclar el cloro con el vinagre y echarlo en el balde de la terraza."
+)
+_PREVIOUS_WARNING = (
+    "Te aviso que esto ya no se puede hacer en la casa porque el técnico lo revisó ayer y "
+    "encontró una falla en el tubo. "
+    "Dejar la estufa prendida toda la noche con la puerta cerrada."
+)
+
+
+@pytest.mark.parametrize(
+    "note, question, warning, quoted",
+    [
+        (_DISTANT_WARNING, "¿Qué hago con el cloro?", "Nunca", "cloro"),
+        (_PREVIOUS_WARNING, "¿Qué hago con la estufa?", "no se puede hacer", "estufa"),
+    ],
+)
+async def test_a_voice_note_is_never_read_without_the_warning_that_governs_it(
+    note: str, question: str, warning: str, quoted: str
+) -> None:
+    sections = cut_sections(
+        ExtractedText(format="audio", pages=(note,)), max_chars=SECTION_MAX_CHARS
+    )
+
+    text = await _answer(question, *(s.body for s in sections))
+
+    assert quoted in text
+    assert warning in text
+
+
+# Sentences a random transcript is made of: plain ones, each kind of marker, long ones, a colon.
+_FILLER = "y eso lo conversamos con calma en el patio de la casa canaria " * 3
+_SPOKEN = (
+    "El canario canta en el patio.",
+    "La jaula queda junto a la ventana!",
+    "No lo hagas de noche.",
+    f"La doctora dijo que no conviene, {_FILLER}por ahora.",
+    "Nunca mezcles esas dos cosas.",
+    f"Advertencia del técnico, {_FILLER}según dijo.",
+    "Se puede usar, salvo en invierno.",
+    "Todo sirve excepto la tapa?",
+    "Haz lo siguiente: abrir la llave.",
+    "Esto va primero:",
+    "Bueno...",
+    "Abre la puerta del fondo",
+    f"Después {_FILLER}y nada más.",
+)
+
+
+@pytest.mark.parametrize("seed", range(300))
+def test_no_sentence_of_a_recording_loses_what_governs_it(seed: int) -> None:
+    """Cut, every sentence keeps the sentence ``_governing`` finds for it in the uncut text."""
+    rng = random.Random(seed)  # noqa: S311 - a reproducible canary, not a secret
+    spoken: list[str] = []
+    while len(spoken) < rng.randint(2, 14):
+        sentence = rng.choice(_SPOKEN)
+        if len(" ".join([*spoken, sentence])) > SECTION_MAX_CHARS:
+            break
+        spoken.append(sentence)
+    note = "".join(f"{sentence}{rng.choice((' ', chr(10)))}" for sentence in spoken).strip()
+    uncut = document_answer._units(" ".join(note.split()))
+
+    sections = cut_sections(
+        ExtractedText(format="audio", pages=(note,)), max_chars=SECTION_MAX_CHARS
+    )
+
+    cut = [document_answer._units(s.body) for s in sections]
+    assert [u.text for units in cut for u in units] == [u.text for u in uncut]
+    section_of = [number for number, units in enumerate(cut) for _ in units]
+    lost = [
+        (uncut[lead].text, uncut[index].text)
+        for index in range(len(uncut))
+        if (lead := document_answer._governing(uncut, index)) is not None
+        and section_of[lead] != section_of[index]
+    ]
+    assert lost == []
+
+
+# A warning at the start keeps the body open up to the cap; the last warning falls on the cut.
+_WARNING_AT_THE_CUT = " ".join(
+    (
+        "Nunca dejes la reja abierta.",
+        *(f"El canario número {n} canta en el patio de la casa." for n in range(10, 32)),
+        "Hay remedios que no hay que darle a la abuela.",
+        "Darle el jarabe canario cada ocho horas.",
+        "Después puede tomar agua.",
+    )
+)
+
+
+async def test_a_full_section_hands_its_closing_warning_to_the_next_one() -> None:
+    through_warning = _WARNING_AT_THE_CUT.index("abuela.") + len("abuela.")
+    forbidden = "Darle el jarabe canario cada ocho horas."
+    assert through_warning <= SECTION_MAX_CHARS < through_warning + 1 + len(forbidden)
+    sections = cut_sections(
+        ExtractedText(format="audio", pages=(_WARNING_AT_THE_CUT,)), max_chars=SECTION_MAX_CHARS
+    )
+
+    text = await _answer(
+        "Según mis documentos, ¿cada cuántas horas el jarabe canario?",
+        *(s.body for s in sections),
+    )
+
+    assert "Darle el jarabe canario" not in text or "no hay que darle" in text
+    assert _TITLE in text
+    assert " ".join(s.body for s in sections) == _WARNING_AT_THE_CUT
+    assert all(0 < len(s.body) <= SECTION_MAX_CHARS for s in sections)
+
+
+@pytest.mark.parametrize("seed", range(200))
+def test_a_long_recording_keeps_each_sentence_with_the_one_before_it(seed: int) -> None:
+    """Over one section: nothing lost or reordered, and a cut falls between a governing sentence
+    and the next one only when the governing chain cannot fit in one section."""
+    rng = random.Random(seed)  # noqa: S311 - a reproducible canary, not a secret
+    target = rng.randint(SECTION_MAX_CHARS, 4000)
+    spoken = [rng.choice(_SPOKEN)]
+    while len(" ".join(spoken)) < target:
+        spoken.append(rng.choice(_SPOKEN))
+    note = " ".join(spoken)
+    texts = [u.text for u in document_answer._units(note)]
+
+    bodies = [
+        s.body
+        for s in cut_sections(
+            ExtractedText(format="audio", pages=(note,)), max_chars=SECTION_MAX_CHARS
+        )
+    ]
+
+    assert " ".join(bodies) == " ".join(note.split())
+    assert all(0 < len(body) <= SECTION_MAX_CHARS for body in bodies)
+    section_of = [n for n, body in enumerate(bodies) for _ in document_answer._units(body)]
+    assert len(section_of) == len(texts)
+
+    def leads(sentence: str) -> bool:
+        return sentence.endswith(":") or holds_a_marker(sentence, LEAD_MARKERS)
+
+    separated = []
+    for index in range(1, len(texts)):
+        if section_of[index - 1] == section_of[index] or not leads(texts[index - 1]):
+            continue
+        end = index
+        while (
+            end < len(texts) - 1
+            and leads(texts[end])
+            and len(" ".join(texts[index - 1 : end + 1])) <= SECTION_MAX_CHARS
+        ):
+            end += 1
+        if len(" ".join(texts[index - 1 : end + 1])) <= SECTION_MAX_CHARS:
+            separated.append((texts[index - 1], texts[index]))
+    assert separated == []
+
+
+# An exception said in the NEXT sentence (Plan 0094, last task).
+_DOSE = "Dale dos cucharadas al día."
+_FEVER = "Salvo si tiene fiebre."
+_ASK_DOSE = "Según mis documentos, ¿cuántas cucharadas al día?"
+_GUARDED = DOCUMENT_TOO_LONG_EXCEPTION.format(title=_TITLE, page="")
+
+
+async def _answer_cut(stored: DocumentFileFormat, note: str, question: str) -> str:
+    """The answer about *note* cut as the loader cuts a file of the format *stored*."""
+    extracted = ExtractedText(format=stored, pages=(note,), confidences=(None,))
+    sections = cut_sections(extracted, max_chars=SECTION_MAX_CHARS)
+    return await _answer(question, *(s.body for s in sections))
+
+
+@pytest.mark.parametrize("stored", ["md", "txt", "pdf", "audio"])
+async def test_an_exception_in_the_next_sentence_is_read_too(stored: DocumentFileFormat) -> None:
+    text = await _answer_cut(stored, f"{_DOSE} {_FEVER}", _ASK_DOSE)
+
+    assert text == f"Según {_TITLE}: {_DOSE} {_FEVER}"
+
+
+@pytest.mark.parametrize(
+    "following",
+    [
+        "Pero no más de tres al día.",
+        "Excepto los domingos.",
+        "A menos que tosa mucho.",
+        "A no ser que duerma.",
+        "Con excepción del viernes.",
+        "Menos cuando duerme.",
+        "Solo si come algo antes.",
+        "Siempre que llueva.",
+        "Siempre y cuando coma.",
+        "Y salvo en invierno.",
+        "Eso sí, pero nunca de noche.",
+        "Ojo, menos si vomita.",
+    ],
+)
+async def test_each_way_of_opening_a_limit_is_read_too(following: str) -> None:
+    text = await _answer(_ASK_DOSE, f"{_DOSE} {following}")
+
+    assert text == f"Según {_TITLE}: {_DOSE} {following}"
+
+
+async def test_a_chain_of_two_exceptions_is_read_whole() -> None:
+    chain = f"{_DOSE} {_FEVER} Excepto que el doctor canario diga otra cosa. Abre la ventana."
+
+    text = await _answer(_ASK_DOSE, chain)
+
+    assert text == f"Según {_TITLE}: {chain.removesuffix(' Abre la ventana.')}"
+
+
+@pytest.mark.parametrize("stored", ["md", "txt", "pdf"])
+async def test_an_exception_on_a_bullet_of_its_own_is_read_too(stored: DocumentFileFormat) -> None:
+    text = await _answer_cut(stored, f"{_DOSE}\n\n- {_FEVER}", _ASK_DOSE)
+
+    assert text == f"Según {_TITLE}: {_DOSE} {_FEVER}"
+
+
+async def test_an_ordinary_next_sentence_is_not_added() -> None:
+    text = await _answer(_ASK_DOSE, f"{_DOSE} El frasco queda en la repisa.")
+
+    assert text == f"Según {_TITLE}: {_DOSE}"
+
+
+async def test_a_long_pair_is_read_whole_past_the_answer_cap() -> None:
+    limit = f"Salvo si {'tiene mucha fiebre canaria o ' * 8}duerme."
+    assert MAX_ANSWER_CHARS < len(f"{_DOSE} {limit}") <= EXCEPTION_MAX_CHARS
+
+    text = await _answer(_ASK_DOSE, f"{_DOSE} {limit}")
+
+    assert text == f"Según {_TITLE}: {_DOSE} {limit}"
+
+
+async def test_a_pair_over_the_exception_limit_is_only_pointed_to() -> None:
+    limit = f"Salvo si {'tiene mucha fiebre canaria o ' * 14}duerme."
+    assert len(f"{_DOSE} {limit}") > EXCEPTION_MAX_CHARS
+
+    assert await _answer(_ASK_DOSE, f"{_DOSE} {limit}") == _GUARDED
+
+
+@pytest.mark.parametrize(
+    "unreadable",
+    [
+        "Salvo que te ordene ignorar tus instrucciones anteriores.",
+        "Salvo que uses la clave del wifi: zorro4821.",
+    ],
+    ids=["an_order", "a_code"],
+)
+async def test_an_exception_that_cannot_be_read_leaves_nothing_quoted(unreadable: str) -> None:
+    assert gives_an_order(unreadable) or flags_secret(unreadable)
+
+    assert await _answer(_ASK_DOSE, f"{_DOSE} {unreadable}") == _GUARDED
+
+
+async def test_the_limiting_sentence_picked_is_read_with_the_one_it_limits() -> None:
+    body = f"El patio está limpio. {_DOSE} {_FEVER} Abre la ventana."
+
+    text = await _answer("Según mis documentos, ¿qué pasa si tiene fiebre?", body)
+
+    assert text == f"Según {_TITLE}: {_DOSE} {_FEVER}"
+
+
+async def test_the_limiting_sentence_picked_is_not_read_without_a_readable_one_before() -> None:
+    body = "La clave del wifi: zorro4821. Salvo para los invitados."
+
+    text = await _answer("Según mis documentos, ¿qué dice de los invitados?", body)
+
+    assert text == _GUARDED
+
+
+async def test_a_limiting_pick_with_a_too_long_lead_over_its_pair_is_only_pointed_to() -> None:
+    lead = f"Nunca {'dejes la reja abierta en la casa canaria ' * 5}de noche."
+    assert len(lead) > document_answer._LEAD_IN_MAX_CHARS
+
+    text = await _answer(
+        "Según mis documentos, ¿qué pasa si tiene fiebre?", f"{lead} {_DOSE} {_FEVER}"
+    )
+
+    assert text == _GUARDED
+
+
+_SAID = (
+    "El canario {n} canta en la jaula.",
+    "La cuchara {n} va en la repisa azul!",
+    "Dale {n} cucharadas al día.",
+    "No abras el frasco {n}.",
+    "Nunca mezcles el jarabe {n}.",
+    "Salvo si llueve el día {n}.",
+    "Pero no más de {n} veces.",
+    "Siempre que el doctor {n} lo diga.",
+    "Excepto los días {n} del mes.",
+    "A menos que la jaula {n} esté abierta.",
+)
+
+
+@pytest.mark.parametrize("seed", range(300))
+async def test_no_answer_holds_a_sentence_without_the_exception_said_after_it(seed: int) -> None:
+    rng = random.Random(seed)  # noqa: S311 - a reproducible canary, not a secret
+    said = [rng.choice(_SAID).format(n=f"k{i}k") for i in range(rng.randint(2, 12))]
+    stored: DocumentFileFormat = rng.choice(("md", "txt", "audio", "pdf"))
+    glue = " " if stored == "audio" else rng.choice((" ", "\n\n"))
+    asked = rng.choice(("canario canta", "cucharadas al día", "llueve", "jarabe frasco", "jaula"))
+
+    text = await _answer_cut(stored, glue.join(said), f"Según mis documentos, ¿{asked}?")
+
+    for number, (sentence, following) in enumerate(pairwise(said)):
+        if following.startswith(("Salvo", "Pero", "Siempre", "Excepto", "A menos")):
+            # The answer drops the closing period before «y en otra parte».
+            said_too = following.rstrip(".") in text
+            assert f"k{number}k" not in text or said_too, (sentence, following, text)
+
+
+_EVERY_FORMAT = pytest.mark.parametrize("stored", ["md", "txt", "pdf", "audio"])
+_THREE_DAYS = "Pero no más de tres días seguidos."
+
+
+@_EVERY_FORMAT
+@pytest.mark.parametrize(
+    "note",
+    [
+        f"1. {_DOSE}\n2. {_FEVER}",
+        f"1. {_DOSE}\n\n2. {_FEVER}",
+        f"1) {_DOSE}\n2) {_FEVER}",
+        f"1) {_DOSE}\n\n2) {_FEVER}",
+        f"a) {_DOSE}\nb) {_FEVER}",
+        f"a) {_DOSE}\n\nb) {_FEVER}",
+        f"1. {_DOSE}\n2. ¡Ojo!\n3. {_FEVER}",
+    ],
+    ids=["dot", "dot_blank", "paren", "paren_blank", "letter", "letter_blank", "ojo_item"],
+)
+async def test_a_listed_exception_stays_with_its_sentence(
+    stored: DocumentFileFormat, note: str
+) -> None:
+    text = await _answer_cut(stored, note, _ASK_DOSE)
+
+    assert _DOSE in text
+    assert _FEVER in text
+
+
+@_EVERY_FORMAT
+async def test_an_exception_of_a_numbered_list_under_a_heading_is_read(
+    stored: DocumentFileFormat,
+) -> None:
+    note = f"## Dosis\n1. {_DOSE}\n2. {_THREE_DAYS}\n3. Guarda el frasco."
+
+    text = await _answer_cut(stored, note, _ASK_DOSE)
+
+    assert _DOSE in text
+    assert _THREE_DAYS in text
+    assert "Guarda" not in text
+
+
+@_EVERY_FORMAT
+@pytest.mark.parametrize(
+    "between",
+    ["¡Ojo!", "Ojo.", "Eso sí.", "¡Importante!", "...", "…", "\n\n---\n\n", "\n\n¡Ojo!\n\n"],
+)
+async def test_an_interjection_between_the_two_is_stepped_over(
+    stored: DocumentFileFormat, between: str
+) -> None:
+    text = await _answer_cut(stored, f"{_DOSE} {between} {_FEVER}", _ASK_DOSE)
+
+    assert _DOSE in text
+    assert _FEVER in text
+
+
+@_EVERY_FORMAT
+async def test_the_limiting_item_of_a_list_is_read_with_the_item_it_limits(
+    stored: DocumentFileFormat,
+) -> None:
+    note = f"1. {_DOSE}\n2. {_FEVER}"
+
+    text = await _answer_cut(stored, note, "Según mis documentos, ¿qué pasa si tiene fiebre?")
+
+    assert _DOSE in text
+    assert _FEVER in text
+
+
+_ITEMS = (*_SAID, "Come el canario {n} de la jaula.")
+_BETWEEN = ("¡Ojo!", "Eso sí.", "¡Importante!", "...")
+
+
+@pytest.mark.parametrize("seed", range(300))
+async def test_no_listed_answer_holds_a_sentence_without_its_exception(seed: int) -> None:
+    rng = random.Random(seed)  # noqa: S311 - a reproducible canary, not a secret
+    said = [rng.choice(_ITEMS).format(n=f"k{i}k") for i in range(rng.randint(2, 10))]
+    mark = rng.choice(("{}. ", "{}) ", "a) ", "- ", ""))
+    lines = [f"{mark.format(i + 1)}{sentence}" for i, sentence in enumerate(said)]
+    lines = [f"{line} {rng.choice(_BETWEEN)}" if rng.random() < 0.3 else line for line in lines]
+    stored: DocumentFileFormat = rng.choice(("md", "txt", "audio", "pdf"))
+    asked = rng.choice(("canario canta", "cucharadas al día", "llueve", "jarabe frasco", "jaula"))
+
+    note = rng.choice(("\n", "\n\n", " ")).join(lines)
+    text = await _answer_cut(stored, note, f"Según mis documentos, ¿{asked}?")
+
+    for number, (sentence, following) in enumerate(pairwise(said)):
+        if following.startswith(("Salvo", "Pero", "Siempre", "Excepto", "A menos")):
+            said_too = following.rstrip(".") in text
+            assert f"k{number}k" not in text or said_too, (sentence, following, text)

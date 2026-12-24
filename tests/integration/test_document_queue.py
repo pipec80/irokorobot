@@ -51,7 +51,7 @@ if TYPE_CHECKING:
     from server.memory.document_range import UnitSink
     from server.memory.document_range_media import Transcribe
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.process]
 
 _QUIET = timedelta(seconds=120)
 _START = datetime(2026, 12, 9, 10, 0, tzinfo=UTC)
