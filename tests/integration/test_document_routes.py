@@ -626,7 +626,9 @@ async def test_the_reserved_titles_are_read_only_with_no_second_face(
     monkeypatch.setattr(settings, "document_uncued_enabled", True)
     owner = household[0].owner_entity_id
     await _sensitive_guide(owner)
-    actor = _face_actor().model_copy(update={"person_id": owner})
+    seen = _face_actor()
+    face = seen.evidence[0].model_copy(update={"candidate_person_id": owner})
+    actor = seen.model_copy(update={"person_id": owner, "evidence": (face,)})
     identity = AsyncMock()
     reserved = transcribe_module._reserved_title_finder(identity)
     assert reserved is not None
