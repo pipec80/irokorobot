@@ -1,0 +1,147 @@
+"""Read a laboratory result line: its value and the range printed beside it (Plan 0096, ADR 0044).
+
+«Glucosa 92 mg/dL 70 - 99» is said «Glucosa: 92 mg/dL; el examen indica de 70 a 99». The robot
+never says whether a value is good, bad, high or low: the mark the laboratory printed («*», «H»,
+«Alto») is left out and nothing takes its place. The row is closed (a name, one value, a unit of
+laboratories, one mark at most, one range at most), so a line with anything else, such as the
+previous result beside the new one («Glucosa 92 88 70-99»), is no result and stays as written.
+Pure: no I/O, no model, nothing logged; every number said is a substring of the line.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Final
+
+from server.cognition.response_plan import (
+    EXAM_RANGE,
+    EXAM_RANGE_ABOVE,
+    EXAM_RANGE_BELOW,
+    EXAM_RANGE_BETWEEN,
+    EXAM_RANGE_UP_TO,
+    EXAM_RESULT,
+)
+from server.text_keys import normalize_spanish
+
+__all__ = ["read_result"]
+
+_NAME_MAX_CHARS: Final = 60
+_NUMBER: Final = r"\d+(?:[.,]\d+)?"
+# The units a laboratory prints. «mg», «ml» or «g» alone are a dose or a recipe, never a result.
+_UNIT: Final = (
+    r"(?i:[mµμunp]g/dl|mcg/dl|g/dl|[mµμunp]?g/l|mcg/l|[mµμunp]g/ml|mcg/ml"
+    r"|[mµμunp]?mol/l|meq/l|[mµμu]?(?:ui|iu|u)/m?l"
+    r"|ml/min|mm/h|mm/hr|/mm[3³]|/[µμu]l|fl|pg|%)"
+)
+# A letter or a sign beside the value, as laboratories mark one out of its range. Never said.
+_MARK: Final = r"(?:\*+|[↑↓]|\(?(?:HH?|LL?|A|B)\)?|(?i:\(?(?:alto|bajo|normal)\)?))"
+_LIMITS: Final = (
+    rf"(?:(?:de )?(?P<low>{_NUMBER}) ?(?:[-\u2013\u2014]|a) ?(?P<high>{_NUMBER})"
+    rf"|(?i:hasta) (?P<up_to>{_NUMBER})"
+    rf"|(?:<|(?i:menos de)) ?(?P<below>{_NUMBER})"
+    rf"|(?:>|(?i:m[aá]s de)) ?(?P<above>{_NUMBER}))"
+)
+# The words of a name begin with a letter («Vitamina B12»), so a second value is never one.
+_ROW: Final = re.compile(
+    rf"(?P<name>[^\W\d_][\w-]*(?: \(?[^\W\d_][\w-]*\)?)*) ?:? (?P<value>{_NUMBER}) ?(?P<unit>{_UNIT})"
+    rf"(?: {_MARK})?(?: [(\[]?{_LIMITS}(?: ?(?P<unit_again>{_UNIT}))?[)\]]?)?(?: {_MARK})?\.?"
+)
+# A name with one of these is a sentence («No superar 200 mg/dL», «su glucosa es 95 mg/dL») or
+# would judge the value («Colesterol alto 240 mg/dL»).
+_NOT_IN_A_NAME: Final = frozenset(
+    [
+        "no",
+        "nunca",
+        "sin",
+        "mayor",
+        "mayores",
+        "menor",
+        "menores",
+        "mas",
+        "menos",
+        "sobre",
+        "hasta",
+        "desde",
+        "superar",
+        "supera",
+        "es",
+        "son",
+        "era",
+        "fue",
+        "salio",
+        "esta",
+        "estaba",
+        "dio",
+        "marco",
+        "tiene",
+        "tenia",
+        "que",
+        "si",
+        "alto",
+        "alta",
+        "altos",
+        "altas",
+        "bajo",
+        "baja",
+        "bajos",
+        "bajas",
+        "normal",
+        "normales",
+        "elevado",
+        "elevada",
+        "h",
+        "l",
+    ]
+)
+_NOT_AT_ITS_END: Final = frozenset(
+    ["de", "del", "en", "a", "con", "la", "el", "los", "las", "y", "o", "por", "para"]
+)
+
+
+def _is_a_name(name: str) -> bool:
+    """Whether *name* names what was measured: short, no word of a sentence nor of a judgment."""
+    words = normalize_spanish(name).split()
+    return (
+        len(name) <= _NAME_MAX_CHARS
+        and bool(words)
+        and not _NOT_IN_A_NAME & set(words)
+        and words[-1] not in _NOT_AT_ITS_END
+    )
+
+
+def _amount(number: str) -> float:
+    return float(number.replace(",", "."))
+
+
+def _limits(row: re.Match[str]) -> str:
+    """The range as it is said, or ``""`` when the line prints none."""
+    if row["low"]:
+        return EXAM_RANGE_BETWEEN.format(low=row["low"], high=row["high"])
+    if row["up_to"]:
+        return EXAM_RANGE_UP_TO.format(limit=row["up_to"])
+    if row["below"]:
+        return EXAM_RANGE_BELOW.format(limit=row["below"])
+    return EXAM_RANGE_ABOVE.format(limit=row["above"]) if row["above"] else ""
+
+
+def read_result(line: str) -> str | None:
+    """Say a laboratory result with the range printed on its own line.
+
+    Args:
+        line: One line of a document, as written.
+
+    Returns:
+        «Glucosa: 92 mg/dL; el examen indica de 70 a 99» (no range when the line prints none), or
+        ``None`` when the line is anything but one result: no unit of a laboratory, a second
+        value, a range in another unit, or two numbers that do not grow («12-03» is a date).
+    """
+    row = _ROW.fullmatch(" ".join(line.split()))
+    if row is None or not _is_a_name(row["name"]):
+        return None
+    if (again := row["unit_again"]) and again.lower() != row["unit"].lower():
+        return None
+    if row["low"] and _amount(row["low"]) >= _amount(row["high"]):
+        return None
+    limits = _limits(row)
+    said = EXAM_RESULT.format(name=row["name"], value=row["value"], unit=row["unit"])
+    return f"{said}{EXAM_RANGE.format(range=limits)}" if limits else said

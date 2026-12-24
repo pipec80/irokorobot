@@ -170,7 +170,7 @@ other word said); `DOCUMENT_NEWEST = "El más reciente es {title}{date}."`,
 
 **Interfaces — Produces:** `read_result(line: str) -> str | None` in `memory/exam_line.py`.
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
 
   | Line | Said |
   |---|---|
@@ -184,12 +184,12 @@ other word said); `DOCUMENT_NEWEST = "El más reciente es {title}{date}."`,
   A property test: every number said is a substring of the line, and no said text holds «alto»,
   «bajo», «normal», «H» or «*». In the answer: a glucose question over such a line says it after
   «Según {título}, página N:», and a line with `None` is quoted as today.
-- [ ] **Step 2:** Run them. Expected: FAIL.
-- [ ] **Step 3:** Implement: a closed row (a name of letters, one value, a unit of a closed list of
+- [x] **Step 2:** Run them. Expected: FAIL.
+- [x] **Step 3:** Implement: a closed row (a name of letters, one value, a unit of a closed list of
   laboratory units, an optional mark, an optional range `a - b`, «hasta b», `< b`, `> a`). A value
   with no known unit is no result. The guards of the answer judge the line as written.
-- [ ] **Step 4:** Run them, then every document answer test. Expected: PASS.
-- [ ] **Step 5:** Commit `feat(documents): a result is read with its printed range (0096)`.
+- [x] **Step 4:** Run them, then every document answer test. Expected: PASS.
+- [x] **Step 5:** Commit `feat(documents): a result is read with its printed range (0096)`.
 
 ### Task 7: A relative answered with context
 

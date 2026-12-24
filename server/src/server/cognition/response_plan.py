@@ -246,6 +246,14 @@ DOCUMENT_LISTING_NONE: Final = "No tengo documentos tuyos para contarte."
 #: («, del 3 de marzo de 2026»), and what is said when none of that kind has one.
 DOCUMENT_NEWEST: Final = "El más reciente es {title}{date}."
 DOCUMENT_NEWEST_UNDATED: Final = "Tengo documentos de ese tipo, pero ninguno dice su fecha."
+#: A result of an exam and the range printed on its own line (Plan 0096, ADR 0044 decision 5). It is
+#: never followed by a judgment: the robot does not say good, bad, high or low.
+EXAM_RESULT: Final = "{name}: {value} {unit}"
+EXAM_RANGE: Final = "; el examen indica {range}"
+EXAM_RANGE_BETWEEN: Final = "de {low} a {high}"
+EXAM_RANGE_UP_TO: Final = "hasta {limit}"
+EXAM_RANGE_BELOW: Final = "menos de {limit}"
+EXAM_RANGE_ABOVE: Final = "más de {limit}"
 #: The doubtful reading (ADR 0043 decision 5), a sentence of its own after the answer.
 DOCUMENT_DOUBTFUL: Final = "Esa parte la leí con dificultad; revisa el original{page}."
 #: Spoken when the alta loaded no relative of the kind asked about (ADR 0028 decision 9).

@@ -20,6 +20,10 @@ would be heard without the exception; a long text with no negation still quotes 
 document quotes nothing; a second sentence of another section follows «y en otra parte:»; a
 section the OCR read with doubt says so. The three invariants: each quoted sentence is a verbatim
 substring of its section, no negation comes out inverted, no exception comes out cut.
+
+A line that is a laboratory's result is the one text not said as written (Plan 0096, ADR 0044
+decision 5): ``exam_line`` says its value and the range printed beside it, each number verbatim,
+after every guard judged the line as written.
 """
 
 from __future__ import annotations
@@ -68,6 +72,7 @@ from server.memory.document_sections import (
     stands_between,
 )
 from server.memory.document_titles import spanish_date
+from server.memory.exam_line import read_result
 from server.memory.spoken_links import say_links
 from server.text_keys import normalize_spanish, visible_text
 
@@ -190,6 +195,8 @@ class _Unit:
     position: int = 0
     #: The paragraph (blank-line separated) it belongs to: a walk back never leaves it.
     paragraph: int = 0
+    #: A result line as it is said, with its printed range; ``None`` for any other sentence.
+    result: str | None = None
 
 
 @dataclass(frozen=True)
@@ -274,7 +281,9 @@ def _units(body: str) -> list[_Unit]:
             # Also with the signs simply removed: the space beside a link may split a word.
             plain = _unmarked(written)
             kept = not (_withheld(checked) or (plain != sentence and _withheld(plain)))
-            units.append(_Unit(sentence, heading, kept, len(units), number))
+            # Read before the marks are taken off: «> 40» is a limit, not a sign of Markdown.
+            result = read_result(written)
+            units.append(_Unit(sentence, heading, kept, len(units), number, result))
     return units
 
 
@@ -422,10 +431,12 @@ def _holds_a_marker(unit: _Unit, markers: Sequence[str] = LEAD_MARKERS) -> bool:
 
 def _governs(unit: _Unit, *, across_paragraphs: bool = False) -> bool:
     """Whether the sentence governs the next one: it ends in «:», holds a closed marker, or is a
-    short heading line (ADR 0043 decision 5). Across a blank line only a «:» or a heading does: a
+    short heading line that is no result (ADR 0043 decision 5: a table's row does not head the
+    next one). Across a blank line only a «:» or a heading does: a
     sentence (or a table row) with a «no» never reaches into the next paragraph. An order or a
     code never governs."""
-    opens = unit.text.endswith(":") or (unit.heading and len(unit.text) <= _HEADING_MAX_CHARS)
+    heads = unit.heading and unit.result is None and len(unit.text) <= _HEADING_MAX_CHARS
+    opens = unit.text.endswith(":") or heads
     return unit.kept and (opens or (not across_paragraphs and _holds_a_marker(unit)))
 
 
@@ -501,11 +512,17 @@ def _readable(found: Sequence[_Found], pick: _Pick) -> bool:
     return all(units[i].kept for i in _limit_span(units, pick[1]))
 
 
-def _join(units: Sequence[_Unit]) -> str:
+def _holds_a_result(found: Sequence[_Found], picks: Sequence[_Pick]) -> bool:
+    """Whether a pick is a laboratory's result: cut, its range would lose a limit."""
+    return any(found[si].units[ui].result is not None for si, ui in picks)
+
+
+def _join(units: Sequence[_Unit], *, spoken: bool = False) -> str:
     """The units as one text: a heading with no closing mark takes «: » before the sentence it
     governs; two heading lines in a row are joined by a space (no punctuation is invented); two
     sentences with a skipped one between them are joined by «…», so the quote never reads as one
-    phrase across a line that was left out."""
+    phrase across a line that was left out. *spoken* says a result line with its printed range, a
+    sentence of its own; the guards read it as written."""
     text = ""
     previous: _Unit | None = None
     for unit in units:
@@ -518,8 +535,9 @@ def _join(units: Sequence[_Unit]) -> str:
             if unit.position != previous.position + 1:
                 text += f" {_ELLIPSIS} "
             else:
-                text += ": " if open_heading else " "
-        text += unit.text
+                ends = spoken and previous.result is not None
+                text += ". " if ends else ": " if open_heading else " "
+        text += (spoken and unit.result) or unit.text
         previous = unit
     return text
 
@@ -556,13 +574,15 @@ def _quotable(found: Sequence[_Found], groups: Sequence[tuple[int, list[_Unit]]]
     return not (_withheld(rendered) or _code_together(parts) or _order_joined(parts))
 
 
-def _render(found: Sequence[_Found], groups: Sequence[tuple[int, list[_Unit]]]) -> str:
-    """The sections' texts, a section other than the first after «y en otra parte:» (with its
+def _render(
+    found: Sequence[_Found], groups: Sequence[tuple[int, list[_Unit]]], *, spoken: bool = False
+) -> str:
+    """The sections' texts (*spoken*: with the results read, ``_join``), a section other than the first after «y en otra parte:» (with its
     page when that page is not the first section's)."""
     text = ""
     first_page = _page(found[groups[0][0]].section)
     for si, units in groups:
-        part = _join(units)
+        part = _join(units, spoken=spoken)
         if not text:
             text = part
             continue
@@ -629,7 +649,8 @@ def _best_picks(
     picked = [best[0]]
     for extra in best[1:]:
         if _readable(found, extra) and (
-            len(say_links(_render(found, _group(found, [*picked, extra])))) <= MAX_ANSWER_CHARS
+            len(say_links(_render(found, _group(found, [*picked, extra]), spoken=True)))
+            <= MAX_ANSWER_CHARS
         ):
             picked.append(extra)
     return picked
@@ -751,10 +772,10 @@ def _compose(
         # An exception that cannot be read aloud leaves nothing quoted, not the sentence alone.
         source = "" if long_lead is None else long_lead.text
         return _too_long(title, sections, source, guarded=limited, alike=alike), True
-    said = say_links(_render(found, groups))  # the guards above read it as written too
+    said = say_links(_render(found, groups, spoken=True))  # the guards above read it as written
     # A run from a governing sentence through the pick is always read whole, for the cap would
-    # cut the pick away; so is a sentence with the one that limits it.
-    governed = limited or _holds_a_run(found, picks)
+    # cut the pick away; so is a sentence with the one that limits it, and a result.
+    governed = limited or _holds_a_run(found, picks) or _holds_a_result(found, picks)
     quoted = _fitted(said, governed=governed)
     if quoted is None:
         return _too_long(title, sections, said, guarded=governed, alike=alike), True
