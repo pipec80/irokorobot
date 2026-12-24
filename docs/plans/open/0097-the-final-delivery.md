@@ -45,7 +45,7 @@ amendment of 2026-11-19; rows 10 and 11 and the cross-cutting rows «Offline run
 |---|---|---|
 | P-1 | The owner's day: how long the robot keeps recognising its owner | **Keep today's rule and measure it.** Each protected turn proves who speaks by itself (face, or face and voice); nothing is remembered. No code. The sitting counts how often the owner was not recognised (Task 15). At more than 1 in 10 protected turns, ADR 0045 and its own plan follow. |
 | P-2 | Other language models (P4.1): before or after the final test | **After.** The test measures the robot that exists; when a model changes, the same benchmark is run again with one command |
-| P-3 | Where the backups live | **A separate disk if there is one**, else a folder of the laptop outside this repository. A copy on the same disk does not survive that disk |
+| P-3 | Where the backups live | **A USB drive** (Pipec, 2026-12-24, after the approval): a disk apart, plugged in for the backup and ejected before it is taken out, always with the same drive letter. `data/` weighs about 230 MB. It is often absent, so D-11 applies |
 | P-4 | The date and the time | **From the robot's own clock, never from the model** (Task 7). The weather, the news or a price need the internet, which the robot never uses, with the network on or off: an error or an invention there is written down and is not a failure |
 | P-5 | The network is off and there is no chat | He follows [the offline guide](../../es/guia-sin-internet.md) alone: it holds the start, the questions with what is expected, and how to keep an error |
 
@@ -89,6 +89,10 @@ than the 28 s capture; photographs of the owner (replay is not defended).
   value SQLite stamps itself carries the real date.
 - **D-10 A red step is a finding.** Its question, expectation and scope are not edited to make it pass.
   The defect is fixed in the product with its own failing test (Task 13), or Pipec decides.
+- **D-11 Only a person creates the repository.** The daily job and the backup before a migration **never**
+  create one: with the USB drive absent, or with another drive under the same letter, they fail with
+  `repository_missing` and the daily job tries again the next hour. Only `just backup`, run by hand,
+  creates it when it is missing. Otherwise a backup could land, unnoticed, on somebody else's drive.
 
 ## Global Constraints
 
@@ -342,12 +346,15 @@ async def stage_snapshot(staging: Path, *, now: datetime) -> StagedSnapshot: ...
 Settings: `backup_enabled: bool = False`, `backup_repository: Path | None = None`,
 `backup_password_file: Path | None = None`, `restic_executable: str = "restic"`. Enabled without both paths,
 with a password file inside the repository or inside `data/`, or with the repository inside `data/`, fails
-at start with a message that names the setting.
+at start with a message that names the setting. A repository whose drive is not plugged in is **not** a
+configuration error: the server starts, and each attempt fails with `repository_missing`.
 
 - [ ] **Step 1: Write the failing tests.** `test_restic.py` runs a small Python script as the executable; it
   records its arguments and exits as told:
   - `test_only_exit_zero_is_success`, parametrized: 1 and 99 → `failed`, 3 → `incomplete`,
     10 → `repository_missing`, 11 → `repository_locked`, 12 → `wrong_password`;
+  - `test_save_never_creates_a_repository`: with exit 10, `save` raises `repository_missing` and `init`
+    was never run (D-11);
   - `test_a_missing_program_and_an_old_one_are_told_apart` (`0.17.0` is too old, `0.17.1` is enough);
   - `test_the_password_never_appears`: the canary written in the password file is in no argument, no log
     record and no exception text;
@@ -383,8 +390,10 @@ async def test_the_snapshot_holds_no_face_and_no_voice(household, tmp_path):
 
 ### Task 5: Once a day, before an update, and on demand
 
-**Interfaces:** Consumes Task 4. Produces `run_backup(*, now: datetime) -> str` in `backup/run.py` (stage,
-save, set `meta.backup_last_ok_at`, delete the staging folder in `finally`, one run at a time);
+**Interfaces:** Consumes Task 4. Produces `run_backup(*, now: datetime, create_repository: bool = False) ->
+str` in `backup/run.py` (stage, save, set `meta.backup_last_ok_at`, delete the staging folder in `finally`,
+one run at a time). Only `iroko-admin backup` passes `create_repository=True` (D-11), and only then is
+`ensure_repository` called;
 `start_background_job()` and `stop_background_job()` in `backup/job.py`; `iroko-admin backup`,
 `just backup`.
 
@@ -393,6 +402,9 @@ save, set `meta.backup_last_ok_at`, delete the staging folder in `finally`, one 
     `test_it_does_not_run_twice_in_a_day`;
   - `test_a_failure_keeps_the_server_up_and_is_retried_next_hour`: one ERROR record,
     `event="backup.failed"`, the closed reason, no path; `backup_last_ok_at` does not move;
+  - `test_the_automatic_backups_never_create_a_repository`: with none there, the daily job and the backup
+    before a migration end in `repository_missing`, `init` was never run, and the job saves on a later
+    hour once the repository is back; `test_admin_backup_creates_the_repository_when_it_is_missing`;
   - `test_the_staging_folder_never_survives`, on success, failure and cancellation;
   - `test_a_pending_migration_is_preceded_by_a_backup`: a version-26 database is saved **before** it is
     migrated; when that backup fails the start stops with a message that names both ways out (repair it, or
@@ -421,7 +433,7 @@ RestoreReport` in `backup/restore.py`; `iroko-admin restore [--snapshot ID] [--l
 
 ```python
 async def test_what_was_forgotten_after_the_backup_does_not_return(household):
-    snapshot = await run_backup(now=NOW)
+    snapshot = await run_backup(now=NOW, create_repository=True)
     await forget_canary_fact_and_turn()
     await restore(snapshot)
     assert CANARY not in await everything_the_export_says()
@@ -511,8 +523,10 @@ def test_the_time_is_spoken_in_words(clock, spoken): ...
 
 - [ ] **Step 1: Documents.** Operator manual: installing restic (`winget install --exact --id
   restic.restic`), creating the password file **by hand** and keeping a second copy off the laptop (without
-  it the backups cannot be opened by anyone), the four settings, `just backup`, `just restore`, what is
-  not in a backup, updating (stop, `just backup`, `git pull`, start), a stop during a long scene, and
+  it the backups cannot be opened by anyone; never on the same USB drive), the USB drive (give it a fixed
+  letter in Disk Management, run the first `just backup` by hand to create the repository, eject it before
+  taking it out, and what the log says while it is absent), the four settings, `just backup`,
+  `just restore`, what is not in a backup, updating (stop, `just backup`, `git pull`, start), a stop during a long scene, and
   checking BitLocker (`manage-bde -status C:` in an administrator PowerShell). `server/README.md`;
   `current-state.md` and its Archify diagram; the data dictionary (`backup_last_ok_at`); an implementation
   note in ADR 0033, still `Proposed`; the roadmap's cross-cutting rows «The local suite downloads Whisper»
