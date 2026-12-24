@@ -370,6 +370,21 @@ def is_known_hallucination(transcript: str) -> bool:
     return f" {_SUBTITLE_HALLUCINATION} " in f" {_normalize_words(transcript)} "
 
 
+def is_wordless(transcript: str) -> bool:
+    """Return whether Whisper wrote signs and not one letter or digit.
+
+    A clip of house noise came back as 223 «¡» (Plan 0093's sitting, F-13): it is silence.
+
+    Args:
+        transcript: Text Whisper returned.
+
+    Returns:
+        True when the transcript holds something but no letter and no digit; an empty one is
+        False, since it has its own path.
+    """
+    return bool(transcript.strip()) and not _normalize_words(transcript)
+
+
 def _echoes(heard: str, reference: str) -> bool:
     """Return whether *heard* is a long enough contiguous part of *reference*, or repeats it.
 
@@ -470,8 +485,8 @@ def _transcribe_sync(audio: bytes, hotwords: str | None) -> str:
         hotwords: Merged hotwords string, or ``None``.
 
     Returns:
-        Transcribed text, or ``""`` when Whisper only echoed its initial prompt or wrote its
-        known subtitle credit.
+        Transcribed text, or ``""`` when Whisper only echoed its initial prompt, wrote its known
+        subtitle credit or wrote no word at all.
 
     Raises:
         TranscriptionError: If audio cannot be processed.
@@ -485,6 +500,12 @@ def _transcribe_sync(audio: bytes, hotwords: str | None) -> str:
         return ""
     if is_known_hallucination(transcript.text):
         logger.warning("Whisper returned a known Whisper hallucination — transcript discarded")
+        return ""
+    if is_wordless(transcript.text):
+        logger.warning(
+            "Whisper returned %d characters and no word — transcript discarded",
+            len(transcript.text),
+        )
         return ""
     unclear = bool(transcript.text.strip()) and is_unclear(
         transcript.confidence, settings.whisper_unclear_logprob
@@ -547,12 +568,12 @@ def recording_window_text(model: WhisperModel, wav: bytes) -> str:
         wav: One window as WAV bytes — 16 kHz, mono, int16.
 
     Returns:
-        The window's text, stripped; ``""`` when Whisper heard nothing or wrote a known
-        hallucination.
+        The window's text, stripped; ``""`` when Whisper heard nothing, wrote a known
+        hallucination or wrote no word at all.
     """
     options = replace(decode_options(settings), initial_prompt=None)
     text = run_whisper(model, wav, options, None).text.strip()
-    return "" if not text or is_known_hallucination(text) else text
+    return "" if is_known_hallucination(text) or is_wordless(text) else text
 
 
 def preload() -> None:
