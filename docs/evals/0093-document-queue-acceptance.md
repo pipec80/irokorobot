@@ -111,7 +111,8 @@ Nothing here is a new plan; each waits for its owner above.
 3. **Reading (F-1, F-17):** a swapped-glyph detector for a text layer, and short sections for audio.
 4. **The vectors of a stored document (F-9, F-7):** a larger batch per tick for documents.
 5. **Small fixes of the queue:** the arguments before the PIN (F-2), the job's console line (F-3), the
-   `httpx` log level (F-10), the quiet period not reset by an empty turn (F-16).
+   `httpx` log level (F-10), the quiet period not reset by an empty turn (F-16). Done by
+   [Plan 0095](../plans/open/0095-small-fixes-of-the-0093-sitting.md) on 2026-12-23.
 6. **Measured, not built:** the cancel of an in-flight background Ollama call (D-29, measurement 7);
    a Whisper window of 15 to 20 s (measurement 5); a count of how often the memory floor holds the
    queue (F-6).
@@ -121,8 +122,8 @@ Nothing here is a new plan; each waits for its owner above.
    version. Each has automated tests; a later sitting can run them.
 9. **The operator manual:** say that the queue takes a file only after the open conversation segment
    closes (180 s of silence), and that `docs pending | review | queue --now` work with the server up.
-10. **The speech-to-text hotwords (F-4) and the junk transcript filter (F-13):** STT ideas outside the
-    plan.
+10. **The speech-to-text hotwords (F-4):** an STT idea outside the plan. The junk transcript filter
+    (F-13) was done by Plan 0095 for a transcript with no word at all.
 
 ## Verification
 

@@ -3,8 +3,10 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans (one implementer, one
 > review at the end). Steps use checkbox (`- [ ]`) syntax for tracking.
 
-> **Status:** **In execution** (approved by Pipec on 2026-12-23, with its merge once everything is
-> green), on `fix/0095-small-fixes`, one PR.
+> **Status:** **Implemented** 2026-12-23 (approved by Pipec the same day, with its merge once
+> everything is green), on `fix/0095-small-fixes`, one PR. Its hardware check waits for the last
+> sitting. One addition from the final review: the log file's formatter writes an extra called `level`
+> as `extra_level`, so it never hides the severity (`server/src/server/logging_setup.py`).
 >
 > **Source (the spec):** findings F-2, F-3, F-10, F-13 and F-16 of
 > [Plan 0093's hardware record](../../evals/0093-document-queue-acceptance.md). No new audit.
@@ -104,9 +106,9 @@ question. No other 0093 finding.
 
 ### Task 0: Branch and baseline
 
-- [ ] **Step 1:** `git switch -c fix/0095-small-fixes` from an up-to-date `main`; move this plan to
+- [x] **Step 1:** `git switch -c fix/0095-small-fixes` from an up-to-date `main`; move this plan to
   `docs/plans/open/` and commit it `docs: plan 0095, small fixes of the 0093 sitting (0095)`.
-- [ ] **Step 2:** Run the test files of the table above with `uv run --no-sync pytest <files> -q` and
+- [x] **Step 2:** Run the test files of the table above with `uv run --no-sync pytest <files> -q` and
   save the result in `.superpowers/sdd/0095-small-fixes/baseline.txt`. Expected: all pass; a failure
   is recorded before any change.
 
@@ -117,18 +119,18 @@ question. No other 0093 finding.
 **Interfaces:** Produces `is_wordless(transcript: str) -> bool` in `server.stt`: `True` when the text
 holds no letter and no digit.
 
-- [ ] **Step 1: Failing tests.** `is_wordless` is `True` for `"¡" * 223`, `"... ?"` and `"♪♪"`, and
+- [x] **Step 1: Failing tests.** `is_wordless` is `True` for `"¡" * 223`, `"... ?"` and `"♪♪"`, and
   `False` for `"sí"`, `"5"`, `"¡Ay!"` and `""` (an empty transcript has its own path).
   `_transcribe_sync` with a transcript of `"¡" * 223` returns `""`, also when its confidence is under
   `whisper_unclear_logprob`. `recording_window_text` returns `""` for the same transcript and leaves
   `"5"` as it is.
-- [ ] **Step 2: Run** `uv run --no-sync pytest tests/unit/test_stt_echo_guard.py
+- [x] **Step 2: Run** `uv run --no-sync pytest tests/unit/test_stt_echo_guard.py
   tests/unit/test_stt_recording_window.py -q`. Expected: the new tests FAIL.
-- [ ] **Step 3: Implement** it with `_normalize_words`, checked in `_transcribe_sync` before the
+- [x] **Step 3: Implement** it with `_normalize_words`, checked in `_transcribe_sync` before the
   confidence check and in `recording_window_text`, with a warning that holds the length and not the
   text.
-- [ ] **Step 4: Run** both files again, then the other `tests/unit/test_stt_*.py`. Expected: PASS.
-- [ ] **Step 5: Commit** `fix(stt): a transcript with no words is silence (0095)`.
+- [x] **Step 4: Run** both files again, then the other `tests/unit/test_stt_*.py`. Expected: PASS.
+- [x] **Step 5: Commit** `fix(stt): a transcript with no words is silence (0095)`.
 
 ### Task 2: A turn that heard nothing is not activity (F-16)
 
@@ -139,64 +141,64 @@ holds no letter and no digit.
 and the middleware then skips `turn_ended`. The mark lives in `scope["state"]`, which the middleware
 creates when it is missing. In flight, the request counts as today.
 
-- [ ] **Step 1: Failing tests.** Through the middleware with a fake clock: a marked request leaves the
+- [x] **Step 1: Failing tests.** Through the middleware with a fake clock: a marked request leaves the
   quiet period where it was; an unmarked one, and one that raises, restart it; a marked and an
   unmarked one at the same time restart it. Through the two voice routes, with a fake transcriber:
   an empty and an unclear transcript leave the gate idle afterwards and `has_open_record()` false;
   «sí» restarts the quiet period. A request that arrives while a job is read right after a marked
   one interrupts it, and `units_done` keeps what was read.
-- [ ] **Step 2: Run** both files. Expected: the new tests FAIL.
-- [ ] **Step 3: Implement.** Both voice routes gain `request: Request` and call
+- [x] **Step 2: Run** both files. Expected: the new tests FAIL.
+- [x] **Step 3: Implement.** Both voice routes gain `request: Request` and call
   `heard_nothing(request.scope)` at their two early exits, before the 422 is raised and before the
   fixed phrase is answered. The middleware reads the mark in its `finally`.
-- [ ] **Step 4: Run** both files. Expected: PASS.
-- [ ] **Step 5: Commit** `fix(documents): house noise no longer stops the queue (0095)`.
+- [x] **Step 4: Run** both files. Expected: PASS.
+- [x] **Step 5: Commit** `fix(documents): house noise no longer stops the queue (0095)`.
 
 ### Task 3: The number before the PIN (F-2)
 
 **Files:** Modify `server/src/server/memory/admin_docs_queue.py`; Test
 `tests/integration/test_admin_docs_queue.py`
 
-- [ ] **Step 1: Failing test.** `docs review` with no number, `--all` or `--rereads` writes
+- [x] **Step 1: Failing test.** `docs review` with no number, `--all` or `--rereads` writes
   `_NEEDS_JOB`, returns 1, never calls `verify_pin` and writes no audit row. With `--all`,
   `--rereads` or a number it does call it. A bad actor label is still refused first.
-- [ ] **Step 2: Run** the file. Expected: the first part FAILS.
-- [ ] **Step 3: Implement:** the check moves from `_with_pin` to `run_queue`, after the actor label
+- [x] **Step 2: Run** the file. Expected: the first part FAILS.
+- [x] **Step 3: Implement:** the check moves from `_with_pin` to `run_queue`, after the actor label
   and before `verify_pin`; it leaves `_with_pin`, so the phrase is written in one place.
-- [ ] **Step 4: Run** the file. Expected: PASS.
-- [ ] **Step 5: Commit** `fix(admin): review asks for the number before the PIN (0095)`.
+- [x] **Step 4: Run** the file. Expected: PASS.
+- [x] **Step 5: Commit** `fix(admin): review asks for the number before the PIN (0095)`.
 
 ### Task 4: The job's line says which job (F-3)
 
 **Files:** Modify `server/src/server/memory/document_queue.py`; Test
 `tests/integration/test_document_queue.py`
 
-- [ ] **Step 1: Failing test.** The message of a read step is
+- [x] **Step 1: Failing test.** The message of a read step is
   `Document queue: read (job 7, pdf, light, normal, 10/87)`. The level is the job's own, or the
   suggested one while the owner has not reviewed it. With no units the last part is left out. A step
   with only a job id is `Document queue: cleaned (job 7)`; one with neither stays
   `Document queue: memory_low`. A job with an invented title and file name leaves neither in any
   record.
-- [ ] **Step 2: Run** the file. Expected: the first part FAILS.
-- [ ] **Step 3: Implement** it in `_log_step`; the structured fields stay and gain `format` and
+- [x] **Step 2: Run** the file. Expected: the first part FAILS.
+- [x] **Step 3: Implement** it in `_log_step`; the structured fields stay and gain `format` and
   `level`.
-- [ ] **Step 4: Run** the file. Expected: PASS.
-- [ ] **Step 5: Commit** `feat(documents): the queue's log line names its job (0095)`.
+- [x] **Step 4: Run** the file. Expected: PASS.
+- [x] **Step 5: Commit** `feat(documents): the queue's log line names its job (0095)`.
 
 ### Task 5: `httpx` speaks on a warning (F-10)
 
 **Files:** Modify `server/src/server/logging_setup.py`; Test `tests/unit/test_aiosqlite_logging.py`
 
-- [ ] **Step 1: Failing test.** After `configure_logging`, the logger `httpx` drops INFO and keeps
+- [x] **Step 1: Failing test.** After `configure_logging`, the logger `httpx` drops INFO and keeps
   WARNING, with `LOG_LEVEL` at INFO and at DEBUG.
-- [ ] **Step 2: Run** the file. Expected: FAIL.
-- [ ] **Step 3: Implement** the entry beside `aiosqlite`.
-- [ ] **Step 4: Run** the file. Expected: PASS.
-- [ ] **Step 5: Commit** `chore(logging): httpx speaks only on a warning (0095)`.
+- [x] **Step 2: Run** the file. Expected: FAIL.
+- [x] **Step 3: Implement** the entry beside `aiosqlite`.
+- [x] **Step 4: Run** the file. Expected: PASS.
+- [x] **Step 5: Commit** `chore(logging): httpx speaks only on a warning (0095)`.
 
 ### Task 6: Gate and close
 
-- [ ] **Step 1:** One review of the whole branch; fix what is Critical or Important.
+- [x] **Step 1:** One review of the whole branch; fix what is Critical or Important.
 - [ ] **Step 2:** `just gate`, alone. Expected: green.
 - [ ] **Step 3:** Update `current-state.md` (F-16 leaves the queue's known limits), the 0093 record's
   owners, the board and this plan's status in the same PR. Push, PR, squash on green CI.
