@@ -644,3 +644,79 @@ def test_no_cue_of_before_is_uncued() -> None:
 
     assert cue is not None
     assert not cue.uncued
+
+
+# --- more ways of asking (Plan 0096 Task 4, ADR 0044 decision 4) -----------------------------------
+
+
+@pytest.mark.parametrize(
+    "message, strength, named, query",
+    [
+        ("¿Qué dicen mis documentos sobre la garantía?", CueStrength.STRONG, (), "la garantia"),
+        (
+            "Oye, ¿qué dicen mis papeles acerca de la garantía?",
+            CueStrength.STRONG,
+            (),
+            "la garantia",
+        ),
+        ("¿Qué dice mi documentación sobre la garantía?", CueStrength.STRONG, (), "la garantia"),
+        ("¿Tengo algún documento sobre la garantía?", CueStrength.STRONG, (), "la garantia"),
+        ("Iroko, ¿tengo algún papel de la garantía?", CueStrength.STRONG, (), "la garantia"),
+        ("¿Tengo algún documento del seguro?", CueStrength.STRONG, (), "seguro"),
+        ("¿Tengo algo sobre la garantía?", CueStrength.WEAK, (), "la garantia"),
+        (
+            "¿Qué me recetaron para la presión?",
+            CueStrength.WEAK,
+            (),
+            "qué me recetaron para la presión",
+        ),
+        (
+            "¿Qué me recetó el médico para la presión?",
+            CueStrength.WEAK,
+            (),
+            "qué me recetó el médico para la presión",
+        ),
+        (
+            "¿Qué dice mi examen de sangre sobre la glucosa?",
+            CueStrength.STRONG,
+            ("examen", "sangre"),
+            "la glucosa",
+        ),
+    ],
+)
+def test_the_new_ways_of_asking_are_closed_cues(
+    message: str, strength: CueStrength, named: tuple[str, ...], query: str
+) -> None:
+    cue = classify_document_cue(message)
+
+    assert cue is not None
+    assert (cue.strength, cue.named, cue.query, cue.uncued) == (strength, named, query, False)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "¿Qué dicen los expertos sobre la garantía?",
+        "¿Qué dicen mis amigos sobre la garantía?",
+        "¿Tengo algún problema?",
+        "¿Tengo algún problema de papel?",
+        "¿Tengo algo mañana?",
+        "¿Tengo algo en la cara?",
+        "No sé si tengo algún papel de la garantía.",
+        "¿Qué me recomiendas para la presión?",
+        "¿Qué me recetaron?",
+        "Ayer me recetaron algo para la presión.",
+        "¿Qué dice el examinador sobre mí?",
+        "¿Qué dicen mis documentos sobre eso?",
+    ],
+)
+def test_the_near_misses_are_no_cue(message: str) -> None:
+    assert classify_document_cue(message) is None
+
+
+def test_the_framing_phrase_still_names_its_document_when_the_type_is_said_inside() -> None:
+    cue = classify_document_cue("Según mis documentos, ¿qué dicen mis papeles sobre la garantía?")
+
+    assert cue is not None
+    assert cue.strength is CueStrength.STRONG
+    assert "garantia" in cue.query

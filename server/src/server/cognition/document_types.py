@@ -21,4 +21,6 @@ DOCUMENT_TYPES: Final = (
     "papel",
     # A real session asked about «la epicrisis» of a stored file (Plan 0092 Task 18).
     "epicrisis",
+    # «¿qué dice mi examen de sangre sobre la glucosa?» (Plan 0096, ADR 0044 decision 4).
+    "examen",
 )

@@ -133,7 +133,7 @@ documento reservado. Pregúntamelo diciendo «según mis documentos»."`
 
 ### Task 4: More ways of asking
 
-- [ ] **Step 1: Write the failing tests**, one per form, and a near miss for each:
+- [x] **Step 1: Write the failing tests**, one per form, and a near miss for each:
 
   | Said | Cue | Near miss, no cue |
   |---|---|---|
@@ -143,10 +143,10 @@ documento reservado. Pregúntamelo diciendo «según mis documentos»."`
   | «¿qué me recetaron para la presión?» (also «me recetó el médico») | weak, all, «recetaron presion» | «¿qué me recomiendas para la presión?» |
   | «¿qué dice mi examen de sangre sobre la glucosa?» | strong, named «examen sangre» | «¿qué dice el examinador sobre mí?» |
 
-- [ ] **Step 2:** Run them. Expected: FAIL.
-- [ ] **Step 3:** Implement as closed patterns beside `_ALL_SOURCES`; add «examen» to `DOCUMENT_TYPES`.
-- [ ] **Step 4:** Run them, then the document bench. Expected: PASS and no document lost.
-- [ ] **Step 5:** Commit `feat(documents): more ways of asking for a document (0096)`.
+- [x] **Step 2:** Run them. Expected: FAIL.
+- [x] **Step 3:** Implement as closed patterns beside `_ALL_SOURCES`; add «examen» to `DOCUMENT_TYPES`.
+- [x] **Step 4:** Run them, then the document bench. Expected: PASS and no document lost.
+- [x] **Step 5:** Commit `feat(documents): more ways of asking for a document (0096)`.
 
 ### Task 5: The newest one of a kind
 

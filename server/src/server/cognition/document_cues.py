@@ -8,7 +8,9 @@ also «¿qué dice mi {tipo} de {nombre} sobre …?» and «en mi {tipo} de {nom
 a closed list. The cue's ``named`` words find the document by its title; ``query`` is what to
 look for inside it. A closed outline question («¿qué temas trae el {tipo} de {nombre}?», «¿de qué
 trata …?», «¿qué contiene …?») has no query: its cue sets ``outline`` and asks for the document's
-outline (Plan 0092). ``uncued_cue`` is apart: any other question, asked with no cue, which the
+outline (Plan 0092). Over every document (ADR 0044 decision 4), «¿qué dicen mis documentos sobre
+…?» and «¿tengo algún documento sobre …?» are strong; «¿tengo algo sobre …?» and «¿qué me recetaron
+para …?» are weak. ``uncued_cue`` is apart: any other question, asked with no cue, which the
 controller consults last and strictly (ADR 0044 decision 1). Pure: no I/O.
 """
 
@@ -87,6 +89,35 @@ _ALL_SOURCES: Final = (
     re.compile(rf"(?:^| )segun {_COLLECTION} (?P<query>.+)$"),
     re.compile(rf"(?:^| )busca(?:me)? en {_COLLECTION} (?P<query>.+)$"),
 )
+# The other closed ways of asking all of them (ADR 0044 decision 4). «Tengo …» and «qué me recetaron
+# …» open the question: inside a sentence («no sé si tengo algún papel …») they tell something.
+_OPENING: Final = r"^(?:(?:iroko|oye|a ver|por favor) )*"
+_ON: Final = r"(?:sobre|acerca del|acerca de|del|de)"
+_ASKED_OF_ALL: Final = (
+    (
+        CueStrength.STRONG,
+        re.compile(
+            r"(?:^| )que (?:dicen (?:mis documentos|mis papeles)|dice mi documentacion)"
+            rf" {_ON} (?P<query>.+)$"
+        ),
+    ),
+    (
+        CueStrength.STRONG,
+        re.compile(rf"{_OPENING}tengo algun (?:documento|papel) {_ON} (?P<query>.+)$"),
+    ),
+    (
+        CueStrength.WEAK,
+        re.compile(rf"{_OPENING}tengo algo (?:sobre|acerca del|acerca de) (?P<query>.+)$"),
+    ),
+)
+# The query is the whole question as it was said, accents and all: a prescription seldom holds
+# «recetaron», so its meaning must find it, and «recetaron presion» and the folded question were both
+# too far from it (Plan 0096 Task 4, with granite-embedding:278m).
+_PRESCRIBED: Final = re.compile(
+    rf"{_OPENING}que me (?:recetaron|receto)(?: (?:el|la) (?:medic[oa]|doctora?))?"
+    r" para (?P<about>.+)$"
+)
+_PRESCRIBED_AS_SAID: Final = re.compile(r"(?i)\bqu[eé] me recet[^?.!]+")
 _WHAT_IT_SAYS: Final = re.compile(
     rf"(?:^| )que dice (?P<det>mi|el|la) (?P<type>{_TYPES}) (?:de|del) (?P<rest>.+)$"
 )
@@ -194,7 +225,8 @@ class DocumentCue:
     Attributes:
         strength: Strong when the owner's possession is said, else weak.
         named: The content words of «{tipo} {nombre}» (folded); empty for «mis documentos».
-        query: What to look for, folded; empty for an outline question.
+        query: What to look for, folded; empty for an outline question. «¿Qué me recetaron para
+            …?» keeps its accents.
         specific: The query's specific words (``recall_cues.specific_words``), the named
             document's words left out.
         outline: ``True`` for «¿qué temas trae el {tipo} de {nombre}?»: the answer is the
@@ -402,6 +434,23 @@ def asks_a_question(message: str) -> bool:
     return states_a_request(normalize_spanish(message), marked=has_question_mark(message))
 
 
+def _all_cue(normalized: str, message: str) -> DocumentCue | None:
+    """The cue of a closed question over every document, or ``None``: the collection said first
+    («según mis documentos …»), then the other ways of asking (ADR 0044 decision 4)."""
+    for pattern in _ALL_SOURCES:
+        if match := pattern.search(normalized):
+            query = match["query"]
+            return _framed(message, query) or _cue(message, CueStrength.STRONG, "", "", query)
+    for strength, pattern in _ASKED_OF_ALL:
+        if match := pattern.search(normalized):
+            return _cue(message, strength, "", "", match["query"])
+    if match := _PRESCRIBED.match(normalized):
+        said = _PRESCRIBED_AS_SAID.search(unicodedata.normalize("NFC", message))
+        if said and content_words(match["about"]):
+            return _cue(message, CueStrength.WEAK, "", "", said[0].lower())
+    return None
+
+
 def classify_document_cue(message: str) -> DocumentCue | None:
     """Return the document question *message* asks, or ``None`` when it asks none.
 
@@ -421,10 +470,8 @@ def classify_document_cue(message: str) -> DocumentCue | None:
     )
     if closed:
         return closed
-    for pattern in _ALL_SOURCES:
-        if match := pattern.search(normalized):
-            query = match.group("query")
-            return _framed(message, query) or _cue(message, CueStrength.STRONG, "", "", query)
+    if everywhere := _all_cue(normalized, message):
+        return everywhere
     if says := _says(normalized):
         det, kind, name, query = says
     elif match := _INSIDE.match(normalized):

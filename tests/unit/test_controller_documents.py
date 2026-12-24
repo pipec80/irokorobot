@@ -446,6 +446,18 @@ async def test_no_title_in_the_words_spends_no_face_and_no_finder() -> None:
     finder.assert_not_awaited()
 
 
+async def test_an_unfound_prescription_is_never_left_to_the_model() -> None:
+    """Plan 0096 Task 4: a weak cue over every document, with nothing found, says so."""
+    legacy = _legacy()
+
+    plan = await _controller(_reply(text=None), _actor(7), legacy=legacy).handle(
+        _event("¿Qué me recetaron para la tos?")
+    )
+
+    assert plan.response == _NOT_FOUND
+    legacy.assert_not_awaited()
+
+
 # --- a question with no cue (Plan 0096 Task 2, ADR 0044 decisions 1 and 2) -------------------------
 
 _UNCUED = "¿Para qué sirve el losartán?"
