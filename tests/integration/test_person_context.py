@@ -7,6 +7,7 @@ Canary rows only.
 from __future__ import annotations
 
 from datetime import date, timedelta
+from functools import partial
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -28,11 +29,20 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from server.memory.pending_store import PendingSensitivity
+    from server.memory.recall_access import Answerer
     from server.memory.recall_search import RecallHit
 
 pytestmark = pytest.mark.integration
 
 _TODAY = date(2026, 11, 4)
+
+
+def _word_with(monkeypatch: pytest.MonkeyPatch, answer: Answerer) -> None:
+    """Let the real recall reply word its hits with *answer*."""
+    monkeypatch.setattr(
+        "server.memory.person_context.recall_reply",
+        partial(recall_access.recall_reply, answer=answer),
+    )
 
 
 @pytest.fixture
@@ -47,7 +57,7 @@ async def owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterato
     async def quote(_client: object, _question: str, hits: Sequence[RecallHit], **_: object) -> str:
         return " | ".join(hit.unit.body for hit in hits)
 
-    monkeypatch.setitem(recall_access.recall_reply.__kwdefaults__, "answer", quote)
+    _word_with(monkeypatch, quote)
     db._conn = None
     try:
         await db.open_db()
@@ -260,9 +270,7 @@ async def test_a_failing_model_gives_the_template(
     owner: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await _unit(owner, await _record(owner), "Zafira empezó a tomar clases de piano.")
-    monkeypatch.setitem(
-        recall_access.recall_reply.__kwdefaults__, "answer", recall_answer.word_recall
-    )
+    _word_with(monkeypatch, recall_answer.word_recall)
     monkeypatch.setattr(recall_answer, "ollama_chat", AsyncMock(side_effect=LLMError("x")))
 
     assert await _context(owner) == "Ayer me contaste esto: Zafira empezó a tomar clases de piano."
