@@ -122,14 +122,14 @@ the switch may be recommended on.
 **Interfaces — Consumes:** Task 2's step. **Produces:** `DOCUMENT_RESERVED: Final = "Eso está en un
 documento reservado. Pregúntamelo diciendo «según mis documentos»."`
 
-- [ ] **Step 1: Write the failing tests** on the stream route with a sensitive title held: the owner
+- [x] **Step 1: Write the failing tests** on the stream route with a sensitive title held: the owner
   alone hears `DOCUMENT_RESERVED` and the title is in no log; the owner with a second face, and a
   stranger, get ordinary conversation; with the switch off the turn is today's.
-- [ ] **Step 2:** Run them. Expected: FAIL.
-- [ ] **Step 3:** Implement in the uncued step, after the speaker is identified and before the search:
+- [x] **Step 2:** Run them. Expected: FAIL.
+- [x] **Step 3:** Implement in the uncued step, after the speaker is identified and before the search:
   `held_title_cue` against the `sensitive` titles, read only when `readable_levels` allows them.
-- [ ] **Step 4:** Run them. Expected: PASS.
-- [ ] **Step 5:** Commit `feat(documents): a reserved document is said, never named (0096)`.
+- [x] **Step 4:** Run them. Expected: PASS.
+- [x] **Step 5:** Commit `feat(documents): a reserved document is said, never named (0096)`.
 
 ### Task 4: More ways of asking
 

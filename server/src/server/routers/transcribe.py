@@ -33,6 +33,7 @@ from server.cognition.controller import (
     ProfileSummarizer,
     ReadingKeeper,
     RecallAnswerer,
+    ReservedTitle,
     TextReader,
 )
 from server.cognition.document_cues import DocumentCue, PaperAsk
@@ -429,6 +430,7 @@ def _voice_controller(
         held_title_hint=_held_title_hint(),
         # Plan 0096: an ordinary question may be answered from a document; inert without the answerer.
         uncued_documents=settings.document_uncued_enabled,
+        reserved_title=_reserved_title_finder(request_identity),
         text_reader=_text_reader(client, request_identity, frame),
         reading_keeper=_reading_keeper(client, request_identity),
         paper_answerer=_paper_answerer(request_identity),
@@ -803,6 +805,37 @@ def _held_title_finder(request_identity: _RequestIdentity) -> HeldTitleFinder | 
         return held_title_cue(event.payload.message, [title.title for title in held])
 
     return find
+
+
+_RESERVED_LEVELS: Final[frozenset[DocumentLevel]] = frozenset(("sensitive",))
+
+
+def _reserved_title_finder(request_identity: _RequestIdentity) -> ReservedTitle | None:
+    """Return the check of a ``sensitive`` title said with no cue, or ``None`` with a switch off.
+
+    ADR 0044 decision 3. The controller calls it only for the identified speaker, in the uncued
+    step. The ``sensitive`` titles are read only when this turn's levels allow them: with a second
+    face in view none is compared, so nothing tells that one exists. No title is logged.
+    """
+    if not (
+        settings.memory_enabled and settings.documents_enabled and settings.document_uncued_enabled
+    ):
+        return None
+
+    async def names_one(actor: ActivePersonContext, event: CognitiveEvent[TextTurnPayload]) -> bool:
+        if actor.person_id is None or not may_read_own_memory(actor):
+            return False
+        levels = readable_levels(request_identity.fused.last_reason) & _RESERVED_LEVELS
+        if not levels:
+            return False
+        try:
+            held = await readable_titles(owner_entity_id=actor.person_id, levels=levels)
+        except Exception as exc:  # seam boundary: unreadable titles are none, the turn goes on
+            logger.warning("Held titles unreadable (%s)", type(exc).__name__)
+            return False
+        return held_title_cue(event.payload.message, [title.title for title in held]) is not None
+
+    return names_one
 
 
 def _reading_on() -> bool:

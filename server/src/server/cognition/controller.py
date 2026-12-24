@@ -56,6 +56,7 @@ from server.cognition.relatives_answers import (
 )
 from server.cognition.response_plan import (
     COULD_NOT_READ,
+    DOCUMENT_RESERVED,
     NO_MEMORY,
     NOT_ALONE,
     NOT_IN_DOCUMENTS,
@@ -150,6 +151,11 @@ type HeldTitleFinder = Callable[
 #: Tells by the words alone whether a question may name a held title (Plan 0093 D-28), before the
 #: face and the voice are judged: one read of the store, as the household names are compared.
 type HeldTitleHint = Callable[[str], Awaitable[bool]]
+#: Tells whether a question with no cue names a ``sensitive`` title the identified speaker may hear at
+#: this turn's levels (Plan 0096, ADR 0044 decision 3). It gives no title and never raises.
+type ReservedTitle = Callable[
+    [ActivePersonContext, CognitiveEvent[TextTurnPayload]], Awaitable[bool]
+]
 #: Reads the text in the turn's camera frame (Plan 0088 D-17); the route binds the frame, the VLM
 #: and the slot, and it never raises.
 type TextReader = Callable[[CognitiveEvent[TextTurnPayload]], Awaitable[ReadingReply]]
@@ -247,6 +253,7 @@ class CognitiveController:
         held_title_finder: HeldTitleFinder | None = None,
         held_title_hint: HeldTitleHint | None = None,
         uncued_documents: bool = False,
+        reserved_title: ReservedTitle | None = None,
         text_reader: TextReader | None = None,
         reading_keeper: ReadingKeeper | None = None,
         paper_answerer: PaperAnswerer | None = None,
@@ -304,6 +311,8 @@ class CognitiveController:
             uncued_documents: Whether a question that every branch left as ordinary conversation
                 is asked of the ``document_answerer`` last, with no cue (Plan 0096, ADR 0044). It
                 does nothing without that answerer; off, no such question is asked.
+            reserved_title: Tells that such a question names a ``sensitive`` title, so the fixed
+                phrase answers and nothing is searched; when absent none is compared.
             text_reader: Reads aloud the text in the turn's frame for «lee esto» (Plan 0088
                 D-17); injected only with the documents, vision and face-authentication switches
                 on. When absent the reading phrases are ordinary conversation.
@@ -335,6 +344,7 @@ class CognitiveController:
         self._held_title_finder = held_title_finder
         self._held_title_hint = held_title_hint
         self._uncued_documents = uncued_documents
+        self._reserved_title = reserved_title
         self._text_reader = text_reader
         self._reading_keeper = reading_keeper
         self._paper_answerer = paper_answerer
@@ -533,22 +543,26 @@ class CognitiveController:
         """Answer an ordinary question from a document, last of all, or converse (``None``).
 
         ADR 0044 decisions 1 and 2: only with the switch on, only a question, only the identified
-        speaker. Nobody asked for a document, so finding none is never said.
+        speaker. Nobody asked for a document, so finding none is never said. A ``sensitive`` title
+        said with no cue is told by a phrase that names none (decision 3).
         """
         if not self._uncued_documents or self._document_answerer is None:
             return None
         if event.event_id not in self._uncued:
-            self._uncued[event.event_id] = None
-            if (cue := uncued_cue(event.payload.message)) is None:
-                return None
-            actor = await self._observed_person_resolver(event)
-            if actor.status is ActivePersonStatus.IDENTIFIED:
-                reply = await self._document_answerer(actor, cue, event)
-                if reply.text is not None:
-                    self._uncued[event.event_id] = _document_answer_plan(
-                        reply.text, found=reply.found
-                    )
+            self._uncued[event.event_id] = await self._uncued_decision(event)
         return self._uncued[event.event_id]
+
+    async def _uncued_decision(self, event: CognitiveEvent[TextTurnPayload]) -> ResponsePlan | None:
+        cue = uncued_cue(event.payload.message)
+        if cue is None or self._document_answerer is None:
+            return None
+        actor = await self._observed_person_resolver(event)
+        if actor.status is not ActivePersonStatus.IDENTIFIED:
+            return None
+        if self._reserved_title is not None and await self._reserved_title(actor, event):
+            return _document_answer_plan(DOCUMENT_RESERVED, found=False)
+        reply = await self._document_answerer(actor, cue, event)
+        return None if reply.text is None else _document_answer_plan(reply.text, found=reply.found)
 
     async def _closed_decision(
         self, event: CognitiveEvent[TextTurnPayload], need: InformationNeed

@@ -12,7 +12,12 @@ from server.cognition.identity import ActivePersonContext, HouseholdRole
 from server.cognition.intent_resolution import resolve_information_need
 from server.cognition.models import KnowledgeStatus
 from server.cognition.recall_cues import CueStrength
-from server.cognition.response_plan import DocumentReply, InformationNeed, RecallReply
+from server.cognition.response_plan import (
+    DOCUMENT_RESERVED,
+    DocumentReply,
+    InformationNeed,
+    RecallReply,
+)
 
 from tests.unit.test_controller_recall import _actor, _event, _legacy
 
@@ -534,3 +539,27 @@ async def test_a_turn_another_branch_took_asks_no_uncued_document() -> None:
 
     await controller.decide(_event(_WEAK))  # a cued document that is not held converses as today
     assert [call.args[1].uncued for call in answerer.await_args_list] == [False]
+
+
+async def test_a_reserved_title_is_said_before_any_search_and_once() -> None:
+    answerer = _reply(text=_ANSWER, found=True)
+    reserved = AsyncMock(return_value=True)
+    controller = _uncued_controller(answerer, reserved_title=reserved)
+    event = _event(_UNCUED)
+
+    await controller.decide(event)
+    plan = await controller.handle(event)
+
+    assert (plan.need, plan.response) == (InformationNeed.DOCUMENT, DOCUMENT_RESERVED)
+    reserved.assert_awaited_once()
+    answerer.assert_not_awaited()
+
+
+async def test_a_stranger_has_no_reserved_title_compared() -> None:
+    reserved = AsyncMock(return_value=True)
+    controller = _uncued_controller(
+        _reply(text=None), _actor(None, HouseholdRole.UNKNOWN), reserved_title=reserved
+    )
+
+    assert await controller.decide(_event(_UNCUED)) is None
+    reserved.assert_not_awaited()

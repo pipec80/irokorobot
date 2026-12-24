@@ -202,6 +202,11 @@ PAPER_NOT_INTERPRETED: Final = (
 NO_MEMORY: Final = "No me acuerdo de eso."
 #: What a strong document cue hears when nothing qualified, and what any failure answers (D-14).
 NOT_IN_DOCUMENTS: Final = "No lo encuentro en tus documentos."
+#: What the owner alone hears for a ``sensitive`` title said with no cue (ADR 0044 decision 3): it
+#: names no title.
+DOCUMENT_RESERVED: Final = (
+    "Eso está en un documento reservado. Pregúntamelo diciendo «según mis documentos»."
+)
 #: The closed phrases of a faithful document answer (Plan 0092, ADR 0043 decision 5), in neutral
 #: tuteo. ``{title}`` is the document's title, ``{page}`` its page phrase.
 DOCUMENT_ACCORDING_TO: Final = "Según {title}{page}:"
