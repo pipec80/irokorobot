@@ -12,6 +12,8 @@ updates:
     # (Dependabot #237 and #247). Remove this ignore when a release has a win_amd64 wheel again.
     ignore:
       - dependency-name: "nvidia-cublas-cu12"
+      # Held at 3.10.0: 3.10.1 reads a blurred page worse and trusts it more (server/pyproject.toml).
+      - dependency-name: "rapidocr"
     # Bundle safe (minor/patch) Python version updates and security updates
     # separately. Major version bumps stay individual for deliberate review.
     groups:
