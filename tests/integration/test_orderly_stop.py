@@ -85,6 +85,12 @@ async def refused(url: str) -> None:
     raise AssertionError("the server still takes new connections")
 
 
+def shut_down_in_order(folder: Path) -> bool:
+    """Whether uvicorn ran the lifespan shutdown: a forced exit skips it."""
+    log = (folder / "logs" / "server.log").read_text(encoding="utf-8")
+    return "Waiting for application shutdown." in log
+
+
 async def test_a_stop_lets_the_turn_in_flight_finish(tmp_path: Path) -> None:
     async with FakeOllama(reply="Claro que sí.", delay_s=3.0) as ollama:
         server = await started(tmp_path, ollama)
@@ -104,8 +110,10 @@ async def test_a_new_turn_is_refused_once_the_stop_began(tmp_path: Path) -> None
         await ollama.first_request()
         stopping = asyncio.create_task(server.stop())
         await refused(server.url)
-        with pytest.raises(httpx.ConnectError):
-            await server.turn(owner_says("Cuéntame algo del faro canario."))
+        # A bare request: a second `turn()` would rewrite the senses the first one still reads.
+        async with httpx.AsyncClient(trust_env=False) as client:
+            with pytest.raises(httpx.ConnectError):
+                await client.post(f"{server.url}/transcribe", files={"audio": ("turn.wav", b"")})
         assert await stopping == 0
     assert (await in_flight).status_code == 200
     assert stored_turns(tmp_path) == 2  # only the turn that was in flight
@@ -123,19 +131,36 @@ async def test_a_stop_does_not_wait_for_an_idle_connection(tmp_path: Path) -> No
     assert took < 5.0
 
 
-async def test_a_second_stop_signal_leaves_a_sound_database(tmp_path: Path) -> None:
-    async with FakeOllama(reply="Claro que sí.", delay_s=3.0) as ollama:
+async def test_one_ctrl_c_lets_the_turn_in_flight_finish(tmp_path: Path) -> None:
+    async with FakeOllama(reply="Claro que sí.", delay_s=6.0) as ollama:
         server = await started(tmp_path, ollama)
         turn = asyncio.create_task(server.turn(owner_says("Cuéntame algo del mar canario.")))
         await ollama.first_request()
-        stopping = asyncio.create_task(server.stop())
+        await server.ctrl_c()  # what the operator presses
+        code = await server.wait()
+    assert (await turn).status_code == 200
+    assert code == 0
+    assert shut_down_in_order(tmp_path)
+    assert stored_turns(tmp_path) == 2
+    assert not (tmp_path / "omnibot.db-wal").exists()
+
+
+async def test_a_second_ctrl_c_forces_the_exit_and_leaves_a_sound_database(tmp_path: Path) -> None:
+    async with FakeOllama(reply="Claro que sí.", delay_s=10.0) as ollama:
+        server = await started(tmp_path, ollama)
+        turn = asyncio.create_task(server.turn(owner_says("Cuéntame algo del mar canario.")))
+        await ollama.first_request()
+        await server.ctrl_c()
         await refused(server.url)
-        server.interrupt()
-        code = await stopping
-        # A second Ctrl+C forces the exit: the turn may be lost, the database may not.
+        assert server.running  # the second press finds it still waiting for the answer
+        await server.ctrl_c()
+        code = await server.wait()
+        # Forced, but not sooner: uvicorn still awaits `Server.wait_closed`, which since Python
+        # 3.12.1 waits for the open connection. What it skips is the lifespan shutdown.
         with contextlib.suppress(httpx.HTTPError, RuntimeError):
             await turn
     assert code == 0
+    assert not shut_down_in_order(tmp_path)
     assert integrity(tmp_path) == "ok"
 
 

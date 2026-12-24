@@ -3,17 +3,13 @@
 Started by ``scripts/harness_process.py``, never by hand against real data. ``prepare`` sets up
 invented people with the real alta functions, ``serve`` is ``server.main.main`` (the start of
 ``just run-server``) and ``admin`` is ``iroko-admin``. Everything the server writes goes to the
-harness folder, and a database outside it is refused (exit 2).
+harness folder. Before ``server`` is imported, a folder or database that could be the
+household's is refused (exit 2), and so is ``prepare`` over a database that already exists.
 
-Replaced, and to be named in every report built on this:
-
-* the transcript (``stt.transcribe``), face detection and the voice embedding report what
-  ``senses.json`` says, and the synthesizer returns silence and keeps the text;
-* the loading of those four senses' models (their preloads and warm-ups) does nothing.
-
-Policy, audit, controller, writer, recall, background jobs, database and ``iroko-admin`` are the
-product's. Two cadences are compressed so a run can wait for the jobs: the job interval and the
-quiet period after a turn, both 1 s.
+What is replaced (``REPLACED_SENSES``) and what is changed (``SWITCHES_ON``,
+``COMPRESSED_CADENCES``, ``REDIRECTED_SETTINGS``) is listed in ``scripts/harness_protocol.py``,
+to be named in every report built on this. Policy, audit, controller, writer, recall,
+background jobs, database and ``iroko-admin`` are the product's.
 
 Audio contract of the synthesizer's answer: WAV · 16000 Hz · mono · int16.
 """
@@ -23,6 +19,7 @@ Audio contract of the synthesizer's answer: WAV · 16000 Hz · mono · int16.
 
 from __future__ import annotations
 
+import _thread
 import argparse
 import asyncio
 import base64
@@ -34,45 +31,35 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import sys
+import threading
+import time
 from typing import Final
 import wave
 
 import numpy as np
 import time_machine
 
-from scripts.harness_process import (
+from scripts.harness_protocol import (
+    COMPRESSED_CADENCES,
+    CTRL_C_FILE,
     DATABASE_NAME,
     REPO_ROOT,
     SAMPLE_RATE,
     SENSES_FILE,
     SPOKEN_FILE,
+    SWITCHES_ON,
+    UNUSED_ANSWERS_EXIT,
     HarnessPerson,
     Senses,
+    folder_refusal,
 )
 
 _REFUSED: Final = 2
 _FACE_DIM: Final = 512
 _UNKNOWN_VOICE: Final = "an unknown voice"  # no actor id holds a space
 _SILENCE_SAMPLES: Final = SAMPLE_RATE // 10
-#: The memory of a delivered robot (Plan 0097 Task 16), with face and voice.
-_SWITCHES: Final = (
-    "MEMORY_ENABLED",
-    "MEMORY_CANDIDATES_ENABLED",
-    "PROFILE_CARD_ENABLED",
-    "CONVERSATION_RECORD_ENABLED",
-    "CONVERSATION_EPISODES_ENABLED",
-    "RECALL_ENABLED",
-    "OCCURRED_TIME_ENABLED",
-    "PENDING_TOPICS_ENABLED",
-    "SENSITIVE_READ_ENABLED",
-    "ALTA_READ_ENABLED",
-    "DOCUMENTS_ENABLED",
-    "DOCUMENT_QUEUE_ENABLED",
-    "FACE_AUTHENTICATION_ENABLED",
-    "SPEAKER_AUTHENTICATION_ENABLED",
-)
-_CADENCE: Final = {"CONVERSATION_JOB_INTERVAL_S": "1", "DOCUMENT_QUEUE_QUIET_S": "1"}
 
 
 def _arguments(argv: list[str]) -> argparse.Namespace:
@@ -84,12 +71,13 @@ def _arguments(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--port", required=True)
     parser.add_argument("--database", default=DATABASE_NAME, help="resolved against the folder")
     parser.add_argument("--now", type=datetime.fromisoformat)
+    parser.add_argument("--product-cadences", action="store_true")
     return parser.parse_args(argv)
 
 
 def _configure(args: argparse.Namespace, folder: Path) -> None:
     """Point every setting that names a place inside *folder*, before ``server`` is imported."""
-    os.environ.update(
+    os.environ.update(  # the keys are REDIRECTED_SETTINGS
         {
             "BRAIN_DB_PATH": str(folder / args.database),
             "DOCUMENTS_DIR": str(folder / "documents"),
@@ -98,12 +86,43 @@ def _configure(args: argparse.Namespace, folder: Path) -> None:
             "OLLAMA_URL": args.ollama_url,
             "SERVER_HOST": "127.0.0.1",
             "SERVER_PORT": args.port,
-            **dict.fromkeys(_SWITCHES, "true"),
-            **_CADENCE,
         }
     )
-    # `Settings` reads `.env` from the working directory: here there is none.
+    os.environ.update(dict.fromkeys(SWITCHES_ON, "true"))
+    if not args.product_cadences:
+        os.environ.update({c.setting: str(c.used) for c in COMPRESSED_CADENCES})
+    # `Settings` reads `.env` from the working directory: the harness folder holds none.
     os.chdir(folder)
+
+
+def _refusal(args: argparse.Namespace, folder: Path) -> str | None:
+    """Why this run may not go on; asked before anything of ``server`` is imported."""
+    database = folder / args.database
+    if reason := folder_refusal(folder, database):
+        return reason
+    if args.mode == "prepare" and database.exists():
+        return "prepare makes a new database, and there is one already"
+    return None
+
+
+def _listen_for_ctrl_c(folder: Path) -> None:
+    """Raise SIGINT in the main thread whenever the parent asks (Windows, see ``ctrl_c``)."""
+    request = folder / CTRL_C_FILE
+    request.unlink(missing_ok=True)
+
+    def watch() -> None:
+        while True:
+            # Removed first, so one request is one signal. Windows refuses while the
+            # parent's `touch()` still holds the file: the next poll takes it.
+            try:
+                request.unlink()
+            except (FileNotFoundError, PermissionError):
+                pass
+            else:
+                _thread.interrupt_main(signal.SIGINT)  # what the console's Ctrl+C does
+            time.sleep(0.05)
+
+    threading.Thread(target=watch, name="harness-ctrl-c", daemon=True).start()
 
 
 def _vector(actor: str, size: int) -> np.ndarray:
@@ -230,22 +249,33 @@ async def _enrol(person: HarnessPerson, entity_id: int) -> None:
         await enroll_voiceprint(entity_id, voice, person.name, model_id())
 
 
-def _admin(argv: list[str], answers: list[str]) -> None:
-    """Run ``iroko-admin`` with *answers* in place of the keyboard; exits with its code."""
+def _admin(argv: list[str], answers: list[str]) -> int:
+    """Run ``iroko-admin`` with *answers* in place of the keyboard.
+
+    Returns:
+        Its exit code, or ``UNUSED_ANSWERS_EXIT`` when it did not ask for every answer.
+    """
     from server import admin_cli
 
-    remaining = iter(answers)
+    remaining = list(answers)
 
     def answer(_prompt: str = "") -> str:
-        try:
-            return next(remaining)
-        except StopIteration:
-            raise EOFError("the harness has no answer left") from None
+        if not remaining:
+            raise EOFError("the harness has no answer left")
+        return remaining.pop(0)
 
     builtins.input = answer  # type: ignore[assignment]  # the answers are the keyboard
     getpass.getpass = answer  # type: ignore[assignment]  # and the PIN's hidden one
     sys.argv = ["iroko-admin", *argv]
-    admin_cli.main()
+    code = 0
+    try:
+        admin_cli.main()
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+    if remaining:
+        sys.stderr.write(f"harness: iroko-admin exited {code}, {len(remaining)} answers unused\n")
+        return UNUSED_ANSWERS_EXIT
+    return code
 
 
 def main(argv: list[str]) -> int:
@@ -255,19 +285,23 @@ def main(argv: list[str]) -> int:
         argv: The child's arguments; what follows ``--`` belongs to ``iroko-admin``.
 
     Returns:
-        The exit code; ``2`` for a database outside the folder.
+        The exit code; ``2`` when the run is refused.
     """
     split = argv.index("--") if "--" in argv else len(argv)
     args = _arguments(argv[:split])
     folder = args.folder.resolve()
+    if reason := _refusal(args, folder):
+        sys.stderr.write(f"harness: refused, {reason}\n")
+        return _REFUSED
     _configure(args, folder)
     if args.now is not None:
         time_machine.travel(args.now, tick=True).start()
 
     from server.settings import settings
 
-    if not settings.brain_db_path.resolve().is_relative_to(folder):
-        sys.stderr.write("harness: refused, the database is outside the harness folder\n")
+    # Once more over what the server will really open.
+    if reason := folder_refusal(folder, settings.brain_db_path):
+        sys.stderr.write(f"harness: refused, {reason}\n")
         return _REFUSED
     match args.mode:
         case "prepare":
@@ -276,11 +310,13 @@ def main(argv: list[str]) -> int:
             asyncio.run(_prepare(people, payload["pin"]))
         case "serve":
             _replace_senses(folder)
+            if sys.platform == "win32":
+                _listen_for_ctrl_c(folder)
             from server import main as server_main
 
             server_main.main()
         case "admin":
-            _admin(argv[split + 1 :], json.load(sys.stdin)["answers"])
+            return _admin(argv[split + 1 :], json.load(sys.stdin)["answers"])
     return 0
 
 

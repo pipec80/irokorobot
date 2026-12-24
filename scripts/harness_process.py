@@ -2,9 +2,8 @@
 
 The parent side: it prepares the people, starts and stops the child, posts turns as the robot
 does and reads the database beside it. The child (``scripts/harness_server.py``) is the product's
-own start with only the senses replaced. What the senses report for a turn travels to it in
-``senses.json`` and what the synthesizer received comes back in ``spoken.jsonl``, both in the
-harness folder. Turns are sequential: one ``senses.json`` at a time.
+own start with only the senses replaced; ``scripts/harness_protocol.py`` lists everything it
+changes. Turns are sequential: one ``senses.json`` at a time.
 
 Audio contract of the WAV posted: WAV · 16000 Hz · mono · int16.
 """
@@ -15,12 +14,12 @@ from array import array
 import asyncio
 import contextlib
 from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
 from http import HTTPStatus
 import io
 import json
 import math
 import os
-from pathlib import Path
 import signal
 import socket
 import sqlite3
@@ -28,22 +27,43 @@ import struct
 import subprocess
 import sys
 import time
-from typing import IO, TYPE_CHECKING, Final, Literal
+from typing import IO, TYPE_CHECKING, Final
 from uuid import uuid4
 import wave
 import zlib
 
 import httpx
 
+from scripts.harness_protocol import (
+    COMPRESSED_CADENCES,
+    CTRL_C_FILE,
+    DATABASE_NAME,
+    REPO_ROOT,
+    SAMPLE_RATE,
+    SENSES_FILE,
+    SPOKEN_FILE,
+    UNUSED_ANSWERS_EXIT,
+    HarnessPerson,
+    Senses,
+    folder_refusal,
+)
+
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
-    from datetime import datetime
+    from pathlib import Path
 
-REPO_ROOT: Final = Path(__file__).resolve().parents[1]
-SENSES_FILE: Final = "senses.json"
-SPOKEN_FILE: Final = "spoken.jsonl"
-DATABASE_NAME: Final = "omnibot.db"
-SAMPLE_RATE: Final = 16_000
+__all__ = [
+    "REPO_ROOT",
+    "HarnessPerson",
+    "HarnessServer",
+    "RequestLog",
+    "Senses",
+    "TurnResult",
+    "child_environment",
+    "read_reply",
+    "spawn_child",
+]
+
 #: The real server's port: the harness never takes it.
 _REAL_PORT: Final = 8000
 #: The child's console: both streams, in a file, so a full pipe never blocks it.
@@ -74,10 +94,11 @@ _READY_TIMEOUT_S: Final = 60.0
 #: Longer than the server's own graceful shutdown (30 s), so a kill here means it hung.
 _STOP_TIMEOUT_S: Final = 60.0
 _COMMAND_TIMEOUT_S: Final = 120.0
+_CTRL_C_TIMEOUT_S: Final = 10.0
 _TURN_TIMEOUT_S: Final = 180.0
 _POLL_S: Final = 0.05
-#: Longer than the job interval the child runs with (1 s): a tick has had its turn.
-_SETTLED_FOR_S: Final = 1.5
+#: Past the job interval: a tick has had its turn.
+_TICK_MARGIN_S: Final = 0.5
 _LOG_TAIL_LINES: Final = 40
 _WAITING: Final = (
     (
@@ -93,15 +114,6 @@ _WAITING: Final = (
 
 
 @dataclass(frozen=True)
-class Senses:
-    """What the replaced senses report for the next turn."""
-
-    text: str
-    faces: tuple[str, ...]  # actor ids in view; () is nobody
-    voice: str | None  # the actor speaking; None is an unknown voice
-
-
-@dataclass(frozen=True)
 class TurnResult:
     """One turn as the robot saw and heard it."""
 
@@ -109,15 +121,7 @@ class TurnResult:
     response: str
     spoken: tuple[str, ...]  # every text the synthesizer received: the audible output
     latency_ms: float
-
-
-@dataclass(frozen=True)
-class HarnessPerson:
-    """One invented person, set up by the real alta functions."""
-
-    actor_id: str
-    name: str
-    role: Literal["owner", "guest"]
+    completed: bool = True  # False: a stream that did not end in ``done``
 
 
 def _tone() -> bytes:
@@ -158,7 +162,8 @@ _TONE: Final = _tone()
 _FRAME: Final = _frame()
 
 
-def _child_environment() -> dict[str, str]:
+def child_environment() -> dict[str, str]:
+    """What the child inherits: the system's variables and nothing of the developer's."""
     environment = {name: os.environ[name] for name in _SYSTEM_VARIABLES if name in os.environ}
     # `PYTHONPATH` for `scripts`; offline, so a model library never asks the internet.
     return environment | {"PYTHONPATH": str(REPO_ROOT), "PYTHONUTF8": "1", "HF_HUB_OFFLINE": "1"}
@@ -196,7 +201,7 @@ async def spawn_child(
         str(folder),
         *args,
         cwd=folder,
-        env=_child_environment(),
+        env=child_environment(),
         creationflags=flags,
         stdin=stdin,
         stdout=stdout,
@@ -221,44 +226,123 @@ def _waiting(database: Path) -> list[str]:
         return [f"{name} ({count})" for name, count in counts if count]
 
 
-def _reply(response: httpx.Response, *, stream: bool) -> tuple[int, str]:
-    """The status and the words of one answer; a stream that does not end in ``done`` is a 500."""
+def read_reply(response: httpx.Response, *, stream: bool) -> tuple[int, str, bool]:
+    """The status, the words and whether the answer was completed.
+
+    Args:
+        response: The whole answer to one turn.
+        stream: Whether it came from ``POST /transcribe/stream``.
+
+    Returns:
+        A stream that ends without ``done`` (an ``error`` event or a cut) keeps its real status,
+        with what was said so far and ``False``: a provider failure, not a wrong answer.
+    """
     if response.status_code != HTTPStatus.OK:
-        return response.status_code, ""
+        return response.status_code, "", False
     if not stream:
-        return 200, str(response.json()["llm_response"])
+        return response.status_code, str(response.json()["llm_response"]), True
     events = [json.loads(line) for line in response.text.splitlines() if line]
-    if not events or events[-1]["type"] != "done":
-        return 500, ""
-    return 200, " ".join(e["text"] for e in events if e["type"] == "audio" and e["text"])
+    words = " ".join(e["text"] for e in events if e["type"] == "audio" and e["text"])
+    return response.status_code, words, bool(events) and events[-1]["type"] == "done"
+
+
+class RequestLog:
+    """The child's JSON log, read once: which requests it has finished."""
+
+    def __init__(self, folder: Path) -> None:
+        """Read the ``*.log`` files of *folder* as they grow."""
+        self._folder = folder
+        # By file identity, not name: the midnight rotation renames the file.
+        self._offsets: dict[int, int] = {}
+        self._ended: set[str] = set()
+
+    def has_ended(self, request_id: str) -> bool:
+        """Whether the server wrote that this request ended, background work included."""
+        if request_id not in self._ended:
+            self._read_new_lines()
+        return request_id in self._ended
+
+    def _read_new_lines(self) -> None:
+        for path in self._folder.glob("*.log"):
+            with path.open("rb") as log:
+                identity = os.fstat(log.fileno()).st_ino
+                offset = self._offsets.get(identity, 0)
+                log.seek(offset)
+                data = log.read()
+            complete = data.rfind(b"\n") + 1  # a half-written line waits for the next read
+            self._offsets[identity] = offset + complete
+            for line in data[:complete].splitlines():
+                if b'"event": "http.request"' in line:
+                    self._ended.add(str(json.loads(line)["request_id"]))
 
 
 class HarnessServer:
     """One server over one folder: its database, documents, logs and port.
 
-    Attributes:
-        now: When the next child believes it is; ``None`` is the real time. It takes effect at
-            the next ``prepare``, ``start`` or ``admin``.
+    With a clock (``now``), each child starts where the clock of the first one has got to, plus
+    what :meth:`advance` added: it never goes back.
     """
 
-    def __init__(self, folder: Path, *, ollama_url: str, now: datetime | None = None) -> None:
-        """Choose the folder and a port.
+    def __init__(
+        self,
+        folder: Path,
+        *,
+        ollama_url: str,
+        now: datetime | None = None,
+        product_cadences: bool = False,
+    ) -> None:
+        """Choose the folder.
 
         Args:
             folder: An existing folder that belongs to this server alone.
             ollama_url: Where the child finds its language model.
-            now: The child's clock at its start (it ticks on from there).
+            now: The first child's clock at its start (it ticks on from there); ``None`` is the
+                real time.
+            product_cadences: Run the background work at the product's pace instead of
+                ``COMPRESSED_CADENCES``; ``settle`` then needs a longer timeout.
+
+        Raises:
+            ValueError: If the folder is one the harness may not touch.
         """
         self._folder = folder.resolve()
+        if reason := folder_refusal(self._folder, self._folder / DATABASE_NAME):
+            raise ValueError(f"harness folder refused: {reason}")
         self._ollama_url = ollama_url
-        self._port = _free_port()
+        self._product_cadences = product_cadences
+        self._clock = now
+        self._advanced = timedelta()
+        self._first_child_at: float | None = None
+        self._port: int | None = None
         self._child: asyncio.subprocess.Process | None = None
-        self.now = now
+        self._log = RequestLog(self._folder / "logs")
 
     @property
     def url(self) -> str:
-        """The base URL of the server."""
+        """The base URL of the server, from its latest start on."""
+        if self._port is None:
+            raise RuntimeError("the server has not started")
         return f"http://127.0.0.1:{self._port}"
+
+    @property
+    def running(self) -> bool:
+        """Whether the server's process is alive."""
+        return self._child is not None and self._child.returncode is None
+
+    def advance(self, by: timedelta) -> None:
+        """Move the clock forward, from the next ``prepare``, ``start`` or ``admin`` on.
+
+        Args:
+            by: Zero or more.
+
+        Raises:
+            ValueError: If *by* would take the clock back.
+            RuntimeError: If the server was built without ``now``.
+        """
+        if by < timedelta():
+            raise ValueError("the clock never goes back")
+        if self._clock is None:
+            raise RuntimeError("advance needs a clock: pass now=")
+        self._advanced += by
 
     async def prepare(self, people: Sequence[HarnessPerson], *, pin: str) -> None:
         """Set up the people, their consents and their enrolments in a new database.
@@ -284,9 +368,10 @@ class HarnessServer:
         """
         if self._child is not None:
             raise RuntimeError("the server is already running")
+        self._port = _free_port()
         with (self._folder / _CHILD_LOG).open("ab") as log:
             self._child = await spawn_child(
-                self._folder, "serve", *self._arguments(), stdout=log, stderr=log
+                self._folder, "serve", *self._arguments(self._port), stdout=log, stderr=log
             )
         try:
             await self._ready(self._child)
@@ -327,8 +412,9 @@ class HarnessServer:
             )
         latency_ms = (time.perf_counter() - started) * 1000
         await self._request_finished(request_id)
-        status, words = _reply(response, stream=stream)
-        return TurnResult(status, words, tuple(self._spoken()[heard_before:]), latency_ms)
+        status, words, completed = read_reply(response, stream=stream)
+        spoken = tuple(self._spoken()[heard_before:])
+        return TurnResult(status, words, spoken, latency_ms, completed)
 
     def interrupt(self) -> None:
         """Ask the server to stop, without waiting: CTRL_BREAK on Windows, SIGINT elsewhere."""
@@ -339,8 +425,32 @@ class HarnessServer:
         else:
             self._child.send_signal(signal.SIGINT)
 
-    async def stop(self) -> int:
-        """Ask the server to stop and wait for it.
+    async def ctrl_c(self) -> None:
+        """Press Ctrl+C once: a real SIGINT in the server's main thread. Does not wait for it.
+
+        Windows cannot send Ctrl+C to one process group, so there the child raises it itself
+        when ``CTRL_C_FILE`` appears. It removes the file to take the request and raises the
+        signal at once: this returns when the request is taken.
+
+        Raises:
+            RuntimeError: If the server is not running, or never took the request.
+        """
+        child = self._child
+        if child is None or child.returncode is not None:
+            raise RuntimeError("the server is not running")
+        if sys.platform != "win32":
+            child.send_signal(signal.SIGINT)
+            return
+        request = self._folder / CTRL_C_FILE
+        request.touch()
+        deadline = time.monotonic() + _CTRL_C_TIMEOUT_S
+        while request.exists():
+            if time.monotonic() >= deadline or child.returncode is not None:
+                raise RuntimeError(f"the server never took the Ctrl+C\n{self._log_tail()}")
+            await asyncio.sleep(_POLL_S)
+
+    async def wait(self) -> int:
+        """Wait for the server to end.
 
         Returns:
             Its exit code.
@@ -351,7 +461,6 @@ class HarnessServer:
         child = self._child
         if child is None:
             raise RuntimeError("the server is not running")
-        self.interrupt()
         try:
             code = await asyncio.wait_for(child.wait(), _STOP_TIMEOUT_S)
         except TimeoutError as exc:
@@ -359,6 +468,18 @@ class HarnessServer:
             raise RuntimeError(f"the server did not stop\n{self._log_tail()}") from exc
         self._child = None
         return code
+
+    async def stop(self) -> int:
+        """Ask the server to stop (see :meth:`interrupt`) and wait for it.
+
+        Returns:
+            Its exit code.
+
+        Raises:
+            RuntimeError: If it is not running, or had to be killed after 60 s.
+        """
+        self.interrupt()
+        return await self.wait()
 
     async def kill(self) -> None:
         """End the child at once, if there is one: the way out of a failure."""
@@ -379,6 +500,8 @@ class HarnessServer:
         Raises:
             TimeoutError: Naming what still waits, and how many.
         """
+        job = COMPRESSED_CADENCES[0]
+        interval = job.product if self._product_cadences else job.used
         deadline = time.monotonic() + timeout_s
         quiet_since: float | None = None
         while True:
@@ -390,7 +513,7 @@ class HarnessServer:
                     raise TimeoutError(f"still waiting after {timeout_s:g} s: {', '.join(waiting)}")
             else:
                 quiet_since = now if quiet_since is None else quiet_since
-                if now - quiet_since >= _SETTLED_FOR_S:
+                if now - quiet_since >= interval + _TICK_MARGIN_S:
                     return
             await asyncio.sleep(_POLL_S)
 
@@ -405,17 +528,36 @@ class HarnessServer:
             The exit code and the lines it printed.
 
         Raises:
-            RuntimeError: If the server is running.
+            RuntimeError: If the server is running, or an answer was never asked for: the
+                script and the command no longer agree.
         """
         if self._child is not None:
             raise RuntimeError("iroko-admin runs with the server stopped")
-        return await self._command("admin", {"answers": list(answers)}, "--", *argv)
+        code, lines = await self._command("admin", {"answers": list(answers)}, "--", *argv)
+        if code == UNUSED_ANSWERS_EXIT:
+            raise RuntimeError(f"iroko-admin left answers unused\n{self._log_tail()}")
+        return code, lines
 
-    def _arguments(self) -> list[str]:
-        arguments = ["--ollama-url", self._ollama_url, "--port", str(self._port)]
-        if self.now is not None:
-            arguments += ["--now", self.now.isoformat()]
+    def _arguments(self, port: int) -> list[str]:
+        arguments = ["--ollama-url", self._ollama_url, "--port", str(port)]
+        if self._product_cadences:
+            arguments.append("--product-cadences")
+        if instant := self._instant():
+            arguments += ["--now", instant.isoformat()]
         return arguments
+
+    def _instant(self) -> datetime | None:
+        """The clock a child starting now is given.
+
+        A child starts it after this was read, so it is never ahead: the next one, given what has
+        passed since, never starts before any instant an earlier child saw.
+        """
+        if self._clock is None:
+            return None
+        if self._first_child_at is None:
+            self._first_child_at = time.monotonic()
+        passed = timedelta(seconds=time.monotonic() - self._first_child_at)
+        return self._clock + passed + self._advanced
 
     async def _command(
         self, mode: str, payload: Mapping[str, object], *args: str
@@ -425,7 +567,7 @@ class HarnessServer:
             child = await spawn_child(
                 self._folder,
                 mode,
-                *self._arguments(),
+                *self._arguments(_free_port()),  # nothing listens there
                 *args,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -460,19 +602,12 @@ class HarnessServer:
         deadline = time.monotonic() + _TURN_TIMEOUT_S
         while time.monotonic() < deadline:
             alive = self._child is not None and self._child.returncode is None
-            if self._logged_end(request_id):
+            if self._log.has_ended(request_id):
                 return
             if not alive:
                 break
             await asyncio.sleep(_POLL_S)
         raise RuntimeError(f"the server never finished the request\n{self._log_tail()}")
-
-    def _logged_end(self, request_id: str) -> bool:
-        for path in (self._folder / "logs").glob("*.log"):
-            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-                if request_id in line and '"event": "http.request"' in line:
-                    return True
-        return False
 
     def _spoken(self) -> list[str]:
         path = self._folder / SPOKEN_FILE
