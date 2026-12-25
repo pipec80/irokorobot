@@ -75,37 +75,32 @@ def _candidate_checkpoint_not_owed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(candidates, "_checkpoint_pending", False)
 
 
-@pytest.fixture(autouse=True)
-def _memory_candidates_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Start every test with the candidate kill-switch off (ADR 0021).
-
-    A developer's `.env` may switch candidates on; without this pin a test that never asked for
-    them would schedule proposals. A test that wants them sets the flag itself.
-    """
-    monkeypatch.setattr(settings, "memory_candidates_enabled", False)
-
-
-@pytest.fixture(autouse=True)
-def _profile_card_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Start every test with the profile card off (ADR 0026), like the candidate switch.
-
-    A developer's `.env` may switch the card on; without this pin a test that never asked for it
-    would read the card. A test that wants it sets the flag itself.
-    """
-    monkeypatch.setattr(settings, "profile_card_enabled", False)
+_MEMORY_SWITCHES = (
+    "memory_candidates_enabled",
+    "profile_card_enabled",
+    "conversation_record_enabled",
+    "conversation_episodes_enabled",
+    "recall_enabled",
+    "occurred_time_enabled",
+    "pending_topics_enabled",
+    "sensitive_read_enabled",
+    "alta_read_enabled",
+    "documents_enabled",
+    "document_queue_enabled",
+)
 
 
 @pytest.fixture(autouse=True)
-def _conversation_record_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Start every test with the conversation record and the diary off (ADR 0027).
+def _memory_switches_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start every test with the memory switches off, whatever the defaults and `.env` say.
 
-    A developer's `.env` may switch them on; without this pin a test that never asked for them
-    would schedule captures. A test that wants them sets the flags itself.
+    Without this pin a test that never asked for them would schedule captures and proposals, or
+    start the document queue over the real data folder. A test that wants one sets it itself. The
+    environment is pinned too, for a `Settings` the test builds.
     """
-    monkeypatch.setattr(settings, "conversation_record_enabled", False)
-    monkeypatch.setattr(settings, "conversation_episodes_enabled", False)
-    # Recall (ADR 0028) rides on the record: off with it, for the same reason.
-    monkeypatch.setattr(settings, "recall_enabled", False)
+    for name in _MEMORY_SWITCHES:
+        monkeypatch.setattr(settings, name, False)
+        monkeypatch.setenv(name.upper(), "false")
 
 
 _BACKUP_SETTINGS = (

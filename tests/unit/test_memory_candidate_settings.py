@@ -10,7 +10,7 @@ from server.settings import Settings, settings
 pytestmark = pytest.mark.unit
 
 _DEFAULTS = {
-    "memory_candidates_enabled": False,
+    "memory_candidates_enabled": True,
     "memory_candidate_ttl_seconds": 86_400,
     "memory_candidate_max_live": 5,
     "memory_candidate_value_max_chars": 80,
