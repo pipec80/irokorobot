@@ -1446,14 +1446,16 @@ exports, and the password itself.
    second copy off the laptop (on paper, or in your password manager). Lose both and every backup is
    lost; keep it beside the backups and the seal protects nothing. Never paste it in a chat, an issue
    or a log.
-4. **The settings,** in `.env`, with full paths:
+4. **The settings,** in `.env`, with full paths and `/`, **never `\`** (a backslash makes the tool that
+   loads `.env` skip that line and every line after it):
 
    ```
-   BACKUP_REPOSITORY=R:\iroko-backup
-   BACKUP_PASSWORD_FILE=C:\iroko\backup-password.txt
+   BACKUP_REPOSITORY=R:/iroko-backup
+   BACKUP_PASSWORD_FILE=C:/iroko/backup-password.txt
    BACKUP_ENABLED=false
-   # RESTIC_EXECUTABLE=C:\full\path\restic.exe   (only when restic is not on the PATH)
    ```
+
+   Only when restic is not on the PATH, add `RESTIC_EXECUTABLE=C:/full/path/restic.exe`.
 
 5. **The first backup, by hand,** with the server stopped and the drive plugged in:
 
@@ -1462,7 +1464,8 @@ exports, and the password itself.
    ```
 
    It creates the repository and says so. If it says that again another day, the drive is not the one
-   you think.
+   you think. It ends by checking the whole repository; run it by hand now and then (once a month),
+   because the daily backup does not check the drive.
 6. `BACKUP_ENABLED=true`, and start the server.
 
 #### Every day
@@ -1477,6 +1480,9 @@ exports, and the password itself.
   `BACKUP_ENABLED=false` for that start.
 - `just db-health` ends with «Último respaldo: hace N días» or «Último respaldo: nunca».
 - **Before you take the drive out,** eject it from the taskbar. Not while a backup runs.
+- After saving, `just backup` checks the drive's repository: «Repositorio revisado.» «…no pasó la revisión:
+  usa otro disco.» means exactly that: back up to another drive the same day. «No se pudo terminar la
+  revisión…» leaves the backup saved; try again.
 - `just backup` works with the switch off too. The server must be stopped, and stays stopped until
   the command ends: a start in the middle is refused.
 
@@ -1499,10 +1505,12 @@ The first shows the date and the id of each backup, newest first. The second res
    archives, so the robot may say it again), corrected or revoked later, **and your PIN**.
 3. It asks for `SI`, in capitals. Anything else leaves everything as it was.
 4. At the end: start the server, enrol your face (`just onboard`) and your voice
-   (`just speaker-auth-demo --enroll`), look at what you had archived or revoked, and change the PIN again
+   (`just speaker-auth-demo --enroll`, **three times**: with fewer the voice is never verified), look at what you had archived or revoked, and change the PIN again
    if you had changed it. Documents that were approved and not stored yet wait for your approval again
-   (`just admin docs review`).
+   (`just admin docs pending` shows them).
 
+- **«La base restaurada tiene detalles por revisar»:** the restore is good; `just db-health` (server stopped)
+  counts what to look at. Only a damaged database file is refused.
 - **What was there before** is kept in `data/backups/before-restore-<date>/` (and in the documents folder
   when it is on another drive). It still holds what you had deleted and the old faces and voices, in the
   clear: delete it once you have checked that all is well.
@@ -1512,7 +1520,9 @@ The first shows the date and the id of each backup, newest first. The second res
   and then starts again. If it says that it cannot finish, your data is in `backups/before-restore-…`:
   delete and move nothing, and ask for help (if your documents live on another drive, connect it and
   try again first). Do not change `DOCUMENTS_DIR` or `BRAIN_DB_PATH` in between.
-- **With the laptop's disk lost,** restore before anything else: do not load documents, delete or commission
+- **With the laptop's disk lost,** the backup does not bring `.env` nor the password file: write the
+  settings of *Prepare it* again and copy the password from your second copy. Restore **the newest backup
+  first** (an older one first can make the newer one be refused), and before anything else: do not load documents, delete or commission
   on the new empty database first. There is no deletion register to compare with, so what you deleted after
   that backup comes back, and the command says so.
 - **«N archivos del respaldo no tenían registro…»:** files that were arriving while that backup was made.
@@ -1522,7 +1532,8 @@ The first shows the date and the id of each backup, newest first. The second res
 
 1. Stop it (one `Ctrl+C`, and wait).
 2. `just backup`
-3. `git pull`, then `uv sync --extra cuda` when `uv.lock` changed.
+3. `git pull`, then, when `uv.lock` changed, `uv sync --all-packages --all-groups --extra cuda` (whole:
+   without `--extra cuda` it removes the GPU package).
 4. `just run-server`, **before any other command**: the start saves the database again if it needs an
    update and then updates it. `just setup-personal`, `just commission` and the enrolment scripts
    also update the database, without that backup.
@@ -1531,7 +1542,8 @@ The first shows the date and the id of each backup, newest first. The second res
 
 Press `Ctrl+C` **once** and wait. The answer in flight is finished and recorded, for at most 30 seconds,
 and a backup in progress is waited for (seconds to minutes). A second press does not hurry it: it only
-loses the record of that last exchange. A scene description takes longer than 30 seconds, so stopping
+loses the record of that last exchange. With a failing drive the wait can reach one hour: close the window,
+and the next start removes the unfinished copy. A scene description takes longer than 30 seconds, so stopping
 in the middle of one loses that answer.
 
 #### The laptop's own disk
