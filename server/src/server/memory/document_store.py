@@ -24,7 +24,7 @@ from server.memory.document_originals_owed import settle_in
 from server.memory.embeddings import EMBEDDING_DIM
 from server.memory.export_model import StoredRows, fetch_count, fetch_stored_rows
 from server.memory.recall_store import count_rows
-from server.memory.retrieval import match_expression
+from server.memory.retrieval import match_expression, named_distances_sql
 from server.settings import settings
 from server.timestamps import day_text
 
@@ -593,11 +593,9 @@ async def section_distances_of(
     """
     if not ids:
         return {}
-    marks = ", ".join("?" for _ in ids)
     cursor = await db.get_conn().execute(
-        "SELECT rowid, vec_distance_cosine(embedding, ?) FROM document_sections_vec "  # noqa: S608
-        f"WHERE owner_entity_id = ? AND rowid IN ({marks})",
-        (sqlite_vec.serialize_float32(vector), owner_entity_id, *ids),
+        named_distances_sql("document_sections_vec", len(ids)),
+        (*ids, sqlite_vec.serialize_float32(vector), owner_entity_id),
     )
     rows = await cursor.fetchall()
     await cursor.close()

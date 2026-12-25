@@ -29,7 +29,7 @@ from server.memory.recall_sensitivity import (
     classify_turn_text,
     most_protective,
 )
-from server.memory.retrieval import match_expression
+from server.memory.retrieval import match_expression, named_distances_sql
 from server.settings import settings
 from server.timestamps import instant_text
 
@@ -707,11 +707,9 @@ async def distances_of(
     """
     if not ids:
         return {}
-    marks = ", ".join("?" for _ in ids)
     cursor = await db.get_conn().execute(
-        "SELECT rowid, vec_distance_cosine(embedding, ?) FROM recall_units_vec "  # noqa: S608
-        f"WHERE owner_entity_id = ? AND rowid IN ({marks})",
-        (sqlite_vec.serialize_float32(vector), owner_entity_id, *ids),
+        named_distances_sql("recall_units_vec", len(ids)),
+        (*ids, sqlite_vec.serialize_float32(vector), owner_entity_id),
     )
     rows = await cursor.fetchall()
     await cursor.close()
