@@ -20,7 +20,6 @@ from server.cognition.calendar_tools import (
     get_current_time,
     spoken_time,
 )
-from server.cognition.clock import household_now
 from server.cognition.document_cues import (
     DocumentCue,
     PaperAsk,
@@ -245,7 +244,7 @@ class CognitiveController:
         self,
         *,
         today: Callable[[], date],
-        now: Callable[[], datetime] = household_now,
+        now: Callable[[], datetime],
         legacy_turn: LegacyTextTurn,
         active_person_resolver: ActivePersonResolver = _unknown_active_person,
         observed_person_resolver: ActivePersonResolver = _unknown_active_person,
@@ -277,7 +276,8 @@ class CognitiveController:
 
         Args:
             today: Local date boundary owned by the adapter composition root.
-            now: The household's clock, read once when the time is asked.
+            now: The household's clock, owned by the composition root like ``today``; read once
+                when the time is asked.
             legacy_turn: Existing generic text-turn service for safe fallback.
             active_person_resolver: Trusted internal active-person boundary that may
                 spend a one-use grant; awaited only by the branch that reads data.

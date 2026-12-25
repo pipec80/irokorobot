@@ -8,15 +8,16 @@ the check deterministic: at any moment at least one of them is on another date t
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
 from server.characters import current_date_es
-from server.cognition import clock
-from server.memory import household_time
 from server.memory.household_time import household_today
 from server.routers import chat, transcribe, vision
 from server.settings import settings
+
+import server
 
 pytestmark = pytest.mark.unit
 
@@ -41,4 +42,11 @@ def test_the_prompt_says_the_household_day(monkeypatch: pytest.MonkeyPatch, zone
 
 
 def test_the_zone_is_built_in_one_place() -> None:
-    assert household_time.household_zone is clock.household_zone
+    root = Path(server.__file__).parent
+    builders = [
+        path.relative_to(root).as_posix()
+        for path in root.rglob("*.py")
+        if "ZoneInfo(settings.household_timezone)" in path.read_text(encoding="utf-8")
+    ]
+
+    assert builders == ["memory/household_time.py"]

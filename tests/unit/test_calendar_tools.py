@@ -3,7 +3,6 @@
 from datetime import UTC, date, datetime
 
 import pytest
-from server.cognition import clock
 from server.cognition.calendar_tools import (
     calculate_age,
     get_current_date,
@@ -12,6 +11,7 @@ from server.cognition.calendar_tools import (
 )
 from server.cognition.models import KnowledgeStatus
 from server.cognition.spoken_dates import spoken_date
+from server.memory import household_time
 from server.settings import settings
 
 
@@ -101,7 +101,9 @@ def test_the_time_is_the_households(
     monkeypatch: pytest.MonkeyPatch, zone: str, spoken: str
 ) -> None:
     """One instant, two households: neither a fixed zone nor the machine's can pass both."""
-    monkeypatch.setattr(clock, "utc_now", lambda: datetime(2026, 12, 24, 2, 30, tzinfo=UTC))
+    monkeypatch.setattr(
+        household_time, "utc_now", lambda: datetime(2026, 12, 24, 2, 30, tzinfo=UTC)
+    )
     monkeypatch.setattr(settings, "household_timezone", zone)
 
-    assert spoken_time(clock.household_now()) == spoken
+    assert spoken_time(household_time.household_now()) == spoken

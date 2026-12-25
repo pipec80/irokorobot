@@ -65,6 +65,11 @@ def test_an_usted_when_question_is_recall_only_with_the_flag() -> None:
     assert on.rule_id == "recall.strong.v1"
 
 
+def _now() -> datetime:
+    """A fixed household clock: the controller requires one, only a time question reads it."""
+    return datetime(2026, 11, 12, 12, tzinfo=UTC)
+
+
 def _event(message: str) -> CognitiveEvent[TextTurnPayload]:
     at = datetime(2026, 11, 12, 15, tzinfo=UTC)
     return CognitiveEvent(
@@ -102,6 +107,7 @@ def _controller(
     extra = {} if resolver is None else {"intent_resolver": resolver}
     return CognitiveController(
         today=lambda: date(2026, 11, 12),
+        now=_now,
         legacy_turn=AsyncMock(
             return_value=TextTurnResult("Respuesta normal.", "neutral", 1, False)
         ),

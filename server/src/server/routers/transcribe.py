@@ -19,7 +19,7 @@ import httpx
 from server import turn_log
 from server.audio_contract import validate_wav_contract
 from server.cognition.authorization import evaluate_authorization
-from server.cognition.clock import household_now, utc_now
+from server.cognition.clock import utc_now
 from server.cognition.controller import (
     ActivePersonResolver,
     CognitiveController,
@@ -103,7 +103,7 @@ from server.memory.document_secrets import flags_secret
 from server.memory.document_store import DocumentLevel, readable_titles
 from server.memory.entity_labels import read_household_names
 from server.memory.household_authorization import record_authorization_decision
-from server.memory.household_time import household_day, household_today
+from server.memory.household_time import household_day, household_now, household_today
 from server.memory.memory_change_dialogue import (
     answer_change,
     has_any_pending_change,

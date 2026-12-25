@@ -7,7 +7,6 @@ from fastapi import APIRouter
 
 from server import turn_log
 from server.cognition.authorization import evaluate_authorization
-from server.cognition.clock import household_now
 from server.cognition.controller import CognitiveController
 from server.cognition.generic_identity import identify_generic_speaker
 from server.cognition.household_tools import HouseholdKnowledgeTools
@@ -21,7 +20,7 @@ from server.cognition.response_plan import (
 from server.dependencies import IdentityTokenDep, OwnerUnlockServiceDep, ResourcesDep
 from server.memory.entity_labels import read_household_names
 from server.memory.household_authorization import record_authorization_decision
-from server.memory.household_time import household_today
+from server.memory.household_time import household_now, household_today
 from server.memory.policy_gated_v4_reader import PolicyGatedV4Reader
 from server.schemas_chat import ChatRequest, ChatResponse
 from server.settings import settings

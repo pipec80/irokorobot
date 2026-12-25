@@ -19,7 +19,7 @@ from server.cognition.response_plan import (
     RecallReply,
 )
 
-from tests.unit.test_controller_recall import _actor, _event, _legacy
+from tests.unit.test_controller_recall import _actor, _event, _legacy, _now
 
 pytestmark = pytest.mark.unit
 
@@ -46,6 +46,7 @@ def _controller(
 
     return CognitiveController(
         today=lambda: date(2026, 11, 4),
+        now=_now,
         legacy_turn=legacy or _legacy(),
         observed_person_resolver=observe,
         active_person_resolver=AsyncMock(return_value=actor),
@@ -431,6 +432,7 @@ async def test_no_title_in_the_words_spends_no_face_and_no_finder() -> None:
     legacy = _legacy()
     controller = CognitiveController(
         today=lambda: date(2026, 11, 4),
+        now=_now,
         legacy_turn=legacy,
         observed_person_resolver=observed,
         active_person_resolver=AsyncMock(return_value=_actor(7)),
@@ -479,6 +481,7 @@ async def test_a_weak_cue_over_every_document_yields_to_the_protected_rules(
 
     plan = await CognitiveController(
         today=lambda: date(2026, 11, 4),
+        now=_now,
         legacy_turn=legacy,
         observed_person_resolver=observe,
         document_answerer=answerer,
@@ -503,6 +506,7 @@ def _uncued_controller(
 
     return CognitiveController(
         today=lambda: date(2026, 11, 4),
+        now=_now,
         legacy_turn=wired.pop("legacy", None) or _legacy(),  # type: ignore[arg-type]  # a test double
         observed_person_resolver=observe,
         document_answerer=documents,

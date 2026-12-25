@@ -13,7 +13,6 @@ import httpx
 
 from server import turn_log, vision
 from server.cognition.authorization import evaluate_authorization
-from server.cognition.clock import household_now
 from server.cognition.controller import CognitiveController
 from server.cognition.household_tools import HouseholdKnowledgeTools
 from server.cognition.identity import ActivePersonContext, ActivePersonStatus, HouseholdRole
@@ -28,7 +27,7 @@ from server.cognition.response_plan import (
 )
 from server.exceptions import VisionError
 from server.memory.household_authorization import record_authorization_decision
-from server.memory.household_time import household_today
+from server.memory.household_time import household_now, household_today
 from server.memory.policy_gated_v4_reader import PolicyGatedV4Reader
 from server.pipeline import _run_tts
 from server.resources import ResourcesDep

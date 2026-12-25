@@ -27,6 +27,11 @@ pytestmark = pytest.mark.unit
 _REFUSAL = "Todavía no puedo confirmar quién eres para contarte lo que sé de ti."
 
 
+def _now() -> datetime:
+    """A fixed household clock: the controller requires one, only a time question reads it."""
+    return datetime(2026, 11, 4, 12, tzinfo=UTC)
+
+
 def _event(message: str) -> CognitiveEvent[TextTurnPayload]:
     at = datetime(2026, 11, 4, 15, tzinfo=UTC)
     return CognitiveEvent(
@@ -97,6 +102,7 @@ def _controller(
 
     return CognitiveController(
         today=lambda: date(2026, 11, 4),
+        now=_now,
         legacy_turn=legacy
         or AsyncMock(return_value=TextTurnResult("Respuesta normal.", "neutral", 1, False)),
         observed_person_resolver=observe,
@@ -414,6 +420,7 @@ def _telling(
 
     controller = CognitiveController(
         today=lambda: date(2026, 11, 4),
+        now=_now,
         legacy_turn=AsyncMock(),
         observed_person_resolver=observe,
         household_tools=tools,

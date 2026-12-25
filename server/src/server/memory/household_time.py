@@ -8,13 +8,20 @@ ask the same question without importing the recall search.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
 
-from server.cognition.clock import household_zone, utc_now
+from server.cognition.clock import utc_now
+from server.settings import settings
 
 if TYPE_CHECKING:
     from datetime import date, datetime
 
-__all__ = ["household_day", "household_today", "household_zone"]
+__all__ = ["household_day", "household_now", "household_today", "household_zone"]
+
+
+def household_zone() -> ZoneInfo:
+    """Return the household time zone of ``HOUSEHOLD_TIMEZONE`` (ADR 0028 decision 7)."""
+    return ZoneInfo(settings.household_timezone)
 
 
 def household_day(moment: datetime) -> date:
@@ -27,6 +34,15 @@ def household_day(moment: datetime) -> date:
         The calendar day in ``HOUSEHOLD_TIMEZONE``.
     """
     return moment.astimezone(household_zone()).date()
+
+
+def household_now() -> datetime:
+    """Return the current instant on the household's clock, whatever the machine's zone is.
+
+    Returns:
+        An aware datetime in ``HOUSEHOLD_TIMEZONE``.
+    """
+    return utc_now().astimezone(household_zone())
 
 
 def household_today() -> date:
