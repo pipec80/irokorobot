@@ -251,6 +251,16 @@ _CURRENT_DATE_PATTERNS = (
     "en que fecha estamos",
 )
 _CURRENT_DATE_STT_ALIASES = frozenset({"me dice la fecha actual"})
+# The whole sentence: «¿a qué hora es la reunión?», «¿qué hora es en Japón?» and «me preguntaron
+# qué hora es» are not the time now. One asks to be told the time, or to be given «la hora».
+_TELL_TIME = "dime|me dices|me (?:puedes|podrias) decir|(?:puedes|podrias) decirme|sabes"
+_GIVE_TIME = "dame|me das|me (?:puedes|podrias) dar|(?:puedes|podrias) darme|tienes"
+_CURRENT_TIME = re.compile(
+    r"(?:(?:iroko|oye|hola|y|ahora|a ver|por favor|buenos dias|buenas tardes|buenas noches) )*"
+    rf"(?:(?:(?:{_TELL_TIME}) )?(?:que hora es|que horas son)"
+    rf"|(?:{_TELL_TIME}|{_GIVE_TIME}) la hora|que hora tienes|tienes hora)"
+    r"(?: (?:iroko|por favor|porfa|ahora|ya|po|gracias|en este momento))*"
+)
 _AMBIGUOUS_DATE_ALIASES = frozenset({"que dia soy", "que via es hoy"})
 _BIOMETRIC_ENROLLMENT_PATTERNS = (
     "aprende mi cara",
@@ -587,6 +597,13 @@ def _current_date_rule(utterance: _Utterance) -> IntentResolution | None:
     return None
 
 
+def _current_time_rule(utterance: _Utterance) -> IntentResolution | None:
+    """Recognize a request for the time now, and nothing else in the sentence."""
+    if _CURRENT_TIME.fullmatch(utterance.normalized):
+        return _resolution(InformationNeed.CURRENT_TIME, IntentMatch.EXACT, "time.current.v1")
+    return None
+
+
 def _explicit_age_rule(utterance: _Utterance) -> IntentResolution | None:
     """Recognize one's own age, or an age with a strict date; a story about years is not one."""
     normalized = utterance.normalized
@@ -744,6 +761,7 @@ _RULES: tuple[Callable[[_Utterance], IntentResolution | None], ...] = (
     _ambiguous_date_alias_rule,
     _current_date_stt_alias_rule,
     _current_date_rule,
+    _current_time_rule,
     _explicit_age_rule,
     _relationship_rule,
     _scene_description_rule,

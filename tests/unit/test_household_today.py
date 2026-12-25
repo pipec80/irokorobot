@@ -12,6 +12,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from server.characters import current_date_es
+from server.cognition import clock
+from server.memory import household_time
 from server.memory.household_time import household_today
 from server.routers import chat, transcribe, vision
 from server.settings import settings
@@ -36,3 +38,7 @@ def test_the_prompt_says_the_household_day(monkeypatch: pytest.MonkeyPatch, zone
     expected = datetime.now(UTC).astimezone(ZoneInfo(zone)).date()
 
     assert current_date_es() == current_date_es(expected)
+
+
+def test_the_zone_is_built_in_one_place() -> None:
+    assert household_time.household_zone is clock.household_zone

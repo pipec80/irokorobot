@@ -19,7 +19,7 @@ import httpx
 from server import turn_log
 from server.audio_contract import validate_wav_contract
 from server.cognition.authorization import evaluate_authorization
-from server.cognition.clock import utc_now
+from server.cognition.clock import household_now, utc_now
 from server.cognition.controller import (
     ActivePersonResolver,
     CognitiveController,
@@ -401,6 +401,7 @@ def _voice_controller(
     if request_identity is None:
         return CognitiveController(
             today=_today,
+            now=household_now,
             legacy_turn=legacy_turn,
             policy_evaluator=evaluate_authorization,
             audit_writer=record_authorization_decision,
@@ -409,6 +410,7 @@ def _voice_controller(
         )
     return CognitiveController(
         today=_today,
+        now=household_now,
         legacy_turn=legacy_turn,
         active_person_resolver=_logged_voice_actor_resolver(request_identity),
         observed_person_resolver=_logged_voice_observer(request_identity),

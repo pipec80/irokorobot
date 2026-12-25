@@ -354,3 +354,67 @@ def test_a_photo_to_keep_as_a_document_is_a_scene_not_a_document() -> None:
         resolve_information_need(message, documents=True, reading=True).need
         is InformationNeed.SCENE_DESCRIPTION
     )
+
+
+_TIME_QUESTIONS = [
+    "¿Qué hora es?",
+    "Iroko, ¿qué hora es?",
+    "¿Qué horas son?",
+    "Dime la hora",
+    "¿Me dices la hora?",
+    "¿Tienes la hora?",
+    "¿Qué hora es, por favor?",
+    "Oye Iroko, ¿me puedes decir la hora?",
+    "¿Puedes decirme qué hora es?",
+    "Dime qué hora es, Iroko",
+    "¿Sabes qué hora es?",
+    "¿Y qué hora es ahora?",
+    "Me das la hora, porfa",
+    "¿Qué hora tienes?",
+    "¿Tienes hora?",
+    "¿Me podrías decir la hora?",
+    "¿Podrías decirme qué hora es?",
+    "¿Y ahora qué hora es?",
+    "Buenos días, ¿qué hora es?",
+    "¿Qué hora es? Gracias.",
+    "¿Qué hora es en este momento?",
+]
+_EVERY_FLAG = dict.fromkeys(
+    ("recall", "sensitive", "secrets", "alta", "occurred", "changes", "documents", "reading"), True
+)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("message", _TIME_QUESTIONS)
+@pytest.mark.parametrize("flags", [{}, _EVERY_FLAG], ids=["bare", "every_flag"])
+def test_the_time_is_asked_in_these_ways(message: str, flags: dict[str, bool]) -> None:
+    result = resolve_information_need(message, **flags)
+
+    assert result == IntentResolution(
+        need=InformationNeed.CURRENT_TIME, match=IntentMatch.EXACT, rule_id="time.current.v1"
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "message",
+    [
+        "¿A qué hora es la reunión?",
+        "¿A qué hora es?",
+        "¿Y a qué hora es?",
+        "¿Qué hora es en Japón?",
+        "Ayer me preguntaron qué hora es",
+        "Dime la hora del remedio",
+        "¿Tienes la hora del médico?",
+        "¿Qué hora es la mejor para llamar?",
+        "Me dice que la hora es esa",
+        "La hora",
+        "¿Tienes hora con el médico?",
+        "¿A qué hora tienes la reunión?",
+        "Ahora no me digas la hora",
+    ],
+)
+@pytest.mark.parametrize("flags", [{}, _EVERY_FLAG], ids=["bare", "every_flag"])
+def test_these_are_not_the_time_now(message: str, flags: dict[str, bool]) -> None:
+    """The rule matches the whole sentence."""
+    assert resolve_information_need(message, **flags).need is not InformationNeed.CURRENT_TIME

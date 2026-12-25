@@ -116,7 +116,7 @@ async def test_controller_answers_current_date_without_legacy_delegate() -> None
     plan = await controller.handle(_event("¿Qué fecha es hoy?"))
 
     assert plan.status is KnowledgeStatus.KNOWN
-    assert plan.response == "Hoy es 2026-08-12."
+    assert plan.response == "Hoy es miércoles 12 de agosto de 2026."
     assert plan.tool_results[0].value == "2026-08-12"
     legacy_turn.assert_not_awaited()
 
@@ -131,7 +131,7 @@ async def test_controller_decide_returns_date_plan_without_legacy_delegate() -> 
 
     assert isinstance(plan, ResponsePlan)
     assert plan.status is KnowledgeStatus.KNOWN
-    assert plan.response == "Hoy es 2026-08-12."
+    assert plan.response == "Hoy es miércoles 12 de agosto de 2026."
     legacy_turn.assert_not_awaited()
 
 
@@ -471,7 +471,7 @@ async def test_controller_consumes_the_injected_resolver_instead_of_classifying(
 
     resolver.assert_called_once_with("cualquier texto de prueba")
     assert plan.status is KnowledgeStatus.KNOWN
-    assert plan.response == "Hoy es 2026-08-12."
+    assert plan.response == "Hoy es miércoles 12 de agosto de 2026."
     legacy_turn.assert_not_awaited()
 
 
@@ -1301,3 +1301,62 @@ async def test_a_stored_common_word_gives_the_fixed_reply_to_an_identified_perso
 
     assert plan.need is InformationNeed.PROTECTED_HOUSEHOLD
     legacy_turn.assert_not_awaited()
+
+
+def _clock_controller(**collaborators: object) -> tuple[CognitiveController, Mock]:
+    """Build a controller whose clock reads 13:31 in the household, counting the reads."""
+    now = Mock(return_value=datetime.fromisoformat("2026-12-24T13:31:00-03:00"))
+    collaborators.setdefault("legacy_turn", AsyncMock())
+    controller = CognitiveController(
+        today=lambda: date(2026, 12, 24),
+        now=now,
+        **collaborators,  # type: ignore[arg-type]  # each test passes real collaborator names
+    )
+    return controller, now
+
+
+@pytest.mark.asyncio
+async def test_the_model_is_not_called_for_the_time() -> None:
+    legacy_turn = AsyncMock()
+    controller, now = _clock_controller(legacy_turn=legacy_turn)
+
+    plan = await controller.handle(_event("¿Qué hora es?"))
+
+    assert plan.need is InformationNeed.CURRENT_TIME
+    assert plan.status is KnowledgeStatus.KNOWN
+    assert plan.source is ResponseSource.DETERMINISTIC
+    assert plan.response == "Es la una y treinta y uno de la tarde."
+    assert plan.tool_results[0].value == "13:31"
+    now.assert_called_once_with()
+    legacy_turn.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_stranger_may_ask_the_time() -> None:
+    """The time is nobody's data: no face or voice is judged, nothing is audited or read."""
+    resolver, observer, audit, paper = AsyncMock(), AsyncMock(), AsyncMock(), AsyncMock()
+    paper.return_value = None
+    controller, _now = _clock_controller(
+        active_person_resolver=resolver,
+        observed_person_resolver=observer,
+        audit_writer=audit,
+        paper_answerer=paper,
+        secret_guard=True,
+    )
+
+    plan = await controller.decide(_event("Iroko, ¿qué hora es?"))
+
+    assert isinstance(plan, ResponsePlan)
+    assert plan.response == "Es la una y treinta y uno de la tarde."
+    for collaborator in (resolver, observer, audit, paper):
+        collaborator.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_date_is_spoken_in_words() -> None:
+    controller, _now = _clock_controller()
+
+    plan = await controller.handle(_event("¿Qué día es hoy?"))
+
+    assert plan.response == "Hoy es jueves 24 de diciembre de 2026."
+    assert plan.tool_results[0].value == "2026-12-24"

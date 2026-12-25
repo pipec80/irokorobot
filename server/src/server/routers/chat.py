@@ -7,6 +7,7 @@ from fastapi import APIRouter
 
 from server import turn_log
 from server.cognition.authorization import evaluate_authorization
+from server.cognition.clock import household_now
 from server.cognition.controller import CognitiveController
 from server.cognition.generic_identity import identify_generic_speaker
 from server.cognition.household_tools import HouseholdKnowledgeTools
@@ -110,6 +111,7 @@ async def chat(
 
     controller = CognitiveController(
         today=_today,
+        now=household_now,
         legacy_turn=legacy_turn,
         active_person_resolver=resolve_actor,
         observed_person_resolver=observe_actor,

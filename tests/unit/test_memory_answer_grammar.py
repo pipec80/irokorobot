@@ -446,11 +446,12 @@ _PREEMPTING_BODIES = [
     ("relationship.profile.v1", InformationNeed.RELATIONSHIP_OR_PROFILE, "la relacion"),
     ("scene.description.v1", InformationNeed.SCENE_DESCRIPTION, "lo que ves"),
 ]
-# The two supervised STT aliases match the whole message only, so a verb in front takes the
-# message out of their reach; they are exercised bare.
+# The two supervised STT aliases and the time rule match the whole message only, so a verb in
+# front takes the message out of their reach; they are exercised bare.
 _BARE_ALIASES = [
     ("date.ambiguous.stt.v1", InformationNeed.AMBIGUOUS_DATE_QUERY, "que dia soy"),
     ("date.current.stt.v1", InformationNeed.CURRENT_DATE, "me dice la fecha actual"),
+    ("time.current.v1", InformationNeed.CURRENT_TIME, "dime la hora"),
 ]
 
 

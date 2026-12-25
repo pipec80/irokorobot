@@ -13,6 +13,7 @@ import httpx
 
 from server import turn_log, vision
 from server.cognition.authorization import evaluate_authorization
+from server.cognition.clock import household_now
 from server.cognition.controller import CognitiveController
 from server.cognition.household_tools import HouseholdKnowledgeTools
 from server.cognition.identity import ActivePersonContext, ActivePersonStatus, HouseholdRole
@@ -122,6 +123,7 @@ def _vision_controller(client: httpx.AsyncClient) -> CognitiveController:
 
     return CognitiveController(
         today=_today,
+        now=household_now,
         legacy_turn=legacy_turn,
         active_person_resolver=_public_unknown_vision_actor,
         observed_person_resolver=_public_unknown_vision_actor,
