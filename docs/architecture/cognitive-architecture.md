@@ -225,6 +225,7 @@ Initial tools include:
 - `get_person_details(person_id, fields)`;
 - `calculate_age(birth_date, on_date)`;
 - `get_current_date()`;
+- `get_current_time()`;
 - `get_known_preferences(person_id)`;
 - `get_current_perception()`;
 - `remember_confirmed_fact(...)` only after policy and confirmation.

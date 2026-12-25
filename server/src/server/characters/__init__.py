@@ -17,6 +17,7 @@ from server.cognition.identity import (
     ActivePersonStatus,
     IdentityEvidenceSource,
 )
+from server.cognition.spoken_dates import spoken_date
 from server.memory.household_time import household_today
 from server.settings import ProfileCardPosition, settings
 
@@ -28,22 +29,6 @@ logger = logging.getLogger(__name__)
 # A character name is a file stem — restrict it to a safe alphabet so a
 # crafted name (e.g. "../../secret") can never escape the profiles dir.
 _SAFE_NAME = re.compile(r"^[a-z0-9_-]+$")
-
-_DAYS_ES = ("lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo")
-_MONTHS_ES = (
-    "enero",
-    "febrero",
-    "marzo",
-    "abril",
-    "mayo",
-    "junio",
-    "julio",
-    "agosto",
-    "septiembre",
-    "octubre",
-    "noviembre",
-    "diciembre",
-)
 
 # Observed live 2026-07-14: with no date in the prompt, the model announced
 # "tu cumpleaños es justo hoy" out of thin air. The LLM cannot know the
@@ -59,10 +44,7 @@ def current_date_es(today: date | None = None) -> str:
     Args:
         today: Date to format; defaults to the household's day (``HOUSEHOLD_TIMEZONE``).
     """
-    today = today or household_today()
-    return (
-        f"{_DAYS_ES[today.weekday()]} {today.day} de {_MONTHS_ES[today.month - 1]} de {today.year}"
-    )
+    return spoken_date(today or household_today())
 
 
 _REGISTRY: dict[str, CharacterProfile] = {

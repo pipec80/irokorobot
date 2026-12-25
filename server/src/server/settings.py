@@ -1,10 +1,10 @@
 """Application settings loaded from environment variables."""
 
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, PositiveInt, field_validator
+from pydantic import Field, PositiveInt, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 
@@ -26,6 +26,64 @@ def _known_time_zone(value: str) -> str:
     except (ZoneInfoNotFoundError, ValueError) as exc:
         raise ValueError("HOUSEHOLD_TIMEZONE is not a known time zone") from exc
     return value
+
+
+def _empty_is_unset(value: object) -> object:
+    """Read ``NAME=`` in `.env` as unset: as a path it would be the working folder."""
+    return None if value == "" else value
+
+
+def _resolved(path: Path) -> Path:
+    """The path with links and ``..`` resolved, or merely absolute on a drive that cannot be read."""
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return path.absolute()
+
+
+def _is_inside(path: Path, folder: Path) -> bool:
+    """Whether ``path`` is ``folder`` or lies below it, whatever way either of them is written."""
+    return _resolved(path).is_relative_to(_resolved(folder))
+
+
+def checked_backup_paths(
+    repository: Path | None, password_file: Path | None, database: Path, documents: Path
+) -> tuple[Path, Path]:
+    """Check where the backups and their password live (Plan 0097).
+
+    A drive that is not plugged in is not a mistake: nothing here needs the folders to exist.
+
+    Args:
+        repository: ``BACKUP_REPOSITORY``.
+        password_file: ``BACKUP_PASSWORD_FILE``.
+        database: ``BRAIN_DB_PATH``; its folder is the data folder that is backed up.
+        documents: ``DOCUMENTS_DIR``; its originals and queue are backed up too.
+
+    Returns:
+        The repository and the password file, absolute.
+
+    Raises:
+        ValueError: A path is unset or badly placed; the message names the setting, never a path.
+    """
+    if repository is None:
+        raise ValueError("BACKUP_REPOSITORY is not set")
+    if password_file is None:
+        raise ValueError("BACKUP_PASSWORD_FILE is not set")
+    # A relative path would mean another place when the server starts from another folder.
+    for name, path in (("BACKUP_REPOSITORY", repository), ("BACKUP_PASSWORD_FILE", password_file)):
+        if not path.is_absolute():
+            raise ValueError(f"{name} must be an absolute path")
+    if _is_inside(repository, database.parent):
+        raise ValueError("BACKUP_REPOSITORY must not be inside the data folder")
+    if _is_inside(database.parent, repository):
+        raise ValueError("BACKUP_REPOSITORY must not contain the data folder")
+    if _is_inside(repository, documents):
+        raise ValueError("BACKUP_REPOSITORY must not be inside DOCUMENTS_DIR")
+    if _is_inside(password_file, repository):
+        raise ValueError("BACKUP_PASSWORD_FILE must not be inside BACKUP_REPOSITORY")
+    if _is_inside(password_file, database.parent):
+        raise ValueError("BACKUP_PASSWORD_FILE must not be inside the data folder")
+    return repository, password_file
 
 
 type ProfileCardPosition = Literal["with_memory", "before_language"]
@@ -287,6 +345,15 @@ class Settings(BaseSettings):
     # Days `iroko-admin docs queue` keeps listing the closed reason of a refused or cancelled job.
     # Its own setting: it only decides what the owner sees, never what the worker does.
     document_queue_ended_days: PositiveInt = 14
+    # ---------------- Backups (Plan 0097) ----------------
+    # A restic repository on a disk apart, sealed by the password in a file of its own. The switch
+    # governs only the automatic work (daily and before a migration); a backup or a restore asked
+    # for by hand needs the two paths, not the switch. restic 0.17.1 or newer.
+    backup_enabled: bool = False
+    backup_repository: Path | None = None
+    backup_password_file: Path | None = None
+    restic_executable: str = "restic"
+
     robot_character: str = "iroko"
     # Re-read character markdown profiles from disk on every request when
     # they change (prompt-engineering aid). OFF by default: production loads
@@ -419,10 +486,31 @@ class Settings(BaseSettings):
     # until it finishes. Added after Plan 0053's independent review (M-3).
     speaker_embed_timeout_s: float = Field(default=30.0, gt=0.0)
 
-    model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
+    # `hide_input_in_errors`: a refused start prints no value of `.env` (paths, phrases).
+    model_config = {
+        "env_file": ".env",
+        "env_file_encoding": "utf-8",
+        "extra": "ignore",
+        "hide_input_in_errors": True,
+    }
 
     _coerce_uvicorn_workers = field_validator("uvicorn_workers", mode="before")(_coerce_to_int)
     _validate_household_timezone = field_validator("household_timezone")(_known_time_zone)
+    _unset_backup_paths = field_validator(
+        "backup_repository", "backup_password_file", mode="before"
+    )(_empty_is_unset)
+
+    @model_validator(mode="after")
+    def _backups_can_work_when_enabled(self) -> Self:
+        """Refuse to start with automatic backups that could never work."""
+        if self.backup_enabled:
+            checked_backup_paths(
+                self.backup_repository,
+                self.backup_password_file,
+                self.brain_db_path,
+                self.documents_dir,
+            )
+        return self
 
     @property
     def speaker_model_cache_dir(self) -> Path:

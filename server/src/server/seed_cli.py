@@ -60,6 +60,7 @@ from server.memory.seed_import import (
 from server.memory.seed_plan import OWNER_REF, OperationKind, SeedPlan, SeedRef, build_plan
 from server.memory.seed_run import AltaDocument, run_seed
 from server.personal_setup import check_db_available
+from server.restore_marker import RESTORE_PENDING, restore_half_way
 from server.settings import settings
 
 __all__ = ["main", "run_seed_command"]
@@ -367,6 +368,8 @@ async def run_seed_command(
     write_text(f"Base de datos: {database}")
     try:
         _check_request(path, apply=apply, commissioning=commissioning)
+        if restore_half_way():  # before the database is looked for: it may have been moved aside
+            raise _RefusedError(RESTORE_PENDING)
         if not database.is_file():
             raise _RefusedError("No existe la base de datos: créala con `just setup-personal`.")
         _warn_about_the_place(path, write_text)

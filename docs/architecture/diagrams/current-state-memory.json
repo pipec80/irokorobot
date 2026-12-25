@@ -262,7 +262,8 @@
         "One canonical writer for every channel; a secret is kept by reference, never its value; the alta loads it and iroko-admin amends it, audited",
         "Profile card: the name always, the tastes only on taste talk, the form through the language rule (Plans 0074, 0081)",
         "Recall, relatives, sensitive reads and the alta's contacts answer by template or found text only; recall knows when a told event happened, and a greeting asks about a plan once (Plans 0077 to 0084)",
-        "Correct a taste or set a person aside by voice (the face and «sí, autorizo»); delete for good only with the PIN, through a deletion register a restore re-applies; the diary outlives the raw record (Plan 0086)"
+        "Correct a taste or set a person aside by voice (the face and «sí, autorizo»); delete for good only with the PIN, through a deletion register a restore re-applies; the diary outlives the raw record (Plan 0086)",
+        "Sealed backup (restic, off by default) and restore: the copy holds no face or voice; the deletion register is applied again, ids never repeat"
       ]
     },
     {

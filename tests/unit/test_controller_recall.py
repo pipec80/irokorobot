@@ -30,6 +30,11 @@ _REFUSAL = "Todavía no puedo confirmar quién eres para contarte lo que sé de 
 _ANSWER = "Sí, ayer me contaste que fuiste al cerro con Zeta."
 
 
+def _now() -> datetime:
+    """A fixed household clock: the controller requires one, only a time question reads it."""
+    return datetime(2026, 11, 4, 12, tzinfo=UTC)
+
+
 def _event(message: str, event_id: int = 1) -> CognitiveEvent[TextTurnPayload]:
     at = datetime(2026, 11, 4, 15, tzinfo=UTC)
     return CognitiveEvent(
@@ -76,6 +81,7 @@ def _controller(
 
     return CognitiveController(
         today=lambda: date(2026, 11, 4),
+        now=_now,
         legacy_turn=legacy or _legacy(),
         observed_person_resolver=observe,
         active_person_resolver=spending or AsyncMock(return_value=actor),
@@ -184,7 +190,7 @@ async def test_the_classic_double_decide_searches_once_per_event() -> None:
 
 async def test_without_the_answerer_a_recall_phrase_resolves_as_before() -> None:
     legacy = _legacy()
-    controller = CognitiveController(today=lambda: date(2026, 11, 4), legacy_turn=legacy)
+    controller = CognitiveController(today=lambda: date(2026, 11, 4), now=_now, legacy_turn=legacy)
 
     plan = await controller.handle(_event("¿Qué te conté ayer?"))
 

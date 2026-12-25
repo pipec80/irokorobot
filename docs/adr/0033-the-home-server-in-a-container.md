@@ -149,6 +149,28 @@ The author's calls, for Pipec's review: the named local peer as the answer to th
 the per-device key for the LAN; administration as one-off containers; the read-only model mounts;
 the restore order (snapshot, register, integrity checks).
 
+## Implementation note (Plan 0097, Part A, 2026-12-24)
+
+The status stays `Proposed` until the plan closes. What was built for the backup and the restore, and where
+it goes further than the text above:
+
+- **The backup** is restic on a USB drive (Pipec, 2026-12-24): daily while nobody talks, before a migration,
+  and by hand. An absent drive never stops the server; it stops a start that has to migrate. Faces and
+  voices are removed from the copy before it is sealed.
+- **The live deletion register is never replaced by an older one**: a register that is not a continuation
+  of the backup's is refused. Only when there is none is the backup's used, and the owner is told that later
+  deletions return.
+- **Ids are never handed out twice.** After a restore every sequence starts above the previous database's
+  and the register's; otherwise a later restore would delete a memory nobody forgot.
+- **What the register does not carry goes back to that day:** archived and corrected facts, revoked roles
+  and consents, and the PIN. The owner is told before the confirmation and at the end; nothing is revoked
+  again automatically, because with a lost disk there is nothing to compare with.
+- **A cut restore** is described by one file beside the database, with no path in it; `db.open_db` refuses
+  while it exists.
+- **Only a damaged file stops a backup or a restore** (`integrity_check`). The other faults of
+  `just db-health`, a row that points at nothing included, are told and the restore goes on: refusing them
+  could leave a home with no usable backup. `just backup` also has restic read back all the saved data.
+
 ## Not decided here
 
 | Subject | Owner |

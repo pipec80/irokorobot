@@ -20,7 +20,7 @@ from server.cognition.response_plan import (
 from server.dependencies import IdentityTokenDep, OwnerUnlockServiceDep, ResourcesDep
 from server.memory.entity_labels import read_household_names
 from server.memory.household_authorization import record_authorization_decision
-from server.memory.household_time import household_today
+from server.memory.household_time import household_now, household_today
 from server.memory.policy_gated_v4_reader import PolicyGatedV4Reader
 from server.schemas_chat import ChatRequest, ChatResponse
 from server.settings import settings
@@ -110,6 +110,7 @@ async def chat(
 
     controller = CognitiveController(
         today=_today,
+        now=household_now,
         legacy_turn=legacy_turn,
         active_person_resolver=resolve_actor,
         observed_person_resolver=observe_actor,

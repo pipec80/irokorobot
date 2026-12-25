@@ -8,6 +8,10 @@ import textwrap
 
 import pytest
 
+# `process`: the probe imports every module in a child with a time limit; beside eight workers it
+# passed that limit (20 s alone, over 120 s there).
+pytestmark = [pytest.mark.integration, pytest.mark.process]
+
 _STANDALONE_PROBE = textwrap.dedent(
     """
     import importlib
@@ -74,13 +78,11 @@ def _run_probe(code: str, cwd: Path) -> str:
     return completed.stdout.strip()
 
 
-@pytest.mark.integration
 def test_every_server_module_imports_standalone(tmp_path: Path) -> None:
     """No server module may depend on another module having been imported first."""
     assert _run_probe(_STANDALONE_PROBE, tmp_path) == ""
 
 
-@pytest.mark.integration
 def test_cognitive_core_imports_no_storage_http_or_adapter_module(tmp_path: Path) -> None:
     """The controller and domain vocabulary load without SQLite, FastAPI or httpx."""
     assert _run_probe(_PURE_CORE_PROBE, tmp_path) == ""

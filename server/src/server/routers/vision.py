@@ -27,7 +27,7 @@ from server.cognition.response_plan import (
 )
 from server.exceptions import VisionError
 from server.memory.household_authorization import record_authorization_decision
-from server.memory.household_time import household_today
+from server.memory.household_time import household_now, household_today
 from server.memory.policy_gated_v4_reader import PolicyGatedV4Reader
 from server.pipeline import _run_tts
 from server.resources import ResourcesDep
@@ -122,6 +122,7 @@ def _vision_controller(client: httpx.AsyncClient) -> CognitiveController:
 
     return CognitiveController(
         today=_today,
+        now=household_now,
         legacy_turn=legacy_turn,
         active_person_resolver=_public_unknown_vision_actor,
         observed_person_resolver=_public_unknown_vision_actor,

@@ -43,6 +43,11 @@ _DENIAL = "Todavía no puedo confirmar quién eres para contarte lo que sé de t
 _UNAVAILABLE = "Ahora no puedo revisar lo que sé de ti. Inténtalo de nuevo en un rato."
 
 
+def _now() -> datetime:
+    """A fixed household clock: the controller requires one, only a time question reads it."""
+    return datetime(2026, 11, 5, 12, tzinfo=UTC)
+
+
 def _event(message: str, event_id: int = 1) -> CognitiveEvent[TextTurnPayload]:
     at = datetime(2026, 11, 5, 15, tzinfo=UTC)
     return CognitiveEvent(
@@ -90,6 +95,7 @@ def _controller(
 ) -> CognitiveController:
     return CognitiveController(
         today=lambda: date(2026, 11, 5),
+        now=_now,
         legacy_turn=legacy or _legacy(),
         observed_person_resolver=observed or AsyncMock(return_value=_actor()),
         active_person_resolver=spending or AsyncMock(return_value=_actor()),
@@ -307,11 +313,12 @@ def _resolver() -> Mock:
 async def test_the_resolver_gets_a_flag_only_when_it_is_set() -> None:
     bare = _resolver()
     await CognitiveController(
-        today=lambda: date(2026, 11, 5), legacy_turn=_legacy(), intent_resolver=bare
+        today=lambda: date(2026, 11, 5), now=_now, legacy_turn=_legacy(), intent_resolver=bare
     ).handle(_event("hola"))
     both = _resolver()
     await CognitiveController(
         today=lambda: date(2026, 11, 5),
+        now=_now,
         legacy_turn=_legacy(),
         intent_resolver=both,
         sensitive_reader=_reply(SensitiveOutcome.ANSWERED),
@@ -320,6 +327,7 @@ async def test_the_resolver_gets_a_flag_only_when_it_is_set() -> None:
     guard_only = _resolver()
     await CognitiveController(
         today=lambda: date(2026, 11, 5),
+        now=_now,
         legacy_turn=_legacy(),
         intent_resolver=guard_only,
         secret_guard=True,
@@ -372,6 +380,7 @@ async def test_the_controller_passes_the_alta_flag_only_when_set() -> None:
     off = _resolver()
     await CognitiveController(
         today=lambda: date(2026, 11, 5),
+        now=_now,
         legacy_turn=_legacy(),
         intent_resolver=off,
         sensitive_reader=_reply(SensitiveOutcome.ANSWERED),
@@ -379,6 +388,7 @@ async def test_the_controller_passes_the_alta_flag_only_when_set() -> None:
     on = _resolver()
     await CognitiveController(
         today=lambda: date(2026, 11, 5),
+        now=_now,
         legacy_turn=_legacy(),
         intent_resolver=on,
         sensitive_reader=_reply(SensitiveOutcome.ANSWERED),
@@ -387,6 +397,7 @@ async def test_the_controller_passes_the_alta_flag_only_when_set() -> None:
     without_reader = _resolver()
     await CognitiveController(
         today=lambda: date(2026, 11, 5),
+        now=_now,
         legacy_turn=_legacy(),
         intent_resolver=without_reader,
         alta_read=True,
@@ -403,6 +414,7 @@ async def test_an_alta_question_reaches_the_reader_only_with_the_flag() -> None:
     legacy = _legacy()
     plan = await CognitiveController(
         today=lambda: date(2026, 11, 5),
+        now=_now,
         legacy_turn=legacy,
         observed_person_resolver=AsyncMock(return_value=_actor()),
         active_person_resolver=AsyncMock(return_value=_actor()),
@@ -425,6 +437,7 @@ async def test_a_contact_answer_is_not_written_to_continuity() -> None:
     legacy = _legacy()
     plan = await CognitiveController(
         today=lambda: date(2026, 11, 5),
+        now=_now,
         legacy_turn=legacy,
         observed_person_resolver=AsyncMock(return_value=_actor()),
         active_person_resolver=AsyncMock(return_value=_actor()),

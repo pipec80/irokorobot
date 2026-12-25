@@ -103,7 +103,7 @@ from server.memory.document_secrets import flags_secret
 from server.memory.document_store import DocumentLevel, readable_titles
 from server.memory.entity_labels import read_household_names
 from server.memory.household_authorization import record_authorization_decision
-from server.memory.household_time import household_day, household_today
+from server.memory.household_time import household_day, household_now, household_today
 from server.memory.memory_change_dialogue import (
     answer_change,
     has_any_pending_change,
@@ -401,6 +401,7 @@ def _voice_controller(
     if request_identity is None:
         return CognitiveController(
             today=_today,
+            now=household_now,
             legacy_turn=legacy_turn,
             policy_evaluator=evaluate_authorization,
             audit_writer=record_authorization_decision,
@@ -409,6 +410,7 @@ def _voice_controller(
         )
     return CognitiveController(
         today=_today,
+        now=household_now,
         legacy_turn=legacy_turn,
         active_person_resolver=_logged_voice_actor_resolver(request_identity),
         observed_person_resolver=_logged_voice_observer(request_identity),

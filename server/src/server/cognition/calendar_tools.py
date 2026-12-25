@@ -1,10 +1,21 @@
-"""Pure deterministic calendar tools for the P0.3 controller."""
+"""Pure deterministic calendar tools for the P0.3 controller, and how the time is said."""
 
-from datetime import date
+from datetime import date, datetime
 
 from server.cognition.models import KnowledgeStatus
 from server.cognition.response_plan import ToolResult
+from server.spoken_units import number_words
 
+_HOURS_ON_A_CLOCK = 12
+# Each part of the day with its last hour, in order.
+_PARTS_OF_DAY = (
+    (0, "de la noche"),
+    (5, "de la madrugada"),
+    (11, "de la mañana"),
+    (12, "del mediodía"),
+    (19, "de la tarde"),
+    (23, "de la noche"),
+)
 _FEBRUARY = 2
 _LEAP_DAY = 29
 _COMMON_YEAR_LEAP_DAY_ANNIVERSARY = 28
@@ -24,6 +35,38 @@ def get_current_date(today: date) -> ToolResult:
         status=KnowledgeStatus.KNOWN,
         value=today.isoformat(),
     )
+
+
+def get_current_time(now: datetime) -> ToolResult:
+    """Return an injected current time without reading a system clock.
+
+    Args:
+        now: Household-local instant supplied by the controller's clock boundary.
+
+    Returns:
+        A known deterministic ISO ``HH:MM`` result.
+    """
+    return ToolResult(
+        tool_name="get_current_time",
+        status=KnowledgeStatus.KNOWN,
+        value=now.strftime("%H:%M"),
+    )
+
+
+def spoken_time(now: datetime) -> str:
+    """Return the answer to «¿qué hora es?», in words for the voice.
+
+    Args:
+        now: Household-local instant; only its hour and minute are said.
+
+    Returns:
+        A whole sentence, «Es la una y veintiuno de la madrugada.».
+    """
+    hour = now.hour % _HOURS_ON_A_CLOCK or _HOURS_ON_A_CLOCK
+    verb = "Es la" if hour == 1 else "Son las"
+    minutes = f"y {number_words(now.minute, bare=True)}" if now.minute else "en punto"
+    part = next(name for last_hour, name in _PARTS_OF_DAY if now.hour <= last_hour)
+    return f"{verb} {number_words(hour, feminine=True)} {minutes} {part}."
 
 
 def calculate_age(birth_date: str, on_date: date) -> ToolResult:

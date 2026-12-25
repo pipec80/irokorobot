@@ -10,7 +10,7 @@ date, generic) is a closed or legacy path that never touches the frame.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
 
@@ -149,6 +149,27 @@ def test_vision_respond_uses_two_fresh_internal_scopes_for_two_generic_turns(
 
 
 @pytest.mark.integration
+def test_vision_respond_tells_the_time_without_the_camera(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = AsyncMock()
+    monkeypatch.setattr(vision_module, "process_text_turn", process)
+    monkeypatch.setattr(
+        vision_module,
+        "household_now",
+        lambda: datetime.fromisoformat("2026-12-24T09:05:00-03:00"),
+    )
+
+    response = _post_respond(client, _FAKE_JPEG, "¿Qué hora es?")
+
+    assert response.status_code == 200
+    assert response.json()["llm_response"] == "Son las nueve y cinco de la mañana."
+    process.assert_not_awaited()
+    vision_module.perceive_scene.assert_not_awaited()  # type: ignore[attr-defined]  # AsyncMock
+
+
+@pytest.mark.integration
 def test_vision_respond_routes_current_date_without_legacy_generation(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -162,7 +183,7 @@ def test_vision_respond_routes_current_date_without_legacy_generation(
 
     assert response.status_code == 200
     body = response.json()
-    assert body["llm_response"] == "Hoy es 2026-08-14."
+    assert body["llm_response"] == "Hoy es viernes 14 de agosto de 2026."
     assert body["emotion"] == "neutral"
     process.assert_not_awaited()
     vision_module.perceive_scene.assert_not_awaited()  # type: ignore[attr-defined]  # AsyncMock
@@ -317,7 +338,7 @@ def test_vision_respond_disabled_still_answers_a_closed_plan(
     resp = _post_respond(client, _FAKE_JPEG, "¿Qué fecha es hoy?")
 
     assert resp.status_code == 200
-    assert resp.json()["llm_response"] == "Hoy es 2026-08-14."
+    assert resp.json()["llm_response"] == "Hoy es viernes 14 de agosto de 2026."
 
 
 @pytest.mark.integration

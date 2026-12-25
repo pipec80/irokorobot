@@ -40,6 +40,7 @@ class InformationNeed(StrEnum):
 
     GENERIC_CONVERSATION = "generic_conversation"
     CURRENT_DATE = "current_date"
+    CURRENT_TIME = "current_time"
     EXPLICIT_BIRTH_DATE_AGE = "explicit_birth_date_age"
     RELATIONSHIP_OR_PROFILE = "relationship_or_profile"
     PROTECTED_HOUSEHOLD = "protected_household"

@@ -292,17 +292,49 @@ def test_stream_answers_current_date_without_legacy_generation(
     assert events[0] == {"type": "text_heard", "value": "¿Qué fecha es hoy?"}
     assert events[1] == {"type": "emotion", "value": "neutral"}
     assert events[2]["type"] == "audio"
-    assert events[2]["text"] == "Hoy es 2026-08-12."
+    assert events[2]["text"] == "Hoy es miércoles 12 de agosto de 2026."
     assert [event["type"] for event in events] == ["text_heard", "emotion", "audio", "done"]
     timings = events[-1]
     assert all(
         _is_nonnegative_int(timings[field]) for field in ("stt_ms", "llm_ms", "tts_ms", "total_ms")
     )
     assert events[-1]["type"] == "done"
-    synthesize.assert_awaited_once_with("Hoy es 2026-08-12.")
+    synthesize.assert_awaited_once_with("Hoy es miércoles 12 de agosto de 2026.")
     prepare.assert_not_awaited()
     llm_stream.assert_not_called()
     record.assert_not_called()
+
+
+@pytest.mark.integration
+def test_stream_tells_the_time_from_the_clock(
+    client: TestClient,
+    silence_wav_bytes: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The streaming route answers the time with memory off and no model call."""
+    prepare = AsyncMock()
+    llm_stream = Mock()
+    synthesize = AsyncMock(return_value=("AAAA", 42))
+    monkeypatch.setattr(stt, "transcribe", AsyncMock(return_value="¿Qué hora es?"))
+    monkeypatch.setattr(settings, "memory_enabled", False)
+    monkeypatch.setattr(
+        transcribe_module,
+        "household_now",
+        lambda: datetime.fromisoformat("2026-12-24T09:05:00-03:00"),
+    )
+    monkeypatch.setattr(transcribe_module, "prepare_text_turn", prepare)
+    monkeypatch.setattr(llm_streaming, "generate_response_stream", llm_stream)
+    monkeypatch.setattr(tts, "synthesize", synthesize)
+
+    response = _post_stream(client, silence_wav_bytes)
+
+    assert response.status_code == 200
+    events = _parse_ndjson(response.text)
+    assert [event["type"] for event in events] == ["text_heard", "emotion", "audio", "done"]
+    assert events[2]["text"] == "Son las nueve y cinco de la mañana."
+    synthesize.assert_awaited_once_with("Son las nueve y cinco de la mañana.")
+    prepare.assert_not_awaited()
+    llm_stream.assert_not_called()
 
 
 @pytest.mark.integration
@@ -332,9 +364,9 @@ def test_stream_supervised_date_alias_avoids_llm(
     assert response.status_code == 200
     events = _parse_ndjson(response.text)
     assert [event["type"] for event in events] == ["text_heard", "emotion", "audio", "done"]
-    assert events[2]["text"] == "Hoy es 2026-08-17."
+    assert events[2]["text"] == "Hoy es lunes 17 de agosto de 2026."
     assert events[-1]["llm_ms"] == 0
-    synthesize.assert_awaited_once_with("Hoy es 2026-08-17.")
+    synthesize.assert_awaited_once_with("Hoy es lunes 17 de agosto de 2026.")
     prepare.assert_not_awaited()
     llm_stream.assert_not_called()
     record.assert_not_called()

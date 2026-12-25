@@ -1,7 +1,7 @@
 # Guía para probar a Iroko sin internet
 
-> **Estado:** guía de la prueba final ([Plan 0097](../plans/open/0097-the-final-delivery.md)). Úsala cuando
-> esté lista la primera parte del plan: antes de eso, la hora todavía la inventa el modelo.
+> **Estado:** guía de la prueba final ([Plan 0097](../plans/open/0097-the-final-delivery.md)). Úsala
+> desde que la primera parte del plan esté en tu copia (`git pull`): desde ahí la hora sale del reloj.
 
 Sin internet no tendrás el chat. Aquí está todo: qué hacer antes, cómo partir, qué preguntar, cómo guardar
 un error y qué hacer al volver. **Deja esta página abierta o imprímela antes de cortar.**

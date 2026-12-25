@@ -16,7 +16,7 @@ from server.settings import settings
 if TYPE_CHECKING:
     from datetime import date, datetime
 
-__all__ = ["household_day", "household_today", "household_zone"]
+__all__ = ["household_day", "household_now", "household_today", "household_zone"]
 
 
 def household_zone() -> ZoneInfo:
@@ -34,6 +34,15 @@ def household_day(moment: datetime) -> date:
         The calendar day in ``HOUSEHOLD_TIMEZONE``.
     """
     return moment.astimezone(household_zone()).date()
+
+
+def household_now() -> datetime:
+    """Return the current instant on the household's clock, whatever the machine's zone is.
+
+    Returns:
+        An aware datetime in ``HOUSEHOLD_TIMEZONE``.
+    """
+    return utc_now().astimezone(household_zone())
 
 
 def household_today() -> date:

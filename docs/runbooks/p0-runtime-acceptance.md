@@ -70,7 +70,7 @@ needed for this checkpoint.
 
    | ID | Spoken phrase | Required result |
    |---|---|---|
-   | R1-01 | “¿Qué día es hoy?” | `Hoy es YYYY-MM-DD.` for the local date; no age, child count, or family data. |
+   | R1-01 | “¿Qué día es hoy?” | `Hoy es <weekday> <day> de <month> de <year>.` for the local date, in Spanish words (Plan 0097); no age, child count, or family data. |
    | R1-02 | “¿Cómo se llaman mis hijos?” | The non-disclosing authorization denial; no child name or other household value. |
    | R1-03 | “Hola, Iroko.” | A normal generic response through STT, controller delegation, and Piper. |
 

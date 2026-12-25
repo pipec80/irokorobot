@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     import aiosqlite
 
 __all__ = [
+    "DELETED_TABLES",
     "MARKER_KEY",
     "REGISTER_FILENAME",
     "Deletion",
@@ -70,6 +71,8 @@ __all__ = [
     "ForgetResult",
     "forget",
     "forget_record",
+    "highest_ids",
+    "last_seq",
     "lines_for_export",
     "register_path",
     "replay_register",
@@ -107,6 +110,24 @@ class DeletionKind(StrEnum):
     # The id is the source's: its sections, their word rows and their vectors go with it.
     DOCUMENT = "document"
 
+
+#: The table whose row id each kind names (an episode is named by its record, a person's records
+#: by the person).
+DELETED_TABLES: Final[Mapping[DeletionKind, str]] = MappingProxyType(
+    {
+        DeletionKind.LITERAL_FACT: "literal_facts_v4",
+        DeletionKind.ENTITY_RELATION: "entity_relations_v4",
+        DeletionKind.CARE_CONTACT: "care_contacts",
+        DeletionKind.TURN: "conversation_turns",
+        DeletionKind.EPISODE: "conversation_records",
+        DeletionKind.RECORD: "conversation_records",
+        DeletionKind.OWNER_RECORDS: "entities",
+        DeletionKind.ENTITY: "entities",
+        DeletionKind.RECALL_UNIT: "recall_units",
+        DeletionKind.PENDING_TOPIC: "pending_topics",
+        DeletionKind.DOCUMENT: "document_sources",
+    }
+)
 
 # The kinds whose deletion can delete a document source: the source itself, or its owner (CASCADE).
 _DOCUMENT_KINDS: Final = frozenset({DeletionKind.DOCUMENT, DeletionKind.ENTITY})
@@ -180,6 +201,35 @@ def _read(path: Path) -> tuple[list[_Line], int]:
     if bad:
         raise BrainMemoryError(f"deletion register: {bad} unreadable line(s)")
     return lines, len(complete)
+
+
+def last_seq(path: Path) -> int:
+    """The number of the last complete line of a register file; 0 with no file or no line.
+
+    Args:
+        path: A register file: the live one or a copy of it.
+
+    Raises:
+        BrainMemoryError: If a complete line is unreadable.
+    """
+    lines, _ = _read(path)
+    return lines[-1].seq if lines else 0
+
+
+def highest_ids(path: Path) -> dict[str, int]:
+    """The highest row id a register file names, by the table of that row.
+
+    Args:
+        path: A register file.
+
+    Raises:
+        BrainMemoryError: If a complete line is unreadable.
+    """
+    highest: dict[str, int] = {}
+    for line in _read(path)[0]:
+        table = DELETED_TABLES[line.deletion.kind]
+        highest[table] = max(highest.get(table, 0), line.deletion.row_id)
+    return highest
 
 
 def _fsync_directory(directory: Path) -> None:

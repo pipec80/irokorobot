@@ -14,8 +14,6 @@ import pytest
 from server.ollama_probe import probe_ollama
 from server.settings import settings
 
-from server import ollama_probe
-
 pytestmark = pytest.mark.unit
 
 type Handler = (
@@ -74,20 +72,33 @@ async def _stalls(_request: httpx.Request) -> httpx.Response:
 async def test_an_ollama_that_does_not_answer_warns_once_with_the_class_only(
     handler: Handler,
     error_class: str,
-    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monkeypatch.setattr(ollama_probe, "_PROBE_TIMEOUT_SECONDS", 0.05)
-
     with caplog.at_level(logging.WARNING):
         async with _client(handler) as client:
-            assert await probe_ollama(client) is False
+            assert await probe_ollama(client, deadline_s=0.05) is False
 
     messages = _warnings(caplog)
     assert len(messages) == 1
     assert error_class in messages[0]
     assert "refused" not in messages[0]
     assert all(r.exc_info is None for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "handler",
+    [_connection_refused, _server_error, _stalls],
+    ids=["connection-refused", "server-error", "stalled-host"],
+)
+async def test_a_quiet_probe_answers_false_without_a_warning(
+    handler: Handler, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``/health`` is polled: an Ollama that is down must not fill the log (Plan 0097)."""
+    with caplog.at_level(logging.DEBUG):
+        async with _client(handler) as client:
+            assert await probe_ollama(client, deadline_s=0.05, quiet=True) is False
+
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
 
 
 @pytest.mark.parametrize("url", ["http://[::1", "", "localhost:11434"])

@@ -77,6 +77,7 @@ __all__ = [
     "discard_copy",
     "find_kept",
     "keep_from_queue",
+    "kept_hashes",
     "original_name",
     "sweep_temporaries",
 ]
@@ -345,6 +346,23 @@ def find_kept(root: Path, sha256: str) -> Path | None:
         raise ValueError("a kept original is named by a lower-case SHA-256 hash")
     folder = _originals_folder(root, create=False)
     return None if folder is None else _entry_for(folder, sha256)
+
+
+def kept_hashes(root: Path) -> frozenset[str]:
+    """The hashes that have a kept original in ``originals/``, whatever its suffix.
+
+    Raises:
+        NotPlainFolderError: If ``originals`` is a link, a junction or a file.
+        OSError: If the folder cannot be listed.
+    """
+    folder = _originals_folder(root, create=False)
+    if folder is None:
+        return frozenset()
+    return frozenset(
+        entry.stem
+        for entry in folder.iterdir()
+        if _SHA256.fullmatch(entry.stem) and _is_name_of(entry, entry.stem)
+    )
 
 
 def delete_kept(root: Path, sha256: str) -> bool:

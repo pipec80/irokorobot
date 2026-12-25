@@ -5,6 +5,8 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
 import importlib.metadata
 import logging
+import signal
+import sys
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -15,12 +17,16 @@ from starlette.middleware.body_limit import RequestBodyLimitMiddleware
 import uvicorn
 
 from server import stt, tts
+from server.backup import job as backup_job
+from server.backup.restore import start_refusal
+from server.backup.run import remove_leftover_staging
 from server.chat_ui import mount_chat_ui
 from server.cognition.clock import utc_now
 from server.cognition.owner_authentication import owner_unlock_service
 from server.db import close_db, open_db, run_migrations
 from server.exceptions import VisionError
 from server.idle_gate import InFlightMiddleware, idle_gate
+from server.llm_transport import ollama_address
 from server.logging_setup import configure_logging
 from server.memory import (
     candidates,
@@ -88,6 +94,32 @@ async def _warm_up(name: str, load: Callable[[], Awaitable[None]]) -> None:
         )
 
 
+async def _open_database(stack: AsyncExitStack, cfg: Settings) -> None:
+    """Open and migrate the database, and settle what the previous process left.
+
+    Args:
+        stack: The lifespan's exit stack; it closes the database.
+        cfg: The runtime settings.
+
+    Raises:
+        RuntimeError: When a backup is due before a migration and cannot be made.
+    """
+    await open_db()
+    stack.push_async_callback(close_db)
+    if cfg.backup_enabled:
+        # Saves the database as it is before a migration touches it; a failure stops the start
+        # (Plan 0097).
+        await backup_job.backup_before_migration(now=utc_now())
+    await run_migrations()
+    # Before any request: every deletion for good a restored database still holds is applied
+    # again (Plan 0086 D-12); an unreadable register stops the start.
+    await deletion_register.replay_register()
+    # Before any request: offers of the previous process return to `proposed`, with the switch
+    # off every live candidate value is voided, and the write-ahead log is truncated either way
+    # (a checkpoint the previous process owed is forgotten).
+    await candidates.reset_for_startup(utc_now(), enabled=cfg.memory_candidates_enabled)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Own every long-lived resource for exactly one request-serving period.
@@ -128,24 +160,27 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if cfg.speaker_authentication_enabled:
             await _warm_up("Speaker model", speaker_embedding.warm_up)
         # Only warns: a server that starts before Ollama still starts (Plan 0064).
-        await probe_ollama(http_client)
+        ollama_answers = await probe_ollama(http_client)
         # Arm the idle gate before any background job starts: the first tick runs as soon as its
         # job does, and an unarmed gate would let it call the model (D-29, pinned by a test).
         # The quiet period counts from this instant, not from the server being ready.
         idle_gate.started(utc_now())
         stack.callback(idle_gate.stopped)
+        # A restore may be replacing the data folder, or have left it half way (Plan 0097):
+        # nothing of it is touched then. Looked at here, right before the folder is used.
+        if refusal := start_refusal():
+            raise RuntimeError(refusal)
+        # A backup killed half way leaves a copy that may hold faces and voices (Plan 0097): it
+        # goes at every start, whatever the switches, before anything can stage a new one.
+        await remove_leftover_staging()
 
         if cfg.memory_enabled:
-            await open_db()
-            stack.push_async_callback(close_db)
-            await run_migrations()
-            # Before any request: every deletion for good a restored database still holds is
-            # applied again (Plan 0086 D-12); an unreadable register stops the start.
-            await deletion_register.replay_register()
-            # Before any request: offers of the previous process return to `proposed`, with
-            # the switch off every live candidate value is voided, and the write-ahead log is
-            # truncated either way (a checkpoint the previous process owed is forgotten).
-            await candidates.reset_for_startup(utc_now(), enabled=cfg.memory_candidates_enabled)
+            await _open_database(stack, cfg)
+            if cfg.backup_enabled:
+                # Pushed first of the jobs, so it stops last: a stop that waits for restic waits
+                # with the other jobs already stopped, and the database still open (Plan 0097).
+                backup_job.start_background_job()
+                stack.push_async_callback(backup_job.stop_background_job)
             retention.start_background_job()
             stack.push_async_callback(retention.stop_background_job)
             if cfg.conversation_record_enabled:
@@ -169,15 +204,31 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             logger.info("Brain memory enabled: %s", cfg.brain_db_path)
         else:
             logger.info("Memory disabled via MEMORY_ENABLED")
+            if cfg.backup_enabled:
+                logger.warning(
+                    "BACKUP_ENABLED está activo pero MEMORY_ENABLED no: no se hacen respaldos "
+                    "automáticos.",
+                    extra={"event": "backup.memory_off"},
+                )
 
         _app.state.ready = True
-        logger.info(
+        # The last line an operator reads: it repeats that Ollama did not answer the probe.
+        level, ollama_note = logging.INFO, ""
+        if not ollama_answers:
+            level = logging.WARNING
+            ollama_note = (
+                f" | Ollama no responde en {ollama_address()}: "
+                "levanta los servicios con «just services»"
+            )
+        logger.log(
+            level,
             "OMNiBot server ONLINE ✅ — listening on http://%s:%d "
-            "| health: GET /health | memory: %s | LLM: %s",
+            "| health: GET /health | memory: %s | LLM: %s%s",
             cfg.server_host,
             cfg.server_port,
             "on" if cfg.memory_enabled else "off",
             cfg.llm_provider,
+            ollama_note,
         )
         yield
         _app.state.ready = False
@@ -321,6 +372,11 @@ def build_uvicorn_kwargs(runtime_settings: Settings) -> dict[str, object]:
 
 def main() -> None:
     """Entry point for the serve script."""
+    if sys.platform == "win32":
+        # Uvicorn stops in order and then raises the signal again. Ctrl+C's handler turns that
+        # into a KeyboardInterrupt, which `uvicorn.run` swallows; Ctrl+Break's default kills
+        # the process instead: exit code 3 after a clean stop.
+        signal.signal(signal.SIGBREAK, signal.default_int_handler)
     uvicorn.run(
         "server.main:app",
         **build_uvicorn_kwargs(settings),  # type: ignore[arg-type]  # dict[str, object] can't statically match uvicorn.run's heterogeneous **kwargs; build_uvicorn_kwargs itself is unit-tested directly

@@ -108,6 +108,47 @@ def _conversation_record_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "recall_enabled", False)
 
 
+_BACKUP_SETTINGS = (
+    "backup_enabled",
+    "backup_repository",
+    "backup_password_file",
+    "restic_executable",
+)
+# A `Settings` a test builds itself reads the environment before `.env`, so these hide the
+# developer's lines there too; an empty path is read as unset.
+_NO_BACKUP_ENVIRONMENT = {
+    "BACKUP_ENABLED": "false",
+    "BACKUP_REPOSITORY": "",
+    "BACKUP_PASSWORD_FILE": "",
+    "RESTIC_EXECUTABLE": "restic",
+}
+
+
+@pytest.fixture(autouse=True)
+def _backups_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start every test with the backups off and unconfigured (Plan 0097).
+
+    A developer's `.env` may name the real drive; no test may reach it. A test of the backups
+    points the settings at its own temporary home.
+    """
+    for name in _BACKUP_SETTINGS:
+        monkeypatch.setattr(settings, name, Settings.model_fields[name].default)
+    for variable, value in _NO_BACKUP_ENVIRONMENT.items():
+        monkeypatch.setenv(variable, value)
+
+
+@pytest.fixture(autouse=True)
+def _leftover_staging_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a test that enters the lifespan from removing anything in the real data folder.
+
+    The server removes a leftover staging folder at every start (Plan 0097). A test of that
+    removal puts the real function back, over a temporary data folder.
+    """
+    monkeypatch.setattr("server.main.remove_leftover_staging", AsyncMock())
+    # The same start looks at the lock and the progress of a restore in that folder.
+    monkeypatch.setattr("server.main.start_refusal", lambda: None)
+
+
 @pytest.fixture(autouse=True)
 def _reading_engine_vlm(monkeypatch: pytest.MonkeyPatch) -> None:
     """Start every test with the vision model as the reader (ADR 0041 decision 1).

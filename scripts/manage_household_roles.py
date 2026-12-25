@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import sys
 
+from server.exceptions import RestorePendingError
 from server.memory.household_authorization import bootstrap_initial_owner
 
 from server import db
@@ -43,7 +45,11 @@ def main() -> None:
     """Parse one local command and execute its explicit role operation."""
     args = _parser().parse_args()
     if args.command == "bootstrap-owner":
-        asyncio.run(_bootstrap_owner(args.person_id, args.confirm_person_id))
+        try:
+            asyncio.run(_bootstrap_owner(args.person_id, args.confirm_person_id))
+        except RestorePendingError as exc:
+            print(str(exc))  # noqa: T201 - CLI adapter, not application logging
+            sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ from server.cognition.response_plan import (
     ReadingReply,
 )
 
-from tests.unit.test_controller_recall import _actor, _event, _legacy
+from tests.unit.test_controller_recall import _actor, _event, _legacy, _now
 
 if TYPE_CHECKING:
     from server.cognition.identity import ActivePersonContext
@@ -45,6 +45,7 @@ def _controller(
 
     return CognitiveController(
         today=lambda: date(2026, 11, 4),
+        now=_now,
         legacy_turn=_legacy(),
         observed_person_resolver=observe,
         active_person_resolver=AsyncMock(return_value=person),

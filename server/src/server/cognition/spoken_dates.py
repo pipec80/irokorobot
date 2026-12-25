@@ -37,6 +37,7 @@ __all__ = [
     "occurred_label",
     "parse_spoken_window",
     "read_spoken_time",
+    "spoken_date",
     "strip_time_words",
     "strip_window_words",
     "window_utc_bounds",
@@ -584,6 +585,19 @@ def day_month_label(day: date) -> str:
         «el 3 de marzo».
     """
     return f"el {day.day} de {_MONTHS[day.month - 1]}"
+
+
+def spoken_date(day: date) -> str:
+    """Return a whole calendar date as it is said.
+
+    Args:
+        day: The calendar day.
+
+    Returns:
+        «jueves 24 de diciembre de 2026».
+    """
+    weekday = _SPOKEN_WEEKDAYS[day.weekday()]
+    return f"{weekday} {day.day} de {_MONTHS[day.month - 1]} de {day.year}"
 
 
 def _other_year(year: int, today: date) -> str:

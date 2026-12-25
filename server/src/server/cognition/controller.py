@@ -14,7 +14,12 @@ from server.cognition.authorization import (
     DataVisibility,
     evaluate_authorization,
 )
-from server.cognition.calendar_tools import calculate_age, get_current_date
+from server.cognition.calendar_tools import (
+    calculate_age,
+    get_current_date,
+    get_current_time,
+    spoken_time,
+)
 from server.cognition.document_cues import (
     DocumentCue,
     PaperAsk,
@@ -88,10 +93,11 @@ from server.cognition.response_plan import (
 )
 from server.cognition.sensitive_answers import spanish_join
 from server.cognition.sensitive_questions import classify_sensitive_question
+from server.cognition.spoken_dates import spoken_date
 from server.secret_values import secret_kind
 
 if TYPE_CHECKING:
-    from datetime import date
+    from datetime import date, datetime
     from uuid import UUID
 
     from server.cognition.household_tools import HouseholdKnowledgeTools, HouseholdToolResult
@@ -238,6 +244,7 @@ class CognitiveController:
         self,
         *,
         today: Callable[[], date],
+        now: Callable[[], datetime],
         legacy_turn: LegacyTextTurn,
         active_person_resolver: ActivePersonResolver = _unknown_active_person,
         observed_person_resolver: ActivePersonResolver = _unknown_active_person,
@@ -269,6 +276,8 @@ class CognitiveController:
 
         Args:
             today: Local date boundary owned by the adapter composition root.
+            now: The household's clock, owned by the composition root like ``today``; read once
+                when the time is asked.
             legacy_turn: Existing generic text-turn service for safe fallback.
             active_person_resolver: Trusted internal active-person boundary that may
                 spend a one-use grant; awaited only by the branch that reads data.
@@ -332,6 +341,7 @@ class CognitiveController:
                 conversation, byte for byte.
         """
         self._today = today
+        self._now = now
         self._legacy_turn = legacy_turn
         self._active_person_resolver = active_person_resolver
         self._observed_person_resolver = observed_person_resolver
@@ -592,8 +602,8 @@ class CognitiveController:
                 decision = _unknown_plan(
                     need, "No tengo relaciones familiares estructuradas verificadas."
                 )
-            case InformationNeed.CURRENT_DATE:
-                decision = _date_plan(get_current_date(self._today()))
+            case InformationNeed.CURRENT_DATE | InformationNeed.CURRENT_TIME:
+                decision = self._clock_answer(need)
             case InformationNeed.EXPLICIT_BIRTH_DATE_AGE:
                 decision = _age_plan(_age_result(event.payload.message, self._today()))
             case InformationNeed.BIOMETRIC_ENROLLMENT:
@@ -626,6 +636,12 @@ class CognitiveController:
                 # no rule resolves to a paper question (``decide`` asks the paper answerer first).
                 decision = None
         return decision
+
+    def _clock_answer(self, need: InformationNeed) -> ResponsePlan:
+        """Answer the date or the time from the household's clock: nobody's data, no model."""
+        if need is InformationNeed.CURRENT_TIME:
+            return _time_plan(self._now())
+        return _date_plan(self._today())
 
     async def _resolved_need(
         self,
@@ -1093,20 +1109,37 @@ def _age_result(message: str, today: date) -> ToolResult:
     return calculate_age(match.group(), today)
 
 
-def _date_plan(result: ToolResult) -> ResponsePlan:
+def _date_plan(today: date) -> ResponsePlan:
     """Build the deterministic current-date response plan."""
+    words = spoken_date(today)
+    return _clock_plan(
+        InformationNeed.CURRENT_DATE,
+        get_current_date(today),
+        response=f"Hoy es {words}.",
+        claim=f"La fecha actual es {words}.",
+    )
+
+
+def _time_plan(now: datetime) -> ResponsePlan:
+    """Build the deterministic current-time response plan."""
+    words = spoken_time(now)
+    return _clock_plan(
+        InformationNeed.CURRENT_TIME, get_current_time(now), response=words, claim=words
+    )
+
+
+def _clock_plan(
+    need: InformationNeed, result: ToolResult, *, response: str, claim: str
+) -> ResponsePlan:
+    """Wrap a clock reading: words for the voice, the ISO value in the tool result."""
     return ResponsePlan(
-        need=InformationNeed.CURRENT_DATE,
+        need=need,
         status=result.status,
         source=ResponseSource.DETERMINISTIC,
-        response=f"Hoy es {result.value}.",
+        response=response,
         tool_results=(result,),
         claims=(
-            ResponseClaim(
-                text=f"La fecha actual es {result.value}.",
-                status=KnowledgeStatus.KNOWN,
-                tool_name=result.tool_name,
-            ),
+            ResponseClaim(text=claim, status=KnowledgeStatus.KNOWN, tool_name=result.tool_name),
         ),
     )
 

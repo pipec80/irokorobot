@@ -1886,9 +1886,7 @@ _MONTH_NAMES = frozenset(
     | {"octubre", "noviembre", "diciembre"}
 )
 _MONTH_LIST_LIMIT = 6
-_MONTH_LIST_HOMES = frozenset(
-    {"cognition/spoken_dates.py", "characters/__init__.py", "memory/normalize.py"}
-)
+_MONTH_LIST_HOMES = frozenset({"cognition/spoken_dates.py", "memory/normalize.py"})
 
 
 def _month_list_holders(sources: Mapping[str, str]) -> list[str]:
@@ -1950,11 +1948,10 @@ def test_the_spoken_time_guards_detect_a_violation() -> None:
 
 @pytest.mark.unit
 def test_month_word_lists_live_only_where_they_are_needed() -> None:
-    """A list of months is a date reader in waiting: only the reader and two formatters hold one.
+    """A list of months is a date reader in waiting: only the reader and the name check hold one.
 
-    ``characters`` formats today's date for the prompt and ``memory/normalize.py`` refuses a date
-    as an entity name (both older than Plan 0083); any other module reads spoken time through
-    ``spoken_dates``. A pattern built from an f-string escapes ``test_one_reader_of_spoken_time``,
+    ``memory/normalize.py`` refuses a date as an entity name (older than Plan 0083); any other
+    module reads and says dates through ``spoken_dates``. A pattern built from an f-string escapes ``test_one_reader_of_spoken_time``,
     so this guard watches the word lists themselves.
     """
     assert _month_list_holders(_sources()) == []
@@ -2189,3 +2186,31 @@ def test_the_cognition_import_guard_detects_a_fourth_document_module() -> None:
         "memory/document_extra.py",
         "memory/document_other.py",
     ]
+
+
+# --- the one door to restic (Plan 0097 D-1) -----------------------------------------------------
+
+
+def _restic_starters(sources: Mapping[str, str]) -> list[str]:
+    """Modules, besides backup/restic.py, that name the restic program and start processes."""
+    return [
+        name
+        for name, text in sources.items()
+        if name != "backup/restic.py" and "restic_executable" in text and "subprocess" in text
+    ]
+
+
+@pytest.mark.unit
+def test_only_the_restic_module_starts_restic() -> None:
+    assert _restic_starters(_sources()) == []
+
+
+@pytest.mark.unit
+def test_the_restic_guard_detects_a_violation() -> None:
+    leak = {
+        "backup/restic.py": "import subprocess\nsubprocess.run([settings.restic_executable])\n",
+        "backup/job.py": "import subprocess\nsubprocess.run([settings.restic_executable])\n",
+        "settings.py": 'restic_executable: str = "restic"\n',
+    }
+
+    assert _restic_starters(leak) == ["backup/job.py"]

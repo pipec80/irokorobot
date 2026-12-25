@@ -17,7 +17,8 @@ from typing import TYPE_CHECKING, Final, NamedTuple
 import aiosqlite
 import sqlite_vec
 
-from server.exceptions import BrainMemoryError
+from server.exceptions import BrainMemoryError, RestorePendingError
+from server.restore_marker import RESTORE_PENDING, restore_half_way
 from server.settings import settings
 
 if TYPE_CHECKING:
@@ -198,7 +199,7 @@ async def _optimize(conn: aiosqlite.Connection, pragma: str, when: str) -> None:
         await _restore_busy_timeout(conn)
 
 
-async def open_db(*, optimize: bool = True) -> None:
+async def open_db(*, optimize: bool = True, during_restore: bool = False) -> None:
     """Open the global SQLite connection.
 
     Idempotent. Loads the sqlite-vec extension, checks the runtime, configures WAL mode. Any
@@ -209,13 +210,17 @@ async def open_db(*, optimize: bool = True) -> None:
         optimize: Run ``PRAGMA optimize`` on open and again on close (the default). The owner's
             tool passes ``False`` while the server runs: it may write statistics, and a second
             process must not write outside its one short transaction.
+        during_restore: Open although a restore is half way; only the restore passes ``True``.
 
     Raises:
+        RestorePendingError: While a restore is half way; nothing is created or opened.
         BrainMemoryError: If the DB file cannot be opened or the runtime is not supported.
     """
     global _conn, _write_lock, _optimize_on_close  # noqa: PLW0603
     if _conn is not None:
         return
+    if not during_restore and restore_half_way():
+        raise RestorePendingError(RESTORE_PENDING)
 
     # Resolve to an absolute path: brain_db_path is CWD-relative by default,
     # and an ambiguous log line once produced two DBs in different folders.
@@ -288,6 +293,52 @@ async def checkpoint_wal_until_done(attempts: int = 5, pause_s: float = 0.2) -> 
             await asyncio.sleep(pause_s)
     logger.warning("deletion.checkpoint postponed attempts=%d", attempts)
     return False
+
+
+async def copy_into(target: sqlite3.Connection) -> None:
+    """Copy the whole database into ``target`` while no write transaction is open.
+
+    SQLite's online backup, so the server keeps answering. The write lock is held because a copy
+    taken from the connection that writes would carry its open transaction half done, and can
+    wait for ever for a COMMIT that is queued behind it on the same thread.
+
+    Args:
+        target: A connection to an empty database, opened with ``check_same_thread=False``: the
+            copy runs on this connection's thread.
+
+    Raises:
+        BrainMemoryError: If the database is not open.
+        sqlite3.Error: If SQLite cannot complete the copy.
+    """
+    conn = get_conn()
+    if _write_lock is None:
+        raise BrainMemoryError("DB not open — call open_db() first")
+    async with _write_lock:
+        try:
+            await conn.backup(target)
+        finally:
+            await _wait_for_connection_thread(conn)
+
+
+async def _wait_for_connection_thread(conn: aiosqlite.Connection) -> None:
+    """Return only when ``conn``'s own thread ended its work, whatever cancels arrive.
+
+    Cancelling an await on the connection does not stop its thread, and a second Ctrl+C cancels
+    every task: the copy's target must not be closed or removed under it. A statement queued
+    behind that work returns only after it.
+
+    Raises:
+        asyncio.CancelledError: After the wait, when a cancel arrived during it.
+    """
+    cancellation: asyncio.CancelledError | None = None
+    while True:
+        try:
+            await conn.execute_fetchall("SELECT 1")
+            break
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+    if cancellation is not None:
+        raise cancellation
 
 
 async def checkpoint_wal() -> bool:

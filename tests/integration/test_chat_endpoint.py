@@ -2,7 +2,7 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, datetime
 from unittest.mock import ANY, AsyncMock, Mock
 
 from httpx import ASGITransport, AsyncClient
@@ -226,12 +226,33 @@ async def test_chat_answers_current_date_without_calling_legacy_text_turn(
 
     assert response.status_code == 200
     assert response.json() == {
-        "response": "Hoy es 2026-08-12.",
+        "response": "Hoy es miércoles 12 de agosto de 2026.",
         "emotion": "neutral",
         "duration_ms": 0,
         "conversation_id": "web-primary",
         "authentication_consumed": False,
     }
+    process.assert_not_awaited()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_chat_tells_the_time_from_the_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Anybody gets the household's time, memory off, with no model call."""
+    process = AsyncMock()
+    monkeypatch.setattr(chat, "process_text_turn", process)
+    monkeypatch.setattr(settings, "memory_enabled", False)
+    monkeypatch.setattr(
+        chat, "household_now", lambda: datetime.fromisoformat("2026-12-24T09:05:00-03:00")
+    )
+
+    async with _client() as client:
+        response = await client.post(
+            "/chat", json={"message": "¿Qué hora es?", "conversation_id": "web-primary"}
+        )
+
+    assert response.status_code == 200
+    assert response.json()["response"] == "Son las nueve y cinco de la mañana."
     process.assert_not_awaited()
 
 

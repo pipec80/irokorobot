@@ -13,8 +13,8 @@ Usage:
     uv run python scripts/scrub_candidates.py path/to/omnibot.db
 
 Exit status: 0 when no live candidate remains (including a database that has no candidate
-table yet, or no file at all); 1 when the database could not be scrubbed or its log could not
-be truncated (another process holds it) — the caller must not copy it.
+table yet, or no file at all); 1 when the database could not be scrubbed, its log could not be
+truncated (another process holds it) or a restore is half way — the caller must not copy it.
 """
 
 import argparse
@@ -24,6 +24,7 @@ import sqlite3
 import sys
 
 from server.memory.candidates import VOID_LIVE_SQL, iso_utc
+from server.restore_marker import RESTORE_PENDING, restore_half_way
 
 _DEFAULT_DB = Path("data/omnibot.db")
 _LOCK_WAIT_S = 1.0
@@ -76,6 +77,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Void live memory candidates in a database file.")
     parser.add_argument("db_path", nargs="?", type=Path, default=_DEFAULT_DB)
     args = parser.parse_args(argv)
+    if restore_half_way(args.db_path):
+        sys.stderr.write(f"{RESTORE_PENDING}\n")
+        return 1
     try:
         voided = scrub(args.db_path)
     except sqlite3.Error as exc:

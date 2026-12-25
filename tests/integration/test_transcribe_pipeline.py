@@ -1,6 +1,6 @@
 """Integration tests for POST /transcribe orchestration and error mapping."""
 
-from datetime import date
+from datetime import date, datetime
 from unittest.mock import AsyncMock
 
 from fastapi.testclient import TestClient
@@ -71,11 +71,42 @@ def test_transcribe_voice_date_uses_controller_without_legacy_delegate(
     )
 
     assert response.status_code == 200
-    assert response.json()["llm_response"] == "Hoy es 2026-08-12."
+    assert response.json()["llm_response"] == "Hoy es miércoles 12 de agosto de 2026."
     assert response.json()["emotion"] == "neutral"
     assert response.json()["llm_ms"] == 0
     process.assert_not_awaited()
-    tts_mock.assert_awaited_once_with("Hoy es 2026-08-12.")
+    tts_mock.assert_awaited_once_with("Hoy es miércoles 12 de agosto de 2026.")
+
+
+@pytest.mark.integration
+def test_transcribe_tells_the_time_from_the_clock(
+    client: TestClient,
+    silence_wav_bytes: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The voice route answers the time with no identity, memory off and no model call."""
+    process = AsyncMock()
+    tts_mock = AsyncMock(return_value=("AAAA", 42))
+    monkeypatch.setattr(stt, "transcribe", AsyncMock(return_value="¿Qué hora es?"))
+    monkeypatch.setattr(transcribe_module, "process_text_turn", process)
+    monkeypatch.setattr(settings, "memory_enabled", False)
+    monkeypatch.setattr(
+        transcribe_module,
+        "household_now",
+        lambda: datetime.fromisoformat("2026-12-24T09:05:00-03:00"),
+    )
+    monkeypatch.setattr(tts, "synthesize", tts_mock)
+
+    response = client.post(
+        "/transcribe",
+        files={"audio": ("a.wav", silence_wav_bytes, "audio/wav")},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["llm_response"] == "Son las nueve y cinco de la mañana."
+    assert response.json()["llm_ms"] == 0
+    process.assert_not_awaited()
+    tts_mock.assert_awaited_once_with("Son las nueve y cinco de la mañana.")
 
 
 @pytest.mark.integration
@@ -98,10 +129,10 @@ def test_transcribe_supervised_date_alias_avoids_llm(
     )
 
     assert response.status_code == 200
-    assert response.json()["llm_response"] == "Hoy es 2026-08-17."
+    assert response.json()["llm_response"] == "Hoy es lunes 17 de agosto de 2026."
     assert response.json()["llm_ms"] == 0
     process.assert_not_awaited()
-    tts_mock.assert_awaited_once_with("Hoy es 2026-08-17.")
+    tts_mock.assert_awaited_once_with("Hoy es lunes 17 de agosto de 2026.")
 
 
 @pytest.mark.integration

@@ -60,6 +60,7 @@ from server.memory.conversation_consent import (
 )
 from server.memory.owner_credentials import get_active_owner_pin_credential, get_ready_owner
 from server.personal_setup import read_personal_setup_status
+from server.restore_marker import RESTORE_PENDING, restore_half_way
 from server.settings import settings
 from server.voice.speaker_embedding import model_id
 from server.voice.voiceprints import count_voiceprints
@@ -570,6 +571,9 @@ async def drive(
     Returns:
         The exit code.
     """
+    if restore_half_way():  # before the database is looked for: it may have been moved aside
+        write_text(RESTORE_PENDING)
+        return 1
     if not settings.brain_db_path.exists():
         for line in step_guidance(CommissioningStep.OWNER):
             write_text(line)

@@ -23,9 +23,24 @@ from server.memory.recall_store import count_rows, count_unlinked_units, index_h
 from server.timestamps import INSTANT_LENGTH
 
 if TYPE_CHECKING:
+    import sqlite3
+
     import aiosqlite
 
-__all__ = ["HealthReport", "check_health", "health_failed", "render_health", "time_columns"]
+__all__ = [
+    "HealthReport",
+    "check_health",
+    "health_damaged",
+    "health_failed",
+    "is_damaged",
+    "render_health",
+    "time_columns",
+]
+
+# What makes a database damaged rather than untidy: a backup never saves it and a restore refuses
+# it, so whatever was saved can be restored. Every other fault is something to review, a row that
+# points at nothing included: no command repairs one, and it must not leave a home with no backup.
+_INTEGRITY_CHECK: Final = "PRAGMA integrity_check"
 
 # The exact instant: 32 characters, every digit position explicit, the literal ``+00:00``, and a
 # real calendar moment (``strftime`` returns NULL for 02-31, so ``IS`` fails it).
@@ -116,7 +131,7 @@ async def _rows(conn: aiosqlite.Connection, sql: str) -> list[tuple[str, ...]]:
 
 async def _integrity_errors(conn: aiosqlite.Connection) -> int:
     """``PRAGMA integrity_check``: 0 when it answers ``ok``, else the number of problems."""
-    rows = await _rows(conn, "PRAGMA integrity_check")
+    rows = await _rows(conn, _INTEGRITY_CHECK)
     return 0 if rows == [("ok",)] else len(rows)
 
 
@@ -206,6 +221,23 @@ async def check_health(conn: aiosqlite.Connection) -> HealthReport:
 def health_failed(report: HealthReport) -> bool:
     """Whether any fault was counted; pending embedding work is not a fault."""
     return any(getattr(report, name) for name, _label, is_fault in _MEASURES if is_fault)
+
+
+def health_damaged(report: HealthReport) -> bool:
+    """Whether the database file itself is damaged, not only untidy."""
+    return bool(report.integrity_errors)
+
+
+def is_damaged(connection: sqlite3.Connection) -> bool:
+    """The same question for a copy that nobody else has open; blocking.
+
+    Args:
+        connection: An open connection, with the extensions its schema needs.
+
+    Raises:
+        sqlite3.Error: If SQLite cannot run the check.
+    """
+    return connection.execute(_INTEGRITY_CHECK).fetchall() != [("ok",)]
 
 
 def render_health(report: HealthReport) -> list[str]:
