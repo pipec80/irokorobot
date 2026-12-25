@@ -21,7 +21,7 @@ from server.memory.deletion_register import (
 )
 from server.memory.document_jobs import release_store_claims, return_approved_to_review
 from server.memory.document_restored import drop_unheld_documents
-from server.memory.id_floors import UNKNOWN_HISTORY_GAP, raise_id_floors
+from server.memory.id_floors import SANE_ID_LIMIT, UNKNOWN_HISTORY_GAP, raise_id_floors
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -36,24 +36,34 @@ class BroughtUp:
     Attributes:
         waiting: Deletions an identity key still holds back.
         reapproval: Documents that were approved and wait for the owner's approval again.
+        unrecorded: Files of the backup that no row or live job holds, removed from the restored
+            tree.
     """
 
     waiting: int
     reapproval: int
+    unrecorded: int
 
 
-async def _raise_ids(previous_ids: Mapping[str, int] | None) -> None:
-    """Go on above both histories: the previous database's and the one the register names."""
+async def _raise_ids(previous_ids: Mapping[str, int] | None, *, register_missing: bool) -> None:
+    """Go on above both histories: the previous database's and the one the register names.
+
+    A gap on top when either history is unknown. With no register here the database in place may
+    be one made empty after a disk was lost: it reads well and says nothing of what was handed out.
+    """
     known = previous_ids or {}
     named = highest_ids(register_path())
+    sane = {table: row_id for table, row_id in named.items() if row_id <= SANE_ID_LIMIT}
+    unknown = previous_ids is None or register_missing or len(sane) < len(named)
     floors = {
-        table: max(known.get(table, 0), named.get(table, 0))
-        for table in known.keys() | named.keys()
+        table: max(known.get(table, 0), sane.get(table, 0)) for table in known.keys() | sane.keys()
     }
-    await raise_id_floors(floors, gap=UNKNOWN_HISTORY_GAP if previous_ids is None else 0)
+    await raise_id_floors(floors, gap=UNKNOWN_HISTORY_GAP if unknown else 0)
 
 
-async def bring_up_to_date(previous_ids: Mapping[str, int] | None) -> BroughtUp:
+async def bring_up_to_date(
+    previous_ids: Mapping[str, int] | None, *, register_missing: bool
+) -> BroughtUp:
     """Open the restored database, apply what its backup does not know and check it.
 
     It is left open for the caller's audit row.
@@ -61,6 +71,7 @@ async def bring_up_to_date(previous_ids: Mapping[str, int] | None) -> BroughtUp:
     Args:
         previous_ids: ``sqlite_sequence`` of the database that was in place; ``None`` when there
             was none or it could not be read.
+        register_missing: There was no register here, so the backup's is in use.
 
     Returns:
         What still waits for the owner.
@@ -73,13 +84,13 @@ async def bring_up_to_date(previous_ids: Mapping[str, int] | None) -> BroughtUp:
     await db.open_db(during_restore=True)
     await db.run_migrations()
     await replay_register()
-    await _raise_ids(previous_ids)
+    await _raise_ids(previous_ids, register_missing=register_missing)
     # As every start does: a claim saved in the backup belongs to no running store.
     await release_store_claims()
     async with db.transaction() as conn:
         reapproval = await return_approved_to_review(conn)
-    await drop_unheld_documents()
+    unrecorded = await drop_unheld_documents()
     waiting = await waiting_deletions()
     if health_failed(await check_health(db.get_conn())):
         raise BackupError(BackupFailure.UNHEALTHY)
-    return BroughtUp(waiting, reapproval)
+    return BroughtUp(waiting, reapproval, unrecorded)

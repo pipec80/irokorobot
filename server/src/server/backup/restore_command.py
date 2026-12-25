@@ -103,6 +103,19 @@ def _tell_what(prepared: PreparedRestore, write_text: Callable[[str], None]) -> 
     write_text("Tus datos de ahora se reemplazan por los del respaldo y se apartan, sin borrarse.")
 
 
+def _unrecorded_line(files: int) -> str:
+    """How many files of the backup no row held; a count only, never a name."""
+    if files == 1:
+        return (
+            "1 archivo del respaldo no tenía registro y no se restauró: sigue dentro de ese "
+            "respaldo."
+        )
+    return (
+        f"{files} archivos del respaldo no tenían registro y no se restauraron: siguen dentro de "
+        "ese respaldo."
+    )
+
+
 def _tell_restored(report: RestoreReport, write_text: Callable[[str], None]) -> None:
     """Where what was in place went, and what the owner has to do now."""
     write_text("Restauración terminada.")
@@ -127,6 +140,8 @@ def _tell_restored(report: RestoreReport, write_text: Callable[[str], None]) -> 
             "Documentos que habías aprobado y vuelven a esperar tu aprobación: "
             f"{report.reapproval}. Revísalos con `just admin docs review`."
         )
+    if report.unrecorded:
+        write_text(_unrecorded_line(report.unrecorded))
     write_text("Vuelve a enrolar tu cara y tu voz.")
     write_text(
         "Arranca el servidor con `just run-server` y luego usa `just onboard` (cara) y "

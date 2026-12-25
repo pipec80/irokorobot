@@ -19,11 +19,19 @@ RESTORE_PENDING: Final = "Hay una restauración a medias: ejecuta `just restore`
 _PROGRESS_FILENAME: Final = "restore-in-progress.json"
 
 
-def progress_path() -> Path:
-    """The file that describes a restore that is under way, beside the database."""
-    return settings.brain_db_path.resolve().parent / _PROGRESS_FILENAME
+def progress_path(database: Path | None = None) -> Path:
+    """The file that describes a restore that is under way, beside the database.
+
+    Args:
+        database: A database file other than the configured one.
+    """
+    return (database or settings.brain_db_path).resolve().parent / _PROGRESS_FILENAME
 
 
-def restore_half_way() -> bool:
-    """Whether a restore is under way or was cut: nothing else may open the database then."""
-    return progress_path().exists()
+def restore_half_way(database: Path | None = None) -> bool:
+    """Whether a restore is under way or was cut: nothing else may open the database then.
+
+    Args:
+        database: A database file other than the configured one.
+    """
+    return progress_path(database).exists()

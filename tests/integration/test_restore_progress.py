@@ -77,6 +77,7 @@ async def _refused_as_stuck() -> None:
     assert said is not None
     assert "backups/before-restore-" in said
     assert "No borres" in said
+    assert "Si guardas los documentos en otro disco, conéctalo y vuelve a intentarlo." in said
 
 
 # --- what a rerun cannot finish -------------------------------------------------------------------
@@ -105,6 +106,23 @@ async def test_a_cut_that_can_be_finished_asks_for_the_command_again(
     await _cut(monkeypatch, moving=False)
 
     assert engine.start_refusal() == engine.RESTORE_PENDING
+
+
+@pytest.mark.parametrize("moving", [True, False])
+async def test_an_unplugged_documents_drive_can_be_tried_again(
+    household: Household, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, moving: bool
+) -> None:
+    monkeypatch.setattr(restore_moves, "_same_volume", lambda *_: False)
+    before = without_fetched()
+    await _cut(monkeypatch, moving=moving)
+    unplugged = tmp_path / "unplugged"
+    settings.documents_dir.rename(unplugged)
+
+    await _refused_as_stuck()
+
+    unplugged.rename(settings.documents_dir)  # plugged in again
+    await engine.undo_cut_restore()
+    assert without_fetched() == before
 
 
 # --- an edited list, or a copied data folder ------------------------------------------------------

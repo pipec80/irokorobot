@@ -20,13 +20,16 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
 
-__all__ = ["UNKNOWN_HISTORY_GAP", "raise_id_floors", "read_sequences"]
+__all__ = ["SANE_ID_LIMIT", "UNKNOWN_HISTORY_GAP", "raise_id_floors", "read_sequences"]
 
 logger = logging.getLogger(__name__)
 
 #: Added to every count when the database that was in place cannot say how far it had counted:
 #: far more rows than a household makes between two backups, and nothing beside what fits in an id.
 UNKNOWN_HISTORY_GAP: Final = 1_000_000
+#: No household gets near it: a larger count is damage, not history, and taking it over would
+#: leave no id to hand out.
+SANE_ID_LIMIT: Final = 2**53
 
 # The sidecars that hold writes; ``-shm`` is only an index that SQLite rebuilds.
 _WITH_ITS_WRITES: Final = ("", "-wal", "-journal")
@@ -43,7 +46,8 @@ def read_sequences(database: Path, scratch: Path) -> dict[str, int] | None:
         scratch: A folder for the copy; the caller removes it.
 
     Returns:
-        ``sqlite_sequence`` by table, or ``None`` when there is no database or it cannot be read.
+        ``sqlite_sequence`` by table, or ``None`` when there is no database, it cannot be read or
+        it holds a count above :data:`SANE_ID_LIMIT`.
     """
     if not database.is_file():
         return None
@@ -58,7 +62,11 @@ def read_sequences(database: Path, scratch: Path) -> dict[str, int] | None:
     except (OSError, sqlite3.Error) as exc:
         logger.warning("The ids of the previous database are unknown (%s)", type(exc).__name__)
         return None
-    return {str(name): seq for name, seq in rows if isinstance(seq, int)}
+    counted = {str(name): seq for name, seq in rows if isinstance(seq, int)}
+    if any(seq > SANE_ID_LIMIT for seq in counted.values()):
+        logger.warning("The ids of the previous database are beyond any real count")
+        return None
+    return counted
 
 
 async def raise_id_floors(floors: Mapping[str, int], *, gap: int) -> None:

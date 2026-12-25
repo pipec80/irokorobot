@@ -78,7 +78,8 @@ _ADVICE: Final = {
         "La restauración a medias no se puede terminar sola: los datos de antes están en "
         "backups/before-restore-…, dentro de tu carpeta de datos (y, si guardas los documentos "
         "en otro disco, en una carpeta before-restore-… junto a ellos). No borres ni muevas "
-        "nada y pide ayuda."
+        "nada y pide ayuda. Si guardas los documentos en otro disco, conéctalo y vuelve a "
+        "intentarlo."
     ),
     BackupFailure.SCHEMA_TOO_NEW: "Actualiza el servidor antes de restaurar.",
     BackupFailure.UNHEALTHY: (
@@ -128,11 +129,13 @@ class RestoreReport:
         aside: The folders that keep what was in place; empty when nothing was.
         waiting: Deletions an identity key still holds back (``iroko-admin`` says the same).
         reapproval: Documents that were approved and wait for the owner's approval again.
+        unrecorded: Files of the backup with no row or live job, so not restored.
     """
 
     aside: tuple[Path, ...]
     waiting: int
     reapproval: int
+    unrecorded: int
 
 
 def advice(reason: BackupFailure) -> str:
@@ -352,7 +355,7 @@ async def _replace(prepared: PreparedRestore, actor_label: str, now: datetime) -
     try:
         restore_moves.move_aside(plan)
         _copy_in(prepared.fetched, register=from_backup)
-        brought: BroughtUp = await bring_up_to_date(previous_ids)
+        brought: BroughtUp = await bring_up_to_date(previous_ids, register_missing=from_backup)
         await _audit(actor_label, now)
         await db.close_db()
         await remove_restoring()
@@ -361,7 +364,7 @@ async def _replace(prepared: PreparedRestore, actor_label: str, now: datetime) -
     finally:
         if not complete:
             await _put_back()
-    return RestoreReport(aside=aside, waiting=brought.waiting, reapproval=brought.reapproval)
+    return RestoreReport(aside, brought.waiting, brought.reapproval, brought.unrecorded)
 
 
 async def apply_restore(

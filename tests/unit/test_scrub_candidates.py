@@ -70,6 +70,25 @@ def test_a_database_without_the_table_or_the_file_is_a_clean_no_op(tmp_path: Pat
     assert scrub_candidates.scrub(tmp_path / "missing.db") == 0
 
 
+@pytest.mark.parametrize("there", [True, False])
+def test_nothing_is_opened_while_a_restore_is_half_way(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], there: bool
+) -> None:
+    db_path = tmp_path / "omnibot.db"
+    if there:
+        _database(db_path, statuses=("proposed",))
+    (tmp_path / "restore-in-progress.json").write_bytes(b"{}")
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+
+    status = scrub_candidates.main([str(db_path)])
+
+    assert status == 1  # `just reset-db` copies and deletes nothing then
+    assert capsys.readouterr().err.strip() == (
+        "Hay una restauración a medias: ejecuta `just restore`."
+    )
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
 def test_main_prints_counts_only_and_exits_zero(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

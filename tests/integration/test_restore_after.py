@@ -132,6 +132,8 @@ async def test_a_later_restore_deletes_no_document_nobody_forgot(household: Hous
 
 
 async def test_the_next_ids_are_above_both_timelines(household: Household) -> None:
+    gone = await add_fact(household.owner, "zz-canary-gone")
+    await forget_for_good(Deletion(DeletionKind.LITERAL_FACT, gone))  # a register is kept here
     await back_up()
     await db.open_db()
     # After the backup: ids in a table that already had rows, and in one that had none.
@@ -148,7 +150,7 @@ async def test_the_next_ids_are_above_both_timelines(household: Household) -> No
     assert {name: after.get(name, 0) >= seq for name, seq in before.items()} == dict.fromkeys(
         before, True
     )
-    assert after["literal_facts_v4"] < _GAP  # a readable database needs no gap
+    assert after["literal_facts_v4"] < _GAP  # both histories are known: no gap
 
 
 async def test_the_register_alone_raises_the_ids(household: Household) -> None:
@@ -186,6 +188,49 @@ async def test_a_database_that_cannot_be_read_leaves_a_gap(
     assert await add_fact(household.owner, "zz-canary-new") > _GAP
     sequences = _sequences()
     assert all(sequences[table] >= _GAP for table in deletion_register.DELETED_TABLES.values())
+
+
+async def test_an_empty_database_made_after_a_lost_disk_still_leaves_a_gap(
+    household: Household,
+) -> None:
+    first = await back_up()
+    await db.open_db()
+    await add_fact(household.owner, "zz-canary-A")
+    second = await back_up()
+    await db.close_db()
+    shutil.rmtree(settings.brain_db_path.parent)
+    await db.open_db()
+    await db.run_migrations()  # what setup-personal or a server start leaves behind
+
+    await restore(first)
+    await db.open_db()
+    late = await add_fact(household.owner, "zz-canary-B")
+    await forget_for_good(Deletion(DeletionKind.LITERAL_FACT, late))
+    await restore(second)
+
+    await db.open_db()
+    assert late > _GAP
+    assert "zz-canary-A" in await _values()
+    assert "zz-canary-B" not in await _values()
+
+
+@pytest.mark.parametrize("where", ["the previous database", "the register"])
+async def test_an_impossible_count_is_not_believed(household: Household, where: str) -> None:
+    await back_up()
+    await db.open_db()
+    if where == "the register":
+        await forget_for_good(Deletion(DeletionKind.LITERAL_FACT, 2**63 - 1))
+    await db.close_db()
+    if where == "the previous database":
+        with closing(sqlite3.connect(settings.brain_db_path, isolation_level=None)) as connection:
+            connection.execute(
+                "UPDATE sqlite_sequence SET seq = ? WHERE name = 'literal_facts_v4'", (2**63 - 1,)
+            )
+
+    await restore()
+
+    await db.open_db()
+    assert _GAP < await add_fact(household.owner, "zz-canary-new") < 2**53
 
 
 async def test_the_last_writes_of_the_log_count_and_are_not_touched(household: Household) -> None:
@@ -240,11 +285,24 @@ async def test_a_document_stored_between_the_copy_and_the_save_does_not_return(
 
     left = [path for path in documents.rglob("*") if path.is_file() and path.read_bytes() == _LATE]
     assert left == []
+    assert report.unrecorded == 3  # the original, the queued file and the staged one; no copies
     assert not (documents / "queue" / "9").exists()
     assert (documents / ORIGINALS_DIR / f"{DOCUMENT_HASH}.md").read_bytes() == DOCUMENT
     assert (documents / "queue" / str(QUEUED_ID) / "original.txt").is_file()
     [aside] = report.aside
     assert (aside / "documents" / "queue" / "9" / "original.md").is_file()  # never touched
+
+
+async def test_a_document_deleted_after_the_backup_is_not_counted_as_unrecorded(
+    household: Household,
+) -> None:
+    await back_up()
+    await forget_for_good(Deletion(DeletionKind.DOCUMENT, household.source))
+
+    report = await restore()
+
+    assert report.unrecorded == 0
+    assert not (settings.documents_dir / ORIGINALS_DIR / f"{DOCUMENT_HASH}.md").exists()
 
 
 # --- an approval does not survive a restore -------------------------------------------------------

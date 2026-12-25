@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import timedelta
+import hashlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -551,6 +552,48 @@ async def test_the_approvals_to_give_again_are_counted(
     line = "Documentos que habías aprobado y vuelven a esperar tu aprobación: 1."
     assert (line in said) is approved
     assert ("admin docs review" in said) is approved
+
+
+_UNRECORDED = {
+    1: ("1 archivo del respaldo no tenía registro y no se restauró: sigue dentro de ese respaldo."),
+    2: (
+        "2 archivos del respaldo no tenían registro y no se restauraron: siguen dentro de ese "
+        "respaldo."
+    ),
+}
+
+
+@pytest.mark.parametrize("files", [0, 1, 2])
+async def test_the_files_with_no_row_are_counted_and_never_named(
+    household: Household, monkeypatch: pytest.MonkeyPatch, files: int
+) -> None:
+    documents = settings.documents_dir
+    content = b"zz-canary-stored-during-the-backup"
+    sha256 = hashlib.sha256(content).hexdigest()
+    late = [documents / "originals" / f"{sha256}.md", documents / "queue" / ".staging-0f0f.md"]
+    save = run.restic.save
+
+    async def write_then_save(*args: object, **kwargs: object) -> object:
+        for path in late[:files]:
+            path.write_bytes(content)
+        return await save(*args, **kwargs)  # type: ignore[arg-type]  # passed through untouched
+
+    with monkeypatch.context() as patch:
+        patch.setattr(run.restic, "save", write_then_save)
+        await back_up()
+    await db.close_db()
+    for path in late[:files]:
+        path.unlink()  # a lost disk: only the backup has it now
+
+    code, said = await _command()
+
+    assert code == 0
+    assert [line for line in _UNRECORDED.values() if line in said] == (
+        [_UNRECORDED[files]] if files else []
+    )
+    assert ("no se restaur" in said) is bool(files)
+    assert sha256 not in said
+    assert "staging" not in said
 
 
 async def test_a_damaged_register_here_asks_for_help(household: Household) -> None:
