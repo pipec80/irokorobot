@@ -305,6 +305,38 @@ async def test_a_document_deleted_after_the_backup_is_not_counted_as_unrecorded(
     assert not (settings.documents_dir / ORIGINALS_DIR / f"{DOCUMENT_HASH}.md").exists()
 
 
+# --- what stops a restore and what is only to be reviewed -----------------------------------------
+
+
+def _write_past_the_checks(database: Path, statement: str) -> None:
+    """A write no code of ours makes: foreign keys off, as a hand on the file has them."""
+    with closing(sqlite3.connect(database, isolation_level=None)) as connection:
+        connection.execute(statement)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE entities SET created_at = '2026-01-01'",
+        "UPDATE document_sources SET loaded_by_entity_id = 999999",
+    ],
+    ids=["a time outside the format", "a row that points at nothing"],
+)
+async def test_a_detail_to_review_does_not_stop_the_restore_of_a_lost_disk(
+    household: Household, statement: str
+) -> None:
+    await db.close_db()
+    _write_past_the_checks(settings.brain_db_path, statement)
+    await back_up()
+    await db.close_db()
+    shutil.rmtree(settings.brain_db_path.parent)
+
+    report = await restore()
+
+    assert report.to_review is True
+    assert count_rows("entities") >= 1
+
+
 # --- an approval does not survive a restore -------------------------------------------------------
 
 

@@ -130,12 +130,14 @@ class RestoreReport:
         waiting: Deletions an identity key still holds back (``iroko-admin`` says the same).
         reapproval: Documents that were approved and wait for the owner's approval again.
         unrecorded: Files of the backup with no row or live job, so not restored.
+        to_review: The restored database has details that ``just db-health`` shows.
     """
 
     aside: tuple[Path, ...]
     waiting: int
     reapproval: int
     unrecorded: int
+    to_review: bool
 
 
 def advice(reason: BackupFailure) -> str:
@@ -364,7 +366,9 @@ async def _replace(prepared: PreparedRestore, actor_label: str, now: datetime) -
     finally:
         if not complete:
             await _put_back()
-    return RestoreReport(aside, brought.waiting, brought.reapproval, brought.unrecorded)
+    return RestoreReport(
+        aside, brought.waiting, brought.reapproval, brought.unrecorded, brought.to_review
+    )
 
 
 async def apply_restore(

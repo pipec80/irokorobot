@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from server import db
 from server.exceptions import BackupError, BackupFailure
-from server.memory.db_health import check_health, health_failed
+from server.memory.db_health import check_health, health_damaged, health_failed
 from server.memory.deletion_register import (
     highest_ids,
     register_path,
@@ -38,11 +38,13 @@ class BroughtUp:
         reapproval: Documents that were approved and wait for the owner's approval again.
         unrecorded: Files of the backup that no row or live job holds, removed from the restored
             tree.
+        to_review: The health check counted a fault that is not damage.
     """
 
     waiting: int
     reapproval: int
     unrecorded: int
+    to_review: bool
 
 
 async def _raise_ids(previous_ids: Mapping[str, int] | None, *, register_missing: bool) -> None:
@@ -77,7 +79,7 @@ async def bring_up_to_date(
         What still waits for the owner.
 
     Raises:
-        BackupError: ``unhealthy`` for a report with faults.
+        BackupError: ``unhealthy`` for a damaged database; any other fault is only reported.
         BrainMemoryError: If it cannot be opened, migrated or replayed.
         OSError: If the restored documents cannot be looked at.
     """
@@ -91,6 +93,7 @@ async def bring_up_to_date(
         reapproval = await return_approved_to_review(conn)
     unrecorded = await drop_unheld_documents()
     waiting = await waiting_deletions()
-    if health_failed(await check_health(db.get_conn())):
+    report = await check_health(db.get_conn())
+    if health_damaged(report):
         raise BackupError(BackupFailure.UNHEALTHY)
-    return BroughtUp(waiting, reapproval, unrecorded)
+    return BroughtUp(waiting, reapproval, unrecorded, health_failed(report))

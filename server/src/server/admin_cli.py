@@ -32,7 +32,13 @@ from server.backup.run import advice, last_backup_at, remove_leftover_restoring,
 from server.backup.workers import finish_despite_cancel
 from server.cognition.clock import utc_now
 from server.conversation_admin import export_records, summary_line
-from server.exceptions import AdminPinError, BackupError, BrainMemoryError, ExportPlaceError
+from server.exceptions import (
+    AdminPinError,
+    BackupError,
+    BackupFailure,
+    BrainMemoryError,
+    ExportPlaceError,
+)
 from server.memory.admin_audit import (
     AdminActorRole,
     AdminOperationKind,
@@ -103,7 +109,7 @@ from server.settings import settings
 from server.timestamps import instant_text
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable
+    from collections.abc import Awaitable, Callable
 
 __all__ = ["main", "run_admin_command"]
 
@@ -111,6 +117,10 @@ _PROBE_TIMEOUT_S = 2.0
 _BACKUP_STARTING: Final = "Respaldando: puede tardar unos minutos, no desconectes el disco."
 _BACKUP_INTERRUPTED: Final = (
     "Respaldo interrumpido: espera a que termine el paso en curso y no desconectes el disco."
+)
+_CHECK_INTERRUPTED: Final = (
+    "Revisión del repositorio interrumpida: el respaldo ya quedó guardado. Espera a que termine "
+    "el paso en curso y no desconectes el disco."
 )
 _CONFIRM = "SI"  # the typed confirmation word, not a secret
 _MAX_PIN_TRIES = 3
@@ -936,13 +946,28 @@ async def _backup_age(now: str) -> str:
     return f"hace {days} {'día' if days == 1 else 'días'}"
 
 
+def _unchecked_line(reason: BackupFailure) -> str:
+    """What to say about the check of a repository, once the backup is saved."""
+    if reason is BackupFailure.CHECK_FAILED:
+        return advice(reason)
+    return f"No se pudo terminar la revisión del repositorio ({reason.value}). {advice(reason)}"
+
+
 async def _backup(write_text: WriteText, now: str) -> int:
-    """Save one backup now: no PIN (D-5), no migration and no replay of the register.
+    """Save one backup now and check the repository: no PIN (D-5), no migration and no replay.
 
     The database is saved as it is, whatever its schema, so it can be saved before an update.
     This is the one backup that creates the repository when there is none (D-11), and it says so:
-    a repository that appears on another drive must not go unnoticed.
+    a repository that appears on another drive must not go unnoticed. It is also the one that has
+    restic check the repository; the backup is reported before, so nothing that happens to the
+    check hides it.
     """
+    saved: list[str] = []
+
+    def tell_saved(snapshot_id: str) -> None:
+        saved.append(snapshot_id)
+        write_text(f"Respaldo guardado ({snapshot_id[:8]}).")
+
     write_text(_BACKUP_STARTING)
     await db.open_db(optimize=False)  # nothing is written to it but the instant of the success
     try:
@@ -953,18 +978,25 @@ async def _backup(write_text: WriteText, now: str) -> int:
                 "Se creó un repositorio nuevo en el disco de respaldo: si no lo esperabas, "
                 "revisa que sea el disco correcto."
             ),
+            on_saved=tell_saved,
+            check_repository=True,
         )
-        snapshot_id = await _announcing_interruption(saving, write_text)
+        await _announcing_interruption(
+            saving, lambda: write_text(_CHECK_INTERRUPTED if saved else _BACKUP_INTERRUPTED)
+        )
     except BackupError as exc:
-        write_text(f"No se hizo el respaldo ({exc.reason.value}). {advice(exc.reason)}")
+        if saved:
+            write_text(_unchecked_line(exc.reason))
+        else:
+            write_text(f"No se hizo el respaldo ({exc.reason.value}). {advice(exc.reason)}")
         return 1
     finally:
         await db.close_db()
-    write_text(f"Respaldo guardado ({snapshot_id[:8]}).")
+    write_text("Repositorio revisado.")
     return 0
 
 
-async def _announcing_interruption(work: Awaitable[str], write_text: WriteText) -> str:
+async def _announcing_interruption(work: Awaitable[str], announce: Callable[[], None]) -> str:
     """Await ``work``; on a Ctrl+C say so at once, not only when the step in course ends.
 
     Raises:
@@ -974,7 +1006,7 @@ async def _announcing_interruption(work: Awaitable[str], write_text: WriteText) 
     try:
         await asyncio.wait({running})
     except asyncio.CancelledError:
-        write_text(_BACKUP_INTERRUPTED)
+        announce()
         running.cancel()
         await finish_despite_cancel(running)
         raise

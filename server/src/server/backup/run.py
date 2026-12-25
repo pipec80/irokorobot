@@ -77,6 +77,9 @@ _ADVICE: Final = {
         "Revisa el disco de respaldo, el espacio libre y la carpeta de datos, y vuelve a "
         "intentarlo."
     ),
+    BackupFailure.CHECK_FAILED: (
+        "El repositorio del disco de respaldo no pasó la revisión: usa otro disco."
+    ),
     BackupFailure.BUSY: "Hay otro respaldo o una restauración en curso: espera a que termine.",
 }
 
@@ -228,6 +231,8 @@ async def run_backup(
     now: datetime,
     create_repository: bool = False,
     on_created: Callable[[], None] | None = None,
+    on_saved: Callable[[str], None] | None = None,
+    check_repository: bool = False,
 ) -> str:
     """Back up the open database and the files beside it, one run at a time.
 
@@ -239,13 +244,17 @@ async def run_backup(
         create_repository: Create the repository when there is none. Only a backup asked for by
             hand passes ``True`` (D-11).
         on_created: Called when this run created the repository, so a person can be told.
+        on_saved: Called with the snapshot id as soon as the backup exists, before any check.
+        check_repository: Have restic check the repository afterwards, still under the lock. Only
+            a backup asked for by hand does.
 
     Returns:
         The snapshot id.
 
     Raises:
         BackupError: With a closed reason (``busy`` when another process holds the backup lock);
-            no success is recorded then.
+            no success is recorded then, unless the error comes from the check: ``on_saved`` had
+            been called by then.
         BrainMemoryError: If the database is not open.
     """
     config = restic.config_from_settings()
@@ -257,6 +266,11 @@ async def run_backup(
             on_created()
         try:
             staged = await stage_snapshot(staging_folder(), now=now)
-            return await finish_despite_cancel(_save(config, staged, now))
+            snapshot_id = await finish_despite_cancel(_save(config, staged, now))
         finally:
             await remove_or_report(staging_folder())
+        if on_saved is not None:
+            on_saved(snapshot_id)
+        if check_repository:
+            await restic.verify(config)
+        return snapshot_id

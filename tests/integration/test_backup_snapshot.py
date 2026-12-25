@@ -328,6 +328,17 @@ async def test_without_documents_only_the_root_is_saved(
     assert staged.paths == (staged.root,)
 
 
+async def test_a_row_that_points_at_nothing_does_not_stop_the_backup(
+    household: Household, tmp_path: Path
+) -> None:
+    with closing(sqlite3.connect(household.data / "omnibot.db", isolation_level=None)) as off:
+        off.execute("UPDATE document_sources SET loaded_by_entity_id = 999999")  # foreign keys off
+
+    staged = await stage_snapshot(tmp_path / "staging", now=NOW)
+
+    assert (staged.root / "omnibot.db").is_file()
+
+
 async def test_an_unreadable_register_leaves_no_staging_behind(
     household: Household, tmp_path: Path
 ) -> None:

@@ -26,7 +26,7 @@ from server.exceptions import BackupError, BackupFailure
 from server.settings import checked_backup_paths, settings
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
 __all__ = [
     "ResticConfig",
@@ -49,6 +49,8 @@ _EXIT_FAILURES: Final = {
     11: BackupFailure.REPOSITORY_LOCKED,
     12: BackupFailure.WRONG_PASSWORD,
 }
+# `restic check` ends with 1 when it looked and found the repository wrong.
+_CHECK_FAILURES: Final = {**_EXIT_FAILURES, 1: BackupFailure.CHECK_FAILED}
 # Far above what the household data needs on a USB drive (seconds to minutes): it exists so that
 # a restic stuck on a failing drive ends some day, and the next try can run.
 _TIMEOUT_S: Final = 3600.0
@@ -162,7 +164,7 @@ def _program(executable: str) -> str:
     raise BackupError(BackupFailure.RESTIC_MISSING)
 
 
-def _run(config: ResticConfig, args: Sequence[str]) -> str:
+def _run(config: ResticConfig, args: Sequence[str], failures: Mapping[int, BackupFailure]) -> str:
     """Run one restic command to its end and return what it printed; blocking.
 
     Raises:
@@ -192,13 +194,15 @@ def _run(config: ResticConfig, args: Sequence[str]) -> str:
         raise BackupError(BackupFailure.FAILED) from None
     if done.returncode != 0:
         logger.info("restic %s ended with exit code %d", args[0], done.returncode)
-        raise BackupError(_EXIT_FAILURES.get(done.returncode, BackupFailure.FAILED))
+        raise BackupError(failures.get(done.returncode, BackupFailure.FAILED))
     return done.stdout
 
 
-async def _call(config: ResticConfig, *args: str) -> str:
+async def _call(
+    config: ResticConfig, *args: str, failures: Mapping[int, BackupFailure] = _EXIT_FAILURES
+) -> str:
     # Even cancelled, it returns only once restic ended: restic reads or writes the staged data.
-    return await in_thread(_run, config, args)
+    return await in_thread(_run, config, args, failures)
 
 
 async def _require_version(config: ResticConfig) -> None:
@@ -353,7 +357,8 @@ async def verify(config: ResticConfig) -> None:
         config: The configuration.
 
     Raises:
-        BackupError: If the check does not pass or cannot run.
+        BackupError: ``check_failed`` when restic found the repository wrong; another reason when
+            the check could not be run or did not end.
     """
     await _require_version(config)
-    await _call(config, "check")
+    await _call(config, "check", failures=_CHECK_FAILURES)

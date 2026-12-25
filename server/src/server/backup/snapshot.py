@@ -20,6 +20,7 @@ import sqlite_vec
 from server import db
 from server.backup.workers import finish_despite_cancel, in_thread, remove_or_report
 from server.exceptions import BackupError, BackupFailure, BrainMemoryError
+from server.memory.db_health import is_damaged
 from server.memory.deletion_register import REGISTER_FILENAME, last_seq, register_path
 from server.memory.document_originals import ORIGINALS_DIR
 from server.memory.document_queue_files import QUEUE_DIR
@@ -91,7 +92,7 @@ def _strip_biometrics(database: Path) -> int:
         The copy's own schema version.
 
     Raises:
-        BackupError: If the copy stays in WAL mode or does not pass the integrity check.
+        BackupError: If the copy stays in WAL mode or is damaged.
         sqlite3.Error: If SQLite cannot complete a step.
     """
     with closing(sqlite3.connect(database, isolation_level=None)) as copy:
@@ -107,7 +108,7 @@ def _strip_biometrics(database: Path) -> int:
             if table in found:
                 copy.execute(f"DELETE FROM {table}")  # noqa: S608 - a fixed name
         copy.execute("VACUUM")
-        if copy.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+        if is_damaged(copy):  # a restore would refuse it
             raise BackupError(BackupFailure.UNHEALTHY)
         return int(copy.execute("PRAGMA user_version").fetchone()[0])
 

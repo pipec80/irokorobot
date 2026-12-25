@@ -14,7 +14,9 @@ from typing import TYPE_CHECKING
 import pytest
 from server.admin_cli import AdminRequest, run_admin_command
 from server.backup import restic, run
+from server.backup.lock import backup_lock
 from server.backup.snapshot import staging_folder
+from server.exceptions import BackupError, BackupFailure
 from server.memory.meta import set_flag
 from server.settings import settings
 from server.timestamps import instant_text
@@ -29,7 +31,7 @@ from tests.support.backup_home import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
     from pathlib import Path
 
 pytestmark = pytest.mark.integration
@@ -165,6 +167,104 @@ async def test_a_failed_backup_by_hand_says_what_to_do(
     assert not db.is_open()
 
 
+# --- the repository is checked after a backup by hand ---------------------------------------------
+
+_CHECKED = "Repositorio revisado."
+_CHECK_FAILED = "El repositorio del disco de respaldo no pasó la revisión: usa otro disco."
+_UNFINISHED = "No se pudo terminar la revisión del repositorio"
+_CHECK_INTERRUPTED = (
+    "Revisión del repositorio interrumpida: el respaldo ya quedó guardado. Espera a que termine "
+    "el paso en curso y no desconectes el disco."
+)
+
+
+async def test_a_backup_by_hand_checks_the_repository(home: BackupHome) -> None:
+    code, lines = await _admin("backup")
+
+    assert code == 0
+    assert home.fake.commands()[-1] == "check"
+    said = _after_the_database_line(lines)
+    assert said.index("Respaldo guardado") < said.index(_CHECKED)
+
+
+async def test_a_repository_that_fails_the_check_is_said_after_the_saved_backup(
+    home: BackupHome, tmp_path: Path
+) -> None:
+    home.plug_in_repository()
+    home.fake.script(exits={"check": 1}, says="zz-canary-restic-output")
+
+    code, lines = await _admin("backup")
+
+    assert code == 1
+    said = _after_the_database_line(lines)
+    assert said.index("Respaldo guardado") < said.index(_CHECK_FAILED)
+    assert _CHECKED not in said
+    assert "No se hizo el respaldo" not in said
+    assert "zz-canary" not in said
+    assert str(tmp_path) not in said
+    assert recorded_success(home.database) == instant_text(NOW)
+
+
+@pytest.mark.parametrize("cut", ["too slow", "locked"])
+async def test_a_check_that_does_not_end_keeps_the_report_of_the_backup(
+    home: BackupHome, monkeypatch: pytest.MonkeyPatch, cut: str
+) -> None:
+    home.plug_in_repository()
+    if cut == "too slow":
+        monkeypatch.setattr(restic, "_TIMEOUT_S", 10.0)
+        home.fake.script(sleep_on="check", sleep_s=13)
+    else:
+        home.fake.script(exits={"check": 11})
+
+    code, lines = await _admin("backup")
+
+    assert code == 1
+    said = _after_the_database_line(lines)
+    assert said.index("Respaldo guardado") < said.index(_UNFINISHED)
+    assert "usa otro disco" not in said
+    assert "No se hizo el respaldo" not in said
+
+
+async def test_a_check_cut_by_hand_keeps_the_report_and_the_lock(home: BackupHome) -> None:
+    home.plug_in_repository()
+    home.fake.script(sleep_on="check", sleep_s=6)
+    lines: list[str] = []
+    running = asyncio.ensure_future(
+        run_admin_command(
+            AdminRequest(command="backup"),
+            read_text=_nobody,
+            read_secret=_nobody,
+            write_text=lines.append,
+            now=instant_text(NOW),
+        )
+    )
+    async with asyncio.timeout(60):
+        while "check" not in home.fake.commands():
+            await asyncio.sleep(0.05)
+    with pytest.raises(BackupError):
+        async with backup_lock():  # the check is under the backup's lock
+            pytest.fail("the lock was free")
+
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+
+    said = _after_the_database_line(lines)
+    assert "Respaldo guardado" in said
+    assert _CHECK_INTERRUPTED in said
+    assert "Respaldo interrumpido" not in said
+
+
+async def test_the_other_backups_do_not_check_the_repository(home: BackupHome) -> None:
+    await db.open_db()
+    try:
+        await run.run_backup(now=NOW, create_repository=True)
+    finally:
+        await db.close_db()
+
+    assert "check" not in home.fake.commands()
+
+
 async def test_admin_backup_with_the_drive_unplugged_says_so(
     home: BackupHome, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -211,11 +311,15 @@ async def test_an_interrupted_backup_by_hand_says_so_at_once_and_waits(
     started, release = threading.Event(), threading.Event()
     real = restic._run
 
-    def held(config: restic.ResticConfig, args: Sequence[str]) -> str:
+    def held(
+        config: restic.ResticConfig,
+        args: Sequence[str],
+        failures: Mapping[int, BackupFailure],
+    ) -> str:
         if args[0] == "backup":
             started.set()
             assert release.wait(30)
-        return real(config, args)
+        return real(config, args, failures)
 
     monkeypatch.setattr(restic, "_run", held)
     lines: list[str] = []

@@ -7,11 +7,12 @@ Canaries only.
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from datetime import timedelta
 import hashlib
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 from typing import TYPE_CHECKING
@@ -551,7 +552,10 @@ async def test_the_approvals_to_give_again_are_counted(
     assert code == 0
     line = "Documentos que habías aprobado y vuelven a esperar tu aprobación: 1."
     assert (line in said) is approved
-    assert ("admin docs review" in said) is approved
+    assert ("`just admin docs pending`" in said) is approved
+    assert ("`just admin docs review <número>`" in said) is approved
+    if approved:
+        assert said.index("docs pending") < said.index("docs review")
 
 
 _UNRECORDED = {
@@ -594,6 +598,39 @@ async def test_the_files_with_no_row_are_counted_and_never_named(
     assert ("no se restaur" in said) is bool(files)
     assert sha256 not in said
     assert "staging" not in said
+
+
+_TO_REVIEW = "La base restaurada tiene detalles por revisar: mira `just db-health`."
+
+
+@pytest.mark.parametrize("untidy", [True, False])
+async def test_a_base_with_details_is_restored_and_says_so(
+    household: Household, untidy: bool
+) -> None:
+    if untidy:
+        with closing(sqlite3.connect(settings.brain_db_path, isolation_level=None)) as off:
+            off.execute("UPDATE entities SET created_at = '2026-01-01'")
+        await back_up()
+        await db.close_db()
+
+    code, said = await _command()
+
+    assert code == 0
+    assert "Restauración terminada." in said
+    assert (_TO_REVIEW in said) is untidy
+    assert "entities" not in said
+
+
+@pytest.mark.parametrize("references, times", [(3, "3 veces"), (5, "5 veces"), (1, "1 vez")])
+async def test_the_voice_is_asked_as_many_times_as_the_server_needs(
+    household: Household, monkeypatch: pytest.MonkeyPatch, references: int, times: str
+) -> None:
+    monkeypatch.setattr(settings, "speaker_min_reference_count", references)
+
+    code, said = await _command()
+
+    assert code == 0
+    assert f"`just speaker-auth-demo --enroll` {times} (voz)." in said
 
 
 async def test_a_damaged_register_here_asks_for_help(household: Household) -> None:

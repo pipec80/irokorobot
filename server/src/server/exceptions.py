@@ -248,6 +248,7 @@ class BackupFailure(StrEnum):
     SCHEMA_TOO_NEW = "schema_too_new"
     DATABASE_IN_USE = "database_in_use"
     RESTORE_STUCK = "restore_stuck"
+    CHECK_FAILED = "check_failed"
     BUSY = "busy"
 
 

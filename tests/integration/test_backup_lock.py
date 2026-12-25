@@ -310,7 +310,7 @@ def _hold_at(step: str, monkeypatch: pytest.MonkeyPatch) -> _Hold:
             return _held_call(monkeypatch, snapshot, "_strip_biometrics")
         case "restic":
             return _held_call(
-                monkeypatch, restic, "_run", lambda _config, args: args[0] == "backup"
+                monkeypatch, restic, "_run", lambda _config, args, _failures: args[0] == "backup"
             )
         case _:  # the removal of the staged copy, after restic
             return _held_call(

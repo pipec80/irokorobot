@@ -138,14 +138,19 @@ def _tell_restored(report: RestoreReport, write_text: Callable[[str], None]) -> 
     if report.reapproval:
         write_text(
             "Documentos que habías aprobado y vuelven a esperar tu aprobación: "
-            f"{report.reapproval}. Revísalos con `just admin docs review`."
+            f"{report.reapproval}. Mira cuáles son con `just admin docs pending` y apruébalos "
+            "con `just admin docs review <número>`."
         )
     if report.unrecorded:
         write_text(_unrecorded_line(report.unrecorded))
     write_text("Vuelve a enrolar tu cara y tu voz.")
+    if report.to_review:
+        write_text("La base restaurada tiene detalles por revisar: mira `just db-health`.")
+    references = settings.speaker_min_reference_count  # fewer and the voice is never verified
     write_text(
         "Arranca el servidor con `just run-server` y luego usa `just onboard` (cara) y "
-        "`just speaker-auth-demo --enroll` (voz)."
+        f"`just speaker-auth-demo --enroll` {references} {'vez' if references == 1 else 'veces'} "
+        "(voz)."
     )
     if report.waiting:
         write_text(waiting_warning(report.waiting))

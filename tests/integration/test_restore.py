@@ -406,7 +406,7 @@ def _on_the_replay(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _on_an_unhealthy_report(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(restore_database, "health_failed", lambda _: True)
+    monkeypatch.setattr(restore_database, "health_damaged", lambda _: True)
 
 
 def _on_the_audit(monkeypatch: pytest.MonkeyPatch) -> None:
