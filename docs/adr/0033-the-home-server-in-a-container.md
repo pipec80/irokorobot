@@ -167,6 +167,9 @@ it goes further than the text above:
   again automatically, because with a lost disk there is nothing to compare with.
 - **A cut restore** is described by one file beside the database, with no path in it; `db.open_db` refuses
   while it exists.
+- **Only a damaged file stops a backup or a restore** (`integrity_check`). The other faults of
+  `just db-health`, a row that points at nothing included, are told and the restore goes on: refusing them
+  could leave a home with no usable backup. `just backup` also has restic read back all the saved data.
 
 ## Not decided here
 

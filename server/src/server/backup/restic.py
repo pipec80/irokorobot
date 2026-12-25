@@ -351,7 +351,7 @@ async def fetch(config: ResticConfig, snapshot: str, target: Path) -> None:
 
 
 async def verify(config: ResticConfig) -> None:
-    """Have restic check the repository.
+    """Have restic check the repository, reading every saved byte: a drive can lose data in silence.
 
     Args:
         config: The configuration.
@@ -361,4 +361,4 @@ async def verify(config: ResticConfig) -> None:
             the check could not be run or did not end.
     """
     await _require_version(config)
-    await _call(config, "check", failures=_CHECK_FAILURES)
+    await _call(config, "check", "--read-data", failures=_CHECK_FAILURES)

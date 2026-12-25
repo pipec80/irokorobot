@@ -78,7 +78,8 @@ _ADVICE: Final = {
         "intentarlo."
     ),
     BackupFailure.CHECK_FAILED: (
-        "El repositorio del disco de respaldo no pasó la revisión: usa otro disco."
+        "El repositorio del disco de respaldo no pasó la revisión: vuelve a conectar el disco y "
+        "repite. Si sigue así, usa otro disco."
     ),
     BackupFailure.BUSY: "Hay otro respaldo o una restauración en curso: espera a que termine.",
 }

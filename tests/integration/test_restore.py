@@ -1016,5 +1016,15 @@ async def test_with_the_real_restic(
                 size,
             )
         sys.stdout.write(caplog.messages[-1] + "\n")
+
+        # A drive that loses data in silence: one byte of the largest file, the size unchanged.
+        pack = max((home.repository / "data").rglob("*"), key=lambda path: path.stat().st_size)
+        damaged = bytearray(pack.read_bytes())
+        damaged[len(damaged) // 2] ^= 0xFF
+        pack.chmod(0o600)
+        pack.write_bytes(damaged)
+        with pytest.raises(BackupError) as caught:
+            await restic.verify(config)
+        assert caught.value.reason is BackupFailure.CHECK_FAILED
     finally:
         await db.close_db()

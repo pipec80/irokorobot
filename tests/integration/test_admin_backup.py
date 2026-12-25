@@ -170,7 +170,10 @@ async def test_a_failed_backup_by_hand_says_what_to_do(
 # --- the repository is checked after a backup by hand ---------------------------------------------
 
 _CHECKED = "Repositorio revisado."
-_CHECK_FAILED = "El repositorio del disco de respaldo no pasó la revisión: usa otro disco."
+_CHECK_FAILED = (
+    "El repositorio del disco de respaldo no pasó la revisión: vuelve a conectar el disco y repite. "
+    "Si sigue así, usa otro disco."
+)
 _UNFINISHED = "No se pudo terminar la revisión del repositorio"
 _CHECK_INTERRUPTED = (
     "Revisión del repositorio interrumpida: el respaldo ya quedó guardado. Espera a que termine "

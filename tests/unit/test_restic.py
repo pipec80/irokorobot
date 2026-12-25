@@ -241,12 +241,13 @@ async def test_fetch_refuses_what_is_not_a_snapshot_id(
     assert fake.calls() == []
 
 
-async def test_verify_runs_the_check(config: ResticConfig, fake: FakeRestic) -> None:
+async def test_verify_reads_the_saved_data(config: ResticConfig, fake: FakeRestic) -> None:
     await restic.ensure_repository(config)
 
     await restic.verify(config)
 
     assert fake.commands()[-1] == "check"
+    assert "--read-data" in fake.calls()[-1].args  # without it only the files' presence is checked
 
 
 async def test_a_restic_that_never_ends_is_stopped(

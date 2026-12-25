@@ -1464,7 +1464,7 @@ exports, and the password itself.
    ```
 
    It creates the repository and says so. If it says that again another day, the drive is not the one
-   you think. It ends by checking the whole repository; run it by hand now and then (once a month),
+   you think. It ends by reading and checking everything saved on the drive; run it by hand now and then (once a month),
    because the daily backup does not check the drive.
 6. `BACKUP_ENABLED=true`, and start the server.
 
@@ -1480,9 +1480,9 @@ exports, and the password itself.
   `BACKUP_ENABLED=false` for that start.
 - `just db-health` ends with «Último respaldo: hace N días» or «Último respaldo: nunca».
 - **Before you take the drive out,** eject it from the taskbar. Not while a backup runs.
-- After saving, `just backup` checks the drive's repository: «Repositorio revisado.» «…no pasó la revisión:
-  usa otro disco.» means exactly that: back up to another drive the same day. «No se pudo terminar la
-  revisión…» leaves the backup saved; try again.
+- After saving, `just backup` checks the drive's repository: «Repositorio revisado.» «…no pasó la revisión»:
+  plug the drive in again and repeat; if it says it again, back up to another drive the same day. «No se pudo
+  terminar la revisión…» leaves the backup saved: do what the message says and try again.
 - `just backup` works with the switch off too. The server must be stopped, and stays stopped until
   the command ends: a start in the middle is refused.
 
