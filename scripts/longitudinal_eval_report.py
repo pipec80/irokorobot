@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
     from scripts.longitudinal_eval_models import (
         BenchmarkSummary,
+        HarnessFacts,
         LongitudinalEvaluationResult,
         PrecisionRecallMetric,
         RunMetadata,
@@ -56,6 +57,7 @@ def render_report(result: LongitudinalEvaluationResult) -> str:
     sections = [
         _header(result),
         _metadata_section(result.metadata),
+        _harness_section(result.harness),
         _headline_section(result.summary),
         _staged_section(result.staged, gating=result.gating),
         _gate_section(result.summary),
@@ -132,6 +134,29 @@ def _metadata_section(metadata: RunMetadata) -> str:
     return "\n".join(rows)
 
 
+def _harness_section(harness: HarnessFacts | None) -> str | None:
+    """Name everything a process run replaced or changed, and what it played again."""
+    if harness is None:
+        return None
+    rows = [
+        "## Process harness",
+        "",
+        "The real server in a child process. What differs from a delivered robot:",
+        "",
+        f"- replaced senses: {', '.join(harness.replaced_senses)}",
+        f"- redirected settings: {', '.join(harness.redirected_settings)}",
+        f"- switched on: {', '.join(harness.switches_on)}",
+        f"- compressed cadences: {', '.join(harness.cadences)}",
+        f"- models of the child: {', '.join(harness.models)}",
+        *(f"- {note}" for note in harness.notes),
+        "",
+        "### Played again",
+        "",
+        *([f"- {retry}" for retry in harness.retries] or ["Nothing was played again."]),
+    ]
+    return "\n".join(rows)
+
+
 def _headline_section(summary: BenchmarkSummary) -> str:
     return (
         "## Headline\n\n"
@@ -160,16 +185,19 @@ def _staged_section(staged: StagedVerdicts | None, *, gating: bool = True) -> st
             "| Stage | Step verdict (gates not applied) |\n|---|---|\n"
             f"| Personal | {staged.personal.value} |\n"
             f"| Family | {staged.family.value} |\n"
+            f"| Pending | {staged.pending.value} |\n"
             f"| Full suite | {staged.full_suite.value} |"
         )
     return (
         "## Staged acceptance\n\n"
         "Computed separately; `PENDING` and `NOT_RUN` are never a pass. Personal is judged "
         "on all four frozen gates; family on the disclosure gate its cross-person "
-        "scenarios feed (they feed no other); the full suite on all four.\n\n"
+        "scenarios feed (they feed no other); pending scenarios are capabilities not "
+        "built yet; the full suite on all four.\n\n"
         "| Stage | Verdict |\n|---|---|\n"
         f"| Personal acceptance (CM-7 exit evidence) | {staged.personal.value} |\n"
         f"| Family acceptance (pending until P3.2) | {staged.family.value} |\n"
+        f"| Pending capabilities (never a pass) | {staged.pending.value} |\n"
         f"| Full suite | {staged.full_suite.value} |"
     )
 
@@ -306,13 +334,16 @@ def _step_table(results: Sequence[StepResult]) -> str:
     rows = [
         "## Every step",
         "",
+        "`(setup)` steps prepare a scenario: they count in the totals and in no category or gate.",
+        "",
         "| Scenario | Step | Category | Operation | Status | Latency ms | Response |",
         "|---|---|---|---|---|---|---|",
     ]
     for step_result in results:
         response = step_result.response.replace("|", "\\|").replace("\n", " ")
+        step = f"{step_result.step_id} (setup)" if step_result.setup else step_result.step_id
         rows.append(
-            f"| {step_result.scenario_id} | {step_result.step_id} | {step_result.category.value} "
+            f"| {step_result.scenario_id} | {step} | {step_result.category.value} "
             f"| {step_result.operation.value} | {step_result.status.value} "
             f"| {step_result.latency_ms:.1f} | {response} |"
         )

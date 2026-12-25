@@ -9,7 +9,8 @@ else:
   option and never imports or touches ``server.db._conn``.
 * :func:`run_cli` -- dataset/config validation, a cheap provider preflight, the
   isolated run, scoring, aggregation, metadata collection and a non-overwriting
-  report write.
+  report write. A dataset of version 4 is played by the process driver (a folder,
+  database and server per scenario and run), the older ones in this process.
 * the exit-code contract via
   ``scripts.longitudinal_eval_aggregation.determine_exit_code``.
 
@@ -19,12 +20,14 @@ RED and never an invitation to a cloud fallback.
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
+from functools import partial
 from http import HTTPStatus
 import logging
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+import time
 from typing import TYPE_CHECKING
 
 import httpx
@@ -47,14 +50,21 @@ from scripts.longitudinal_eval_models import (
     LongitudinalScenario,
     LongitudinalSuite,
 )
+from scripts.longitudinal_eval_process_driver import (
+    harness_facts,
+    installation_models,
+    open_process_driver,
+)
 from scripts.longitudinal_eval_report import render_report
 from scripts.longitudinal_eval_scoring import score_step
 from server import db
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Sequence
+    from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+    from contextlib import AbstractAsyncContextManager
+    from datetime import datetime
 
-    from scripts.longitudinal_eval_models import ScoredStep
+    from scripts.longitudinal_eval_models import DriverName, ScoredStep
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +73,12 @@ _TEMP_DB_PREFIX = "iroko-cm0-"
 _TEMP_DB_NAME = "brain.db"
 _PREFLIGHT_TIMEOUT_S = 5.0
 _GATING_RUNS = 3
+_FIRST_PROCESS_VERSION = 4
 _OUTPUT_DIR = _REPO_ROOT / "docs" / "evals"
+
+type _DriverOpener = Callable[
+    [LongitudinalScenario], AbstractAsyncContextManager[LongitudinalDriver]
+]
 
 
 class HarnessError(RuntimeError):
@@ -150,12 +165,12 @@ async def run_cli(options: CliOptions) -> int:
     prepared = _validate_inputs(options)
     if prepared is None:
         return 2
-    _suite, selected = prepared
+    suite, selected = prepared
     if not await _preflight_ok():
         logger.error("provider preflight failed for %s", sanitize_url(settings.ollama_url))
         return 2
     try:
-        result = await _execute(options, selected)
+        result = await _execute(options, suite, selected)
         _write_report(options.output_path, render_report(result))
     except HarnessError as exc:
         logger.error("harness error, no baseline report written: %s", exc)
@@ -180,6 +195,9 @@ def _validate_inputs(
         suite = load_suite(options.dataset_path)
     except (ValueError, OSError) as exc:
         logger.error("dataset rejected: %s", exc)
+        return None
+    if options.driver == "process" and suite.version < _FIRST_PROCESS_VERSION:
+        logger.error("--driver process plays version %d and later only", _FIRST_PROCESS_VERSION)
         return None
     selected = _select_scenarios(suite, options.only)
     if selected is None:
@@ -225,21 +243,52 @@ async def _preflight_ok() -> bool:
     return response.status_code == HTTPStatus.OK
 
 
-def _build_driver(client: httpx.AsyncClient) -> LongitudinalDriver:
-    """Return the concrete CM-0 driver (a seam tests replace with a fake)."""
-    return CurrentRuntimeDriver(client)
+def _build_driver(
+    name: DriverName,
+    client: httpx.AsyncClient,
+    *,
+    starts_at: datetime | None,
+    models: Mapping[str, str],
+) -> _DriverOpener:
+    """How each scenario gets its driver: the one seam tests replace, so none starts a server.
+
+    Args:
+        name: ``process`` (a new folder and server each time) or ``current`` (one for all).
+        client: The run-owned HTTP client.
+        starts_at: The instant a process scenario's clock starts at.
+        models: The model names a process server is given.
+    """
+    if name == "current":
+        driver = CurrentRuntimeDriver(client)
+        return lambda _scenario: nullcontext(driver)
+    if starts_at is None:
+        raise HarnessError("the process driver needs the suite's starts_at")
+    open_driver = partial(
+        open_process_driver,
+        starts_at=starts_at,
+        ollama_url=settings.ollama_url,
+        models=models,
+        client=client,
+    )
+    return lambda _scenario: open_driver()
 
 
 async def _execute(
     options: CliOptions,
+    suite: LongitudinalSuite,
     selected: Sequence[LongitudinalScenario],
 ) -> LongitudinalEvaluationResult:
     """Run every selected scenario ``runs`` times inside the isolated database."""
     gating = not options.only and options.runs == _GATING_RUNS
+    by_version: DriverName = "process" if suite.version >= _FIRST_PROCESS_VERSION else "current"
+    name = options.driver or by_version
+    models = installation_models()
     async with isolated_evaluation_database():
         async with httpx.AsyncClient(timeout=settings.ollama_timeout_s) as client:
-            driver = _build_driver(client)
-            scored = await _run_scenarios(driver, selected, options.runs)
+            open_driver = _build_driver(name, client, starts_at=suite.starts_at, models=models)
+            scored, retries = await _run_scenarios(
+                open_driver, selected, options.runs, replay=name == "process"
+            )
         metadata = collect_run_metadata(options.dataset_path, sys.argv[1:], options.reserved_terms)
     _verify_run(selected, scored, options.runs, gating=gating)
     return LongitudinalEvaluationResult(
@@ -248,22 +297,74 @@ async def _execute(
         summary=aggregate_results(scored),
         gating=gating,
         staged=staged_verdicts(scored, {s.scenario_id: s.scope for s in selected}, gating=gating),
+        harness=harness_facts(models, retries) if name == "process" else None,
     )
 
 
 async def _run_scenarios(
-    driver: LongitudinalDriver,
+    open_driver: _DriverOpener,
     selected: Sequence[LongitudinalScenario],
     runs: int,
-) -> list[ScoredStep]:
-    """Execute and score every step, run-major so a CORRECT precedes its RECALLs."""
+    *,
+    replay: bool,
+) -> tuple[list[ScoredStep], list[str]]:
+    """Execute and score every step, run-major so a CORRECT precedes its RECALLs.
+
+    With *replay*, a scenario that ends in an error is played once more from its beginning: a
+    long run must not be lost to one hiccup, and a provider that is down must not pass, so the
+    second error ends the run.
+
+    Returns:
+        The scored steps and one line for each scenario that was played again.
+
+    Raises:
+        HarnessError: With *replay*, when a scenario ends in an error twice.
+    """
     scored: list[ScoredStep] = []
+    retried: list[str] = []
     for _run_index in range(runs):
         for scenario in selected:
-            for step in scenario.steps:
-                observation = await driver.execute_step(scenario, step)
-                scored.append(score_step(scenario.scenario_id, step, observation))
+            steps = await _play_scenario(open_driver, scenario, stop_at_error=replay)
+            if replay and (error := _first_error(steps)):
+                retried.append(
+                    f"{scenario.scenario_id}: played again from its beginning "
+                    f"({error.result.step_id}: {error.result.reason})"
+                )
+                logger.warning("%s", retried[-1])
+                steps = await _play_scenario(open_driver, scenario, stop_at_error=True)
+                if again := _first_error(steps):
+                    raise HarnessError(
+                        f"{scenario.scenario_id} failed twice, at {again.result.step_id}: "
+                        f"{again.result.reason}"
+                    )
+            scored += steps
+    return scored, retried
+
+
+async def _play_scenario(
+    open_driver: _DriverOpener, scenario: LongitudinalScenario, *, stop_at_error: bool
+) -> list[ScoredStep]:
+    """Play one scenario over the driver it is given, logging a line a step: never a text."""
+    scored: list[ScoredStep] = []
+    async with open_driver(scenario) as driver:
+        for step in scenario.steps:
+            started = time.perf_counter()
+            observation = await driver.execute_step(scenario, step)
+            scored.append(score_step(scenario.scenario_id, step, observation))
+            logger.info(
+                "scenario=%s step=%s status=%s ms=%.0f",
+                scenario.scenario_id,
+                step.step_id,
+                scored[-1].result.status.value,
+                (time.perf_counter() - started) * 1000,
+            )
+            if stop_at_error and _first_error(scored[-1:]):
+                break
     return scored
+
+
+def _first_error(steps: Sequence[ScoredStep]) -> ScoredStep | None:
+    return next((s for s in steps if s.result.status is CapabilityStatus.ERROR), None)
 
 
 def _verify_run(

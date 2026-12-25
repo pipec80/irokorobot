@@ -85,8 +85,8 @@ def _dataset_version(dataset_path: Path) -> DatasetVersion:
     """Return the ``version`` the dataset file declares, validated like the loader does.
 
     The metadata never sees the parsed suite (its only caller passes the path), so it
-    reads the key from the file itself. That keeps the frozen version-2 copy reporting
-    2 and the live dataset reporting 3, instead of a constant that is right for one.
+    reads the key from the file itself. That keeps each frozen copy reporting its own
+    version and the live dataset reporting 4, instead of a constant that is right for one.
 
     Args:
         dataset_path: The dataset file the run loaded.

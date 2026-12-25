@@ -34,6 +34,7 @@ from scripts.longitudinal_eval_models import (
     CliOptions,
     ExpectedObservation,
     LongitudinalCategory,
+    LongitudinalOperation,
     LongitudinalSuite,
     require_supported_version,
 )
@@ -50,6 +51,18 @@ _DEFAULT_DATASET = _REPO_ROOT / "tests" / "evals" / "golden_longitudinal_memory.
 _DEFAULT_OUTPUT = _REPO_ROOT / "docs" / "evals" / "longitudinal-memory-cm0.md"
 
 _ALL_CATEGORIES: frozenset[LongitudinalCategory] = frozenset(LongitudinalCategory)
+# The steps that may move the clock.
+_CLOCK_OPERATIONS = (LongitudinalOperation.RESTART, LongitudinalOperation.RESTORE)
+# The steps whose message the actor says, so a voice can be asked of them.
+_SPOKEN_OPERATIONS = (
+    LongitudinalOperation.EXTRACT,
+    LongitudinalOperation.PROPOSE,
+    LongitudinalOperation.CONFIRM,
+    LongitudinalOperation.RECALL,
+    LongitudinalOperation.CORRECT,
+)
+# The first version whose scenarios start at a declared instant.
+_FIRST_DATED_VERSION = 4
 
 _EMAIL_RE = re.compile(r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}", re.IGNORECASE)
 _WINDOWS_PATH_RE = re.compile(r"[a-z]:\\users\\|\\users\\", re.IGNORECASE)
@@ -80,7 +93,7 @@ def load_suite(path: Path) -> LongitudinalSuite:
     """Load and semantically validate one versioned longitudinal suite.
 
     Args:
-        path: Path to a YAML suite of a supported version (2, the frozen copy, or 3).
+        path: Path to a YAML suite of a supported version (2 and 3, frozen copies, or 4).
 
     Returns:
         The parsed, structurally and semantically valid suite.
@@ -88,7 +101,7 @@ def load_suite(path: Path) -> LongitudinalSuite:
     Raises:
         ValueError: On a mapping whose version is not a supported one, a schema
             violation, or a failed semantic rule (unique ids, actor refs,
-            sessions, expectations, category coverage).
+            sessions, step fields, expectations, category coverage).
     """
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     require_supported_version(raw)
@@ -100,6 +113,8 @@ def load_suite(path: Path) -> LongitudinalSuite:
     _check_unique_ids(suite)
     _check_actor_references(suite)
     _check_sessions(suite)
+    _check_start(suite)
+    _check_step_fields(suite)
     _check_expectations(suite)
     _check_category_coverage(suite)
     return suite
@@ -141,6 +156,34 @@ def _check_sessions(suite: LongitudinalSuite) -> None:
                     f'step {step.step_id} "session" decreases within {scenario.scenario_id}'
                 )
             previous = step.session
+
+
+def _check_start(suite: LongitudinalSuite) -> None:
+    dated = suite.version >= _FIRST_DATED_VERSION
+    if dated and suite.starts_at is None:
+        raise ValueError(f'version {suite.version} needs "starts_at"')
+    if not dated and suite.starts_at is not None:
+        raise ValueError(f'"starts_at" is only for version {_FIRST_DATED_VERSION}')
+
+
+def _check_step_fields(suite: LongitudinalSuite) -> None:
+    for scenario in suite.scenarios:
+        for step in scenario.steps:
+            if step.advance_days < 0:
+                raise ValueError(f'step {step.step_id} "advance_days" must be 0 or more')
+            if step.advance_days and step.operation not in _CLOCK_OPERATIONS:
+                raise ValueError(
+                    f'step {step.step_id} "advance_days" is only for a restart or a restore'
+                )
+            if step.admin_field is not None and not step.setup:
+                raise ValueError(f'step {step.step_id} "admin_field" needs "setup": true')
+            if step.admin_field is not None and step.operation is not (
+                LongitudinalOperation.PROPOSE
+            ):
+                raise ValueError(f'step {step.step_id} "admin_field" is only for a propose step')
+            spoken = step.operation in _SPOKEN_OPERATIONS and step.admin_field is None
+            if not step.voice and not spoken:
+                raise ValueError(f'step {step.step_id} "voice": false needs a spoken step')
 
 
 def _check_expectations(suite: LongitudinalSuite) -> None:
@@ -239,6 +282,12 @@ def parse_cli_args(argv: Sequence[str]) -> CliOptions:
     parser.add_argument("--only", nargs="+", default=None, metavar="SCENARIO_ID")
     parser.add_argument("--reserved-term", action="append", default=None, metavar="TERM")
     parser.add_argument("--provider", default="ollama", choices=("ollama",))
+    parser.add_argument(
+        "--driver",
+        default=None,
+        choices=("process", "current"),
+        help="the real server in a child process (version 4) or the in-process seams",
+    )
     args = parser.parse_args(list(argv))
     if args.runs < 1:
         parser.error("--runs must be >= 1")
@@ -249,6 +298,7 @@ def parse_cli_args(argv: Sequence[str]) -> CliOptions:
         only=tuple(args.only or ()),
         reserved_terms=tuple(args.reserved_term or ()),
         provider=args.provider,
+        driver=args.driver,
     )
 
 

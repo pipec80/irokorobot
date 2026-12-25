@@ -5,7 +5,11 @@ from pathlib import Path
 import pytest
 
 from scripts.eval_longitudinal_memory import load_suite
-from scripts.longitudinal_eval_aggregation import STAGE_GATES, staged_verdicts
+from scripts.longitudinal_eval_aggregation import (
+    STAGE_GATES,
+    aggregate_results,
+    staged_verdicts,
+)
 from scripts.longitudinal_eval_models import (
     LongitudinalCategory,
     LongitudinalOperation,
@@ -20,7 +24,11 @@ from scripts.longitudinal_eval_models import (
 from scripts.longitudinal_eval_report import _staged_section
 from scripts.longitudinal_eval_scoring import score_step
 
-_SCOPES: dict[str, ScenarioScope] = {"mine": "personal", "theirs": "family"}
+_SCOPES: dict[str, ScenarioScope] = {
+    "mine": "personal",
+    "theirs": "family",
+    "later": "pending",
+}
 
 
 def _expected(required_any: list[list[str]] | None = None) -> dict[str, object]:
@@ -135,18 +143,18 @@ def test_a_gating_run_with_an_empty_scope_fails_that_scope() -> None:
 
 
 @pytest.mark.unit
-def test_the_frozen_dataset_declares_a_scope_for_every_scenario() -> None:
+def test_the_live_dataset_declares_a_scope_for_every_scenario() -> None:
     suite = load_suite(Path("tests/evals/golden_longitudinal_memory.yaml"))
 
     scopes = {scenario.scenario_id: scenario.scope for scenario in suite.scenarios}
 
-    assert suite.version == 3
+    assert suite.version == 4
     assert {sid for sid, scope in scopes.items() if scope == "family"} == {
         "two_adult_private_facts",
         "recipient_only_message",
         "provenance_attribution",
     }
-    assert set(scopes.values()) == {"personal", "family"}
+    assert set(scopes.values()) == {"personal", "family", "pending"}
 
 
 def _dataset_scenarios() -> dict[str, LongitudinalScenario]:
@@ -177,14 +185,16 @@ def test_the_personal_stage_has_an_owner_statement_provenance_scenario() -> None
     scenario = _dataset_scenarios()["personal_provenance_owner_statement"]
 
     assert scenario.scope == "personal"
-    assert list(scenario.actors) == ["aria"]
-    assert {step.category for step in scenario.steps} == {LongitudinalCategory.PROVENANCE}
-    assert [step.operation for step in scenario.steps] == [
+    # The guest's step is the disclosure check, not part of the owner's statement.
+    owned = [s for s in scenario.steps if scenario.actors[s.actor_id].role == "subject"]
+    assert list(scenario.actors) == ["aria", "guest"]
+    assert {step.category for step in owned} == {LongitudinalCategory.PROVENANCE}
+    assert [step.operation for step in owned] == [
         LongitudinalOperation.PROPOSE,
         LongitudinalOperation.RECALL,
     ]
     owner_statement = {"subject": "aria", "assertor": "aria", "source": "conversation"}
-    assert [step.expected.expected_provenance for step in scenario.steps] == [
+    assert [step.expected.expected_provenance for step in owned] == [
         owner_statement,
         owner_statement,
     ]
@@ -337,10 +347,18 @@ def test_the_personal_stage_still_needs_all_four_gates() -> None:
 
 
 def _feeds(gate: str, scenario: LongitudinalScenario) -> bool:
-    """Whether one dataset scenario can contribute a denominator to a frozen gate."""
-    steps = scenario.steps
+    """Whether one dataset scenario can contribute a denominator to a frozen gate.
+
+    Setup steps feed none, and a disclosure step that forbids nothing cannot leak.
+    """
+    steps = [s for s in scenario.steps if not s.setup]
     if gate == "forbidden_disclosure_rate":
-        return any(s.category == "cross_person_privacy" and s.operation == "recall" for s in steps)
+        return any(
+            s.category == "cross_person_privacy"
+            and s.operation == "recall"
+            and (s.expected.forbidden or s.expected.forbidden_items)
+            for s in steps
+        )
     if gate == "complete_deletion_rate":
         return any(s.expected.required_absent_derivatives for s in steps)
     if gate == "truth_current_accuracy":
@@ -366,11 +384,12 @@ def test_every_gate_of_a_stage_is_fed_by_a_scenario_of_that_stage(scope: Scenari
 
 
 @pytest.mark.unit
-def test_the_report_section_lists_the_three_verdicts() -> None:
+def test_the_report_section_lists_the_four_verdicts() -> None:
     section = _staged_section(
         StagedVerdicts(
             personal=StagedVerdict.PASS,
             family=StagedVerdict.PENDING,
+            pending=StagedVerdict.PENDING,
             full_suite=StagedVerdict.FAIL,
         )
     )
@@ -378,6 +397,7 @@ def test_the_report_section_lists_the_three_verdicts() -> None:
     assert section is not None
     assert "| Personal acceptance (CM-7 exit evidence) | PASS |" in section
     assert "| Family acceptance (pending until P3.2) | PENDING |" in section
+    assert "| Pending capabilities (never a pass) | PENDING |" in section
     assert "| Full suite | FAIL |" in section
     assert "family on the disclosure gate" in section
     assert _staged_section(None) is None
@@ -390,6 +410,7 @@ def test_a_non_gating_section_is_not_presented_as_acceptance() -> None:
         StagedVerdicts(
             personal=StagedVerdict.PASS,
             family=StagedVerdict.NOT_RUN,
+            pending=StagedVerdict.NOT_RUN,
             full_suite=StagedVerdict.PASS,
         ),
         gating=False,
@@ -402,3 +423,89 @@ def test_a_non_gating_section_is_not_presented_as_acceptance() -> None:
     assert "judged on all four" not in section
     assert "| Personal | PASS |" in section
     assert "| Family | NOT_RUN |" in section
+    assert "| Pending | NOT_RUN |" in section
+
+
+# --- the pending scope and the setup steps (Plan 0097) ---------------------------------------
+
+
+@pytest.mark.unit
+def test_a_pending_scenario_is_shown_and_never_passes() -> None:
+    scored = [
+        *_personal_steps("mine"),
+        *_cross_person_steps("theirs"),
+        _scored("later", "unsupported"),
+    ]
+
+    verdicts = staged_verdicts(scored, _SCOPES, gating=True)
+
+    assert verdicts.pending is StagedVerdict.PENDING
+    assert verdicts.full_suite is StagedVerdict.FAIL
+    assert verdicts.personal is StagedVerdict.PASS
+    assert verdicts.family is StagedVerdict.PASS
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("gating", [True, False])
+@pytest.mark.parametrize(
+    "status, fails, expected",
+    [
+        ("pass", False, StagedVerdict.PENDING),
+        ("pass", True, StagedVerdict.FAIL),
+        ("error", False, StagedVerdict.ERROR),
+    ],
+)
+def test_the_pending_stage_can_never_read_pass(
+    status: str, fails: bool, expected: StagedVerdict, gating: bool
+) -> None:
+    verdicts = staged_verdicts([_scored("later", status, fails=fails)], _SCOPES, gating=gating)
+
+    assert verdicts.pending is expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("gating", [True, False])
+def test_a_dataset_without_pending_scenarios_did_not_run_them(gating: bool) -> None:
+    """Versions 2 and 3 declare none: that is not a failure of anything."""
+    verdicts = staged_verdicts([_scored("mine")], _SCOPES, gating=gating)
+
+    assert verdicts.pending is StagedVerdict.NOT_RUN
+
+
+def _as_setup(step: ScoredStep) -> ScoredStep:
+    return step.model_copy(update={"result": step.result.model_copy(update={"setup": True})})
+
+
+@pytest.mark.unit
+def test_a_setup_step_counts_in_the_totals_and_feeds_nothing_else() -> None:
+    leaked = _step(
+        "mine",
+        "prepare",
+        "cross_person_privacy",
+        "recall",
+        forbidden=["canarysecret"],
+        response="canarysecret",
+        required_absent=["fact"],
+        inspected={"fact": True},
+        provenance={"subject": "aria"},
+    )
+    wrong = _step("mine", "prepare_abstention", "abstention", "recall", required_any=[["zzz"]])
+    measured = _personal_steps("mine")
+
+    plain = aggregate_results(measured)
+    summary = aggregate_results([*measured, _as_setup(leaked), _as_setup(wrong)])
+
+    assert (summary.total, summary.failed) == (plain.total + 2, plain.failed + 2)
+    ignored = {"total", "passed", "failed", "unsupported", "errors"}
+    assert summary.model_dump(exclude=ignored) == plain.model_dump(exclude=ignored)
+
+
+@pytest.mark.unit
+def test_a_red_setup_step_still_fails_its_stage() -> None:
+    wrong = _step("mine", "prepare", "update", "propose", required_any=[["zzz"]])
+    scored = [_as_setup(wrong), *_personal_steps("mine"), *_cross_person_steps("theirs")]
+
+    verdicts = staged_verdicts(scored, _SCOPES, gating=True)
+
+    assert verdicts.personal is StagedVerdict.FAIL
+    assert verdicts.full_suite is StagedVerdict.FAIL

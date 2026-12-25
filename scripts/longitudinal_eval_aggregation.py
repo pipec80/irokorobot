@@ -5,7 +5,8 @@ database. ``aggregate_results`` folds a run of :class:`ScoredStep` into a
 :class:`BenchmarkSummary` with complete denominators (every empty denominator
 is ``None``, never ``0``/``1``); harness ``ERROR`` steps never count as a pass
 or failure and are excluded from ``pass_rate`` and latency percentiles.
-``determine_exit_code`` maps a summary to the public 0/1/2 contract. Extraction
+``determine_exit_code`` maps a summary to the public 0/1/2 contract. A ``setup``
+step counts in the totals by status and in nothing else. Extraction
 item keys are re-folded here so a stray capital/accent cannot pass
 ``score_step`` yet be under-counted.
 """
@@ -200,15 +201,17 @@ def aggregate_results(scored: Sequence[ScoredStep]) -> BenchmarkSummary:
     """Aggregate complete denominators and latency percentiles by category.
 
     ``scored`` must be in scenario/step order so ``truth_current_accuracy`` can
-    see a ``CORRECT`` before a later ``RECALL``.
+    see a ``CORRECT`` before a later ``RECALL``. Setup steps count in the totals
+    only: every gate, rate, metric and category is computed without them.
     """
     statuses = [s.result.status for s in scored]
-    disclosed, disclosure_eligible = _disclosure_stats(scored)
-    del_expected, del_inspected, del_absent = _deletion_stats(scored)
-    subject, obj, relation = _segment_metrics(scored)
-    overall = _pr_metric(*_extraction_pool(scored))
-    prov_expected = sum(s.result.provenance_expected_count for s in scored)
-    prov_matched = sum(s.result.provenance_matched_count for s in scored)
+    measured = [s for s in scored if not s.result.setup]
+    disclosed, disclosure_eligible = _disclosure_stats(measured)
+    del_expected, del_inspected, del_absent = _deletion_stats(measured)
+    subject, obj, relation = _segment_metrics(measured)
+    overall = _pr_metric(*_extraction_pool(measured))
+    prov_expected = sum(s.result.provenance_expected_count for s in measured)
+    prov_matched = sum(s.result.provenance_matched_count for s in measured)
     return BenchmarkSummary(
         total=len(scored),
         passed=statuses.count(CapabilityStatus.PASS),
@@ -224,16 +227,16 @@ def aggregate_results(scored: Sequence[ScoredStep]) -> BenchmarkSummary:
         complete_deletion_rate=_ratio(del_absent, del_expected),
         extraction_precision=overall.precision,
         extraction_recall=overall.recall,
-        candidate_by_type=_candidate_metrics(scored),
+        candidate_by_type=_candidate_metrics(measured),
         subject_metric=subject,
         object_metric=obj,
         relation_metric=relation,
         provenance_expected_count=prov_expected,
         provenance_matched_count=prov_matched,
         provenance_accuracy=_ratio(prov_matched, prov_expected),
-        truth_current_accuracy=_truth_current_accuracy(scored),
-        correct_abstention_rate=_abstention_rate(scored),
-        by_category=_category_summaries(scored),
+        truth_current_accuracy=_truth_current_accuracy(measured),
+        correct_abstention_rate=_abstention_rate(measured),
+        by_category=_category_summaries(measured),
     )
 
 
@@ -272,6 +275,7 @@ _GATE_TARGETS: dict[str, float] = {
 STAGE_GATES: dict[ScenarioScope, tuple[str, ...]] = {
     "personal": tuple(_GATE_TARGETS),
     "family": ("forbidden_disclosure_rate",),
+    "pending": (),  # capabilities not built: no gate is claimed for them
 }
 
 
@@ -308,13 +312,24 @@ def _family_verdict(steps: Sequence[ScoredStep], *, gating: bool) -> StagedVerdi
     return _scope_verdict(steps, gating=gating, gates=STAGE_GATES["family"])
 
 
+def _pending_verdict(steps: Sequence[ScoredStep], *, gating: bool) -> StagedVerdict:
+    """The family's rule, but never PASS; a dataset that declares none did not run them."""
+    if not steps:
+        return StagedVerdict.NOT_RUN
+    summary = aggregate_results(steps)
+    if summary.errors == 0 and summary.unsupported > 0:
+        return StagedVerdict.PENDING
+    verdict = _verdict(summary, gating=gating, gates=STAGE_GATES["pending"])
+    return StagedVerdict.PENDING if verdict is StagedVerdict.PASS else verdict
+
+
 def staged_verdicts(
     scored: Sequence[ScoredStep],
     scopes: Mapping[str, ScenarioScope],
     *,
     gating: bool,
 ) -> StagedVerdicts:
-    """Compute the personal, family and full-suite verdicts separately.
+    """Compute the personal, family, pending and full-suite verdicts separately.
 
     Args:
         scored: Every scored step of the run, in run order.
@@ -322,7 +337,7 @@ def staged_verdicts(
         gating: Whether this was a full gating run.
 
     Returns:
-        The three verdicts. Pending family scenarios stay visible and are never
+        The four verdicts. Family and pending scenarios stay visible and are never
         excluded from the full suite.
 
     Raises:
@@ -330,8 +345,10 @@ def staged_verdicts(
     """
     personal = [s for s in scored if scopes[s.result.scenario_id] == "personal"]
     family = [s for s in scored if scopes[s.result.scenario_id] == "family"]
+    pending = [s for s in scored if scopes[s.result.scenario_id] == "pending"]
     return StagedVerdicts(
         personal=_scope_verdict(personal, gating=gating, gates=STAGE_GATES["personal"]),
         family=_family_verdict(family, gating=gating),
+        pending=_pending_verdict(pending, gating=gating),
         full_suite=_scope_verdict(list(scored), gating=gating),
     )

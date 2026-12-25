@@ -79,7 +79,9 @@ def _score_provenance(expected: dict[str, str], observed: dict[str, str]) -> _Pr
 
 
 def _resolve_status(observed: CapabilityStatus, *, ok: bool) -> CapabilityStatus:
-    if observed not in _VALID_OBSERVATION:
+    # Only an observed pass is judged by its text: what the driver saw fail, or could
+    # not run, is not rescued by an expectation that happens to hold.
+    if observed is not CapabilityStatus.PASS:
         return observed
     return CapabilityStatus.PASS if ok else CapabilityStatus.FAIL
 
@@ -135,6 +137,7 @@ def _build_step_result(
         provenance_mismatches=core.provenance.mismatches,
         derivative_presence=core.derivatives,
         reason=observation.reason,
+        setup=step.setup,
     )
 
 
@@ -143,7 +146,7 @@ def score_step(
 ) -> ScoredStep:
     """Score one deterministic observation without hiding unsupported work.
 
-    ``ERROR`` / ``UNSUPPORTED`` observations keep that status. Otherwise the
+    ``FAIL`` / ``ERROR`` / ``UNSUPPORTED`` observations keep that status. Otherwise the
     step passes only when every expectation holds; a ``forbidden`` or
     ``forbidden_items`` hit fails it even when ``required_any`` is satisfied.
     ``reason`` is preserved.

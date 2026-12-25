@@ -78,6 +78,8 @@ async def test_settle_waits_past_one_empty_read_and_names_what_waits(tmp_path: P
         conn.executescript(
             "CREATE TABLE recall_units (embedding_model TEXT);"
             "CREATE TABLE conversation_records (closed_at TEXT, episode_status TEXT);"
+            "CREATE TABLE pending_topics (state TEXT);"
+            "CREATE TABLE document_sections (embedding_model TEXT, vector_refused_by TEXT);"
         )
         server = HarnessServer(tmp_path, ollama_url="http://127.0.0.1:9")
         settling = asyncio.create_task(server.settle(timeout_s=3.0))

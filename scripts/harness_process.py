@@ -20,6 +20,7 @@ import io
 import json
 import math
 import os
+import shutil
 import signal
 import socket
 import sqlite3
@@ -38,6 +39,7 @@ from scripts.harness_protocol import (
     COMPRESSED_CADENCES,
     CTRL_C_FILE,
     DATABASE_NAME,
+    MODEL_SETTINGS,
     REPO_ROOT,
     SAMPLE_RATE,
     SENSES_FILE,
@@ -68,6 +70,8 @@ __all__ = [
 _REAL_PORT: Final = 8000
 #: The child's console: both streams, in a file, so a full pipe never blocks it.
 _CHILD_LOG: Final = "harness-child.log"
+#: The product's deletion register, beside its database (``iroko-admin`` replays it).
+_REGISTER_FILE: Final = "deletions.jsonl"
 #: All the child inherits: what the system needs, never a switch or a path of the developer's
 #: ``.env`` (``just`` loads it into the parent).
 _SYSTEM_VARIABLES: Final = (
@@ -100,6 +104,10 @@ _POLL_S: Final = 0.05
 #: Past the job interval: a tick has had its turn.
 _TICK_MARGIN_S: Final = 0.5
 _LOG_TAIL_LINES: Final = 40
+#: While a session is open the background job does nothing but watch for it to go idle
+#: (``has_open_record``), so nothing is owed yet. An idle one is closed at the next tick, which
+#: the quiet window of ``settle`` covers.
+_OPEN_SESSION: Final = "SELECT 1 FROM conversation_records WHERE closed_at IS NULL LIMIT 1"
 _WAITING: Final = (
     (
         "recall units without a vector",
@@ -110,7 +118,19 @@ _WAITING: Final = (
         "SELECT count(*) FROM conversation_records "
         "WHERE closed_at IS NOT NULL AND episode_status = 'pending'",
     ),
+    (
+        "pending topics without a name",
+        "SELECT count(*) FROM pending_topics WHERE state = 'unnamed'",
+    ),
+    (
+        "document sections without a vector",
+        "SELECT count(*) FROM document_sections "
+        "WHERE embedding_model IS NULL AND vector_refused_by IS NULL",
+    ),
 )
+#: Where each export of a running server's data goes: a new one each time, for the command
+#: refuses a folder that holds anything.
+_EXPORT_FOLDER: Final = "owner-export-"
 
 
 @dataclass(frozen=True)
@@ -222,8 +242,24 @@ def _free_port() -> int:
 def _waiting(database: Path) -> list[str]:
     """What the background jobs still owe, read without writing."""
     with contextlib.closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as conn:
+        if conn.execute(_OPEN_SESSION).fetchone() is not None:
+            return []
         counts = ((name, int(conn.execute(query).fetchone()[0])) for name, query in _WAITING)
         return [f"{name} ({count})" for name, count in counts if count]
+
+
+def _copy_database(database: Path, folder: Path) -> Path:
+    """A consistent copy of a live database in *folder*, its deletion register beside it."""
+    folder.mkdir()
+    copy = folder / database.name
+    with (
+        contextlib.closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as source,
+        contextlib.closing(sqlite3.connect(copy)) as target,
+    ):
+        source.backup(target)
+    if (register := database.with_name(_REGISTER_FILE)).is_file():
+        shutil.copy(register, folder / _REGISTER_FILE)
+    return copy
 
 
 def read_reply(response: httpx.Response, *, stream: bool) -> tuple[int, str, bool]:
@@ -290,6 +326,7 @@ class HarnessServer:
         ollama_url: str,
         now: datetime | None = None,
         product_cadences: bool = False,
+        models: Mapping[str, str] | None = None,
     ) -> None:
         """Choose the folder.
 
@@ -300,13 +337,20 @@ class HarnessServer:
                 real time.
             product_cadences: Run the background work at the product's pace instead of
                 ``COMPRESSED_CADENCES``; ``settle`` then needs a longer timeout.
+            models: Model names for the child, keyed by ``MODEL_SETTINGS``; the product's
+                defaults otherwise.
 
         Raises:
-            ValueError: If the folder is one the harness may not touch.
+            ValueError: If the folder is one the harness may not touch, or *models* names
+                something that is not a model setting.
         """
         self._folder = folder.resolve()
         if reason := folder_refusal(self._folder, self._folder / DATABASE_NAME):
             raise ValueError(f"harness folder refused: {reason}")
+        if unknown := set(models or {}) - set(MODEL_SETTINGS):
+            raise ValueError(f"not a model setting: {sorted(unknown)}")
+        self._models = dict(models or {})
+        self._exports = 0
         self._ollama_url = ollama_url
         self._product_cadences = product_cadences
         self._clock = now
@@ -322,6 +366,16 @@ class HarnessServer:
         if self._port is None:
             raise RuntimeError("the server has not started")
         return f"http://127.0.0.1:{self._port}"
+
+    @property
+    def folder(self) -> Path:
+        """The folder that holds this server's database, documents and logs."""
+        return self._folder
+
+    @property
+    def pid(self) -> int | None:
+        """The process id of the server's current child, if there is one."""
+        return None if self._child is None else self._child.pid
 
     @property
     def running(self) -> bool:
@@ -489,7 +543,12 @@ class HarnessServer:
             await child.wait()
 
     async def settle(self, timeout_s: float = 120.0) -> None:
-        """Wait until no unit waits for a vector and no closed session waits for its episode.
+        """Wait until the background job owes nothing.
+
+        That is: no unit or document section without a vector, no closed session without its
+        episode and no pending topic without a name. While a session is open the job does none
+        of it, so nothing is waited for. What runs after an answer (the record, the candidate
+        the next turn may offer) is already waited for by :meth:`turn`.
 
         One empty read is not enough: the job closes an idle session at its next tick, so
         the database must stay empty of both for longer than a tick.
@@ -538,8 +597,36 @@ class HarnessServer:
             raise RuntimeError(f"iroko-admin left answers unused\n{self._log_tail()}")
         return code, lines
 
+    async def export_copy(self, *, pin: str) -> Path:
+        """``iroko-admin export all`` over a copy of the database, also while the server runs.
+
+        The owner's own export without stopping the server in the middle of a scenario, which
+        would drop what it holds in memory.
+
+        Args:
+            pin: The owner's PIN.
+
+        Returns:
+            The ``exportacion.json`` the command wrote, under a new folder.
+
+        Raises:
+            RuntimeError: If the command did not write it.
+        """
+        self._exports += 1
+        folder = self._folder / f"{_EXPORT_FOLDER}{self._exports}"
+        copy = await asyncio.to_thread(_copy_database, self._folder / DATABASE_NAME, folder)
+        database = copy.relative_to(self._folder).as_posix()
+        code, _ = await self._command(
+            "admin", {"answers": [pin, "SI"]}, "--database", database, "--", "export", "all"
+        )
+        written = list(folder.glob("exports/*/exportacion.json"))
+        if code != 0 or len(written) != 1:
+            raise RuntimeError(f"the export failed (exit {code})\n{self._log_tail()}")
+        return written[0]
+
     def _arguments(self, port: int) -> list[str]:
         arguments = ["--ollama-url", self._ollama_url, "--port", str(port)]
+        arguments += [f"--model={name}={value}" for name, value in self._models.items()]
         if self._product_cadences:
             arguments.append("--product-cadences")
         if instant := self._instant():

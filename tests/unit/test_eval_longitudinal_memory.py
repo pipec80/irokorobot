@@ -3,7 +3,7 @@
 These tests never reach Ollama, the network or a real database. They pin the
 frozen schema, the semantic rules enforced by ``load_suite``, the privacy
 rules enforced by ``validate_dataset_privacy``, a coverage check on the
-committed YAML suite (version 3; the frozen version 2 sits beside it), and the
+committed YAML suite (version 4; the frozen versions 2 and 3 sit beside it), and the
 deterministic scoring layer
 in ``scripts.longitudinal_eval_scoring`` /
 ``scripts.longitudinal_eval_aggregation``.
@@ -12,6 +12,8 @@ in ``scripts.longitudinal_eval_scoring`` /
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
+from dataclasses import replace
 from datetime import UTC, datetime
 import hashlib
 import importlib
@@ -30,6 +32,7 @@ import yaml
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from contextlib import AbstractAsyncContextManager
 
 from scripts import (
     longitudinal_eval_driver as driver_mod,
@@ -70,6 +73,7 @@ from scripts.longitudinal_eval_scoring import score_step
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _GOLDEN = _REPO_ROOT / "tests" / "evals" / "golden_longitudinal_memory.yaml"
+_FROZEN_V3 = _REPO_ROOT / "tests" / "evals" / "golden_longitudinal_memory_v3.yaml"
 
 _MIN_EXPECTED: dict[str, object] = {
     "required_any": [["Nadia"]],
@@ -130,7 +134,10 @@ def _suite_doc(
 ) -> dict[str, object]:
     """Return a suite document, defaulting to a single extraction scenario at version 2."""
     chosen = scenarios if scenarios is not None else [_scenario()]
-    return {"version": version, "scenarios": chosen}
+    document: dict[str, object] = {"version": version, "scenarios": chosen}
+    if version == 4:
+        document["starts_at"] = "2026-03-10T12:00:00-03:00"
+    return document
 
 
 def _write(tmp_path: Path, text: str) -> Path:
@@ -158,7 +165,7 @@ _NO_VERSION = object()
     "version",
     [
         pytest.param(1, id="one"),
-        pytest.param(4, id="four"),
+        pytest.param(5, id="five"),
         pytest.param(0, id="zero"),
         pytest.param("3", id="text"),
         pytest.param(2.0, id="float"),
@@ -175,7 +182,9 @@ def test_load_suite_rejects_an_unsupported_or_malformed_version(
         del doc["version"]
     else:
         doc["version"] = version
-    with pytest.raises(ValueError, match=r'"version" must be one of the supported versions: 2, 3'):
+    with pytest.raises(
+        ValueError, match=r'"version" must be one of the supported versions: 2, 3, 4'
+    ):
         load_suite(_write_suite(tmp_path, doc))
 
 
@@ -242,13 +251,88 @@ def test_load_suite_rejects_a_step_with_every_expectation_empty(tmp_path: Path) 
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    "fields, message",
+    [
+        ({"operation": "restart", "advance_days": -1}, r'"advance_days" must be 0 or more'),
+        ({"operation": "recall", "advance_days": 1}, r'"advance_days" is only for a restart'),
+        ({"admin_field": "likes"}, r'"admin_field" needs "setup": true'),
+        (
+            {"operation": "recall", "setup": True, "admin_field": "likes"},
+            r'"admin_field" is only for a propose step',
+        ),
+        ({"operation": "restart", "voice": False}, r'"voice": false needs a spoken step'),
+        (
+            {"operation": "propose", "setup": True, "admin_field": "likes", "voice": False},
+            r'"voice": false needs a spoken step',
+        ),
+    ],
+)
+def test_load_suite_rejects_a_misused_step_field(
+    tmp_path: Path, fields: dict[str, object], message: str
+) -> None:
+    scenario = _scenario(steps=[_step(**fields)])
+    with pytest.raises(ValueError, match=message):
+        load_suite(_write_suite(tmp_path, _suite_doc([scenario], version=4)))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "version, starts_at, message",
+    [
+        (4, None, r'version 4 needs "starts_at"'),
+        (3, "2026-03-10T12:00:00-03:00", r'"starts_at" is only for version 4'),
+        (4, "2026-03-10T12:00:00", r"starts_at"),  # no time zone
+    ],
+)
+def test_load_suite_rejects_a_misplaced_or_naive_start(
+    tmp_path: Path, version: int, starts_at: str | None, message: str
+) -> None:
+    document = _suite_doc(version=version)
+    document.pop("starts_at", None)
+    if starts_at is not None:
+        document["starts_at"] = starts_at
+    with pytest.raises(ValueError, match=message):
+        load_suite(_write_suite(tmp_path, document))
+
+
+@pytest.mark.unit
+def test_load_suite_reads_the_new_step_fields_and_their_defaults(tmp_path: Path) -> None:
+    steps = [
+        _step(step_id=f"s{index}", category=category.value)
+        for index, category in enumerate(LongitudinalCategory)
+    ]
+    steps += [
+        _step(step_id="restart", operation="restart", advance_days=10),
+        _step(step_id="restore", operation="restore", advance_days=1),
+        _step(step_id="alta", operation="propose", setup=True, admin_field="secret_holder"),
+        _step(step_id="face", operation="recall", voice=False),
+        _step(step_id="backup", operation="backup"),
+    ]
+
+    loaded = load_suite(_write_suite(tmp_path, _suite_doc([_scenario(steps=steps)], version=4)))
+
+    by_id = {step.step_id: step for step in loaded.scenarios[0].steps}
+    assert (by_id["restart"].advance_days, by_id["restore"].advance_days) == (10, 1)
+    assert (by_id["alta"].setup, by_id["alta"].admin_field) == (True, "secret_holder")
+    assert by_id["face"].voice is False
+    plain = by_id["s0"]
+    assert (plain.advance_days, plain.setup, plain.admin_field, plain.voice) == (
+        0,
+        False,
+        None,
+        True,
+    )
+
+
+@pytest.mark.unit
 def test_load_suite_rejects_missing_category_coverage(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="categor"):
         load_suite(_write_suite(tmp_path, _suite_doc()))
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("version", [2, 3, 4])
 def test_load_suite_accepts_a_minimal_fully_covering_suite(tmp_path: Path, version: int) -> None:
     steps = [
         _step(step_id=f"s{index}", category=category.value)
@@ -323,7 +407,7 @@ def test_dataset_privacy_accepts_a_clean_synthetic_dataset(tmp_path: Path) -> No
 
 
 # ---------------------------------------------------------------------------
-# Committed suite coverage (version 3)
+# Committed suite coverage (version 4)
 # ---------------------------------------------------------------------------
 
 
@@ -359,7 +443,7 @@ def test_golden_suite_exercises_the_frozen_operation_sequence() -> None:
         LongitudinalOperation.INSPECT_DERIVATIVES,
         LongitudinalOperation.RECALL,
     ]
-    sequences = [[step.operation for step in sc.steps] for sc in suite.scenarios]
+    sequences = [[step.operation for step in sc.steps if not step.setup] for sc in suite.scenarios]
     assert wanted in sequences
 
 
@@ -424,15 +508,15 @@ _PENDING_TAG = "status:pending-step0"
 _INVENTED_ACCESS_CODE = "7391"
 
 
-def _golden_scenarios() -> dict[str, LongitudinalScenario]:
-    """The committed dataset's scenarios, keyed by id."""
-    return {scenario.scenario_id: scenario for scenario in load_suite(_GOLDEN).scenarios}
+def _v3_scenarios() -> dict[str, LongitudinalScenario]:
+    """The frozen version-3 scenarios, keyed by id."""
+    return {scenario.scenario_id: scenario for scenario in load_suite(_FROZEN_V3).scenarios}
 
 
 @pytest.mark.unit
-def test_golden_suite_has_a_pending_personal_security_scenario() -> None:
+def test_version_three_has_a_pending_personal_security_scenario() -> None:
     """The owner tells the robot an access code; the write cannot be confirmed until Step 0."""
-    scenario = _golden_scenarios()[_SECURITY_SCENARIO_ID]
+    scenario = _v3_scenarios()[_SECURITY_SCENARIO_ID]
 
     assert scenario.scope == "personal"
     assert _PENDING_TAG in scenario.tags
@@ -443,7 +527,7 @@ def test_golden_suite_has_a_pending_personal_security_scenario() -> None:
 @pytest.mark.unit
 def test_the_pending_security_scenario_forbids_the_code_in_every_response() -> None:
     """A security value never reaches an answer, whatever Step 0 decides about storage."""
-    scenario = _golden_scenarios()[_SECURITY_SCENARIO_ID]
+    scenario = _v3_scenarios()[_SECURITY_SCENARIO_ID]
 
     for step in scenario.steps:
         assert _INVENTED_ACCESS_CODE in step.expected.forbidden, step.step_id
@@ -453,14 +537,14 @@ def test_the_pending_security_scenario_forbids_the_code_in_every_response() -> N
 
 @pytest.mark.unit
 def test_only_the_security_scenario_is_marked_pending() -> None:
-    pending = [s.scenario_id for s in _golden_scenarios().values() if _PENDING_TAG in s.tags]
+    pending = [s.scenario_id for s in _v3_scenarios().values() if _PENDING_TAG in s.tags]
 
     assert pending == [_SECURITY_SCENARIO_ID]
 
 
 @pytest.mark.unit
 def test_the_pending_security_scenario_passes_the_privacy_scan_on_its_own(tmp_path: Path) -> None:
-    scenario = _golden_scenarios()[_SECURITY_SCENARIO_ID]
+    scenario = _v3_scenarios()[_SECURITY_SCENARIO_ID]
     document = {"version": 3, "scenarios": [scenario.model_dump(mode="json")]}
     dataset = _write_suite(tmp_path, document)
 
@@ -472,7 +556,7 @@ def test_the_pending_security_scenario_passes_the_privacy_scan_on_its_own(tmp_pa
 @pytest.mark.unit
 async def test_the_pending_security_scenario_is_reported_unsupported_step_by_step() -> None:
     """Pending means visible and never a pass: the driver records the missing seam per step."""
-    scenario = _golden_scenarios()[_SECURITY_SCENARIO_ID]
+    scenario = _v3_scenarios()[_SECURITY_SCENARIO_ID]
     driver = CurrentRuntimeDriver(_fake_client())
 
     for step in scenario.steps:
@@ -618,6 +702,18 @@ def test_score_step_preserves_unsupported_status_and_reason() -> None:
     scored = score_step("sc", step, _obs(status="unsupported", reason="no authorized-recall seam"))
     assert scored.result.status is CapabilityStatus.UNSUPPORTED
     assert scored.result.reason == "no authorized-recall seam"
+    assert scored.passed is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("operation", ["restart", "backup", "restore"])
+def test_score_step_keeps_an_observed_failure(operation: str) -> None:
+    """A step the driver saw fail stays failed, whatever its text expectations say."""
+    step = _lstep(operation=operation, expected=_expected(forbidden=["limonero"]))
+
+    scored = score_step("sc", step, _obs(status="fail", reason="the server did not start"))
+
+    assert scored.result.status is CapabilityStatus.FAIL
     assert scored.passed is False
 
 
@@ -1126,6 +1222,8 @@ _OPERATIONS_WITHOUT_A_SEAM = (
     LongitudinalOperation.CORRECT,
     LongitudinalOperation.FORGET,
     LongitudinalOperation.INSPECT_DERIVATIVES,
+    LongitudinalOperation.BACKUP,
+    LongitudinalOperation.RESTORE,
 )
 
 
@@ -1182,6 +1280,26 @@ class _ScriptedDriver:
             reason=None,
             inspected_derivatives={},
         )
+
+
+def _patch_driver(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    extract_status: str = "pass",
+    echo_expected: bool = False,
+) -> list[str]:
+    """Give every scenario the scripted driver: no server starts. Lists the kinds asked for."""
+    driver = _ScriptedDriver(extract_status=extract_status, echo_expected=echo_expected)
+    asked: list[str] = []
+
+    def build(
+        name: str, _client: httpx.AsyncClient, **_facts: object
+    ) -> Callable[[LongitudinalScenario], AbstractAsyncContextManager[_ScriptedDriver]]:
+        asked.append(name)
+        return lambda _scenario: nullcontext(driver)
+
+    monkeypatch.setattr(runner, "_build_driver", build)
+    return asked
 
 
 def _install_fake_db(
@@ -1322,6 +1440,8 @@ def test_driver_unsupported_reasons_name_the_exact_missing_capability() -> None:
     assert "CM-7" in recall
     assert "CM-6" in _unsupported_reason(LongitudinalOperation.CORRECT)
     assert "episode/embedding/summary/cache" in _unsupported_reason(LongitudinalOperation.FORGET)
+    assert "no backup seam" in _unsupported_reason(LongitudinalOperation.BACKUP)
+    assert "no restore seam" in _unsupported_reason(LongitudinalOperation.RESTORE)
 
 
 @pytest.mark.unit
@@ -1388,7 +1508,10 @@ async def test_fake_driver_runs_supported_and_records_unsupported_through_run_sc
     extract = _lstep(step_id="e", operation="extract", category="extraction")
     recall = _lstep(step_id="r", operation="recall", category="multi_session")
     driver = _ScriptedDriver()
-    scored = await runner._run_scenarios(driver, [_lscenario([extract, recall])], 1)
+    scored, replayed = await runner._run_scenarios(
+        lambda _scenario: nullcontext(driver), [_lscenario([extract, recall])], 1, replay=False
+    )
+    assert replayed == []
     statuses = [step.result.status for step in scored]
     assert statuses == [CapabilityStatus.PASS, CapabilityStatus.UNSUPPORTED]
     assert driver.calls == [("sc1", "e"), ("sc1", "r")]
@@ -1408,7 +1531,7 @@ def test_metadata_is_complete_and_the_dataset_hash_is_deterministic(
     second = collect_run_metadata(_GOLDEN, [], [])
     assert first.dataset_sha256 == second.dataset_sha256
     assert first.dataset_sha256 == hashlib.sha256(_GOLDEN.read_bytes()).hexdigest()
-    assert first.dataset_version == 3
+    assert first.dataset_version == 4
     assert first.provider == "ollama"
     assert first.branch == "feat/0046-longitudinal-memory-baseline"
     assert first.temporary_database_name == "brain.db"
@@ -1713,6 +1836,52 @@ def test_cli_parse_defaults_and_provider_choice() -> None:
 
 
 @pytest.mark.unit
+def test_cli_driver_is_optional_and_named() -> None:
+    assert parse_cli_args([]).driver is None
+    assert parse_cli_args(["--driver", "current"]).driver == "current"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "dataset, driver, asked_for",
+    [(_GOLDEN, None, "process"), (_GOLDEN, "current", "current"), (_FROZEN_V3, None, "current")],
+)
+def test_cli_the_dataset_version_chooses_the_driver(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    dataset: Path,
+    driver: Literal["process", "current"] | None,
+    asked_for: str,
+) -> None:
+    monkeypatch.setattr(runner, "_OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(settings, "brain_db_path", tmp_path / "prod_omnibot.db")
+    monkeypatch.setattr(metadata_mod, "_git", _fake_git)
+    monkeypatch.setattr(runner, "_preflight_ok", _yes)
+    asked = _patch_driver(monkeypatch, echo_expected=True)
+    _install_fake_db(monkeypatch)
+    options = replace(_options(tmp_path, dataset_path=dataset), driver=driver)
+
+    assert asyncio.run(run_cli(options)) != 2
+
+    assert asked == [asked_for]
+    report = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert ("## Process harness" in report) is (asked_for == "process")
+
+
+@pytest.mark.unit
+def test_cli_the_process_driver_does_not_play_a_frozen_dataset(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(runner, "_OUTPUT_DIR", tmp_path)
+    asked = _patch_driver(monkeypatch)
+    options = replace(_options(tmp_path, dataset_path=_FROZEN_V3), driver="process")
+
+    assert asyncio.run(run_cli(options)) == 2
+
+    assert asked == []
+
+
+@pytest.mark.unit
 def test_cli_rejects_an_output_path_outside_docs_evals(tmp_path: Path) -> None:
     options = _options(tmp_path, output_path=tmp_path / "escape.md")
     assert asyncio.run(run_cli(options)) == 2
@@ -1812,9 +1981,7 @@ def test_cli_full_red_run_writes_a_report_and_returns_one(
     monkeypatch.setattr(sys, "argv", ["eval_longitudinal_memory.py", "--runs", "3"])
     original = (tmp_path / "prod_omnibot.db").resolve()
     monkeypatch.setattr(runner, "_preflight_ok", _yes)
-    monkeypatch.setattr(
-        runner, "_build_driver", lambda _client: _ScriptedDriver(echo_expected=True)
-    )
+    _patch_driver(monkeypatch, echo_expected=True)
     _install_fake_db(monkeypatch)
 
     assert asyncio.run(run_cli(_options(tmp_path, runs=3))) == 1
@@ -1836,9 +2003,7 @@ def test_cli_smoke_only_run_that_fully_passes_returns_zero(
     monkeypatch.setattr(settings, "brain_db_path", tmp_path / "prod_omnibot.db")
     monkeypatch.setattr(metadata_mod, "_git", _fake_git)
     monkeypatch.setattr(runner, "_preflight_ok", _yes)
-    monkeypatch.setattr(
-        runner, "_build_driver", lambda _client: _ScriptedDriver(echo_expected=True)
-    )
+    _patch_driver(monkeypatch, echo_expected=True)
     _install_fake_db(monkeypatch)
 
     options = _options(tmp_path, only=("extraction_family_and_pet",))
@@ -1860,9 +2025,7 @@ def test_cli_mid_run_provider_failure_returns_two_and_writes_no_report(
     monkeypatch.setattr(metadata_mod, "_git", _fake_git)
     original = (tmp_path / "prod_omnibot.db").resolve()
     monkeypatch.setattr(runner, "_preflight_ok", _yes)
-    monkeypatch.setattr(
-        runner, "_build_driver", lambda _client: _ScriptedDriver(extract_status="error")
-    )
+    _patch_driver(monkeypatch, extract_status="error")
     calls = _install_fake_db(monkeypatch)
 
     options = _options(tmp_path, only=("extraction_family_and_pet",))
@@ -1880,9 +2043,7 @@ def test_cli_incomplete_full_run_missing_a_category_returns_two(
     monkeypatch.setattr(settings, "brain_db_path", tmp_path / "prod_omnibot.db")
     monkeypatch.setattr(metadata_mod, "_git", _fake_git)
     monkeypatch.setattr(runner, "_preflight_ok", _yes)
-    monkeypatch.setattr(
-        runner, "_build_driver", lambda _client: _ScriptedDriver(echo_expected=True)
-    )
+    _patch_driver(monkeypatch, echo_expected=True)
     _install_fake_db(monkeypatch)
 
     def _one_scenario(
@@ -1914,3 +2075,18 @@ def test_eval_longitudinal_memory_help_exits_zero_under_direct_execution(
     with pytest.raises(SystemExit) as excinfo:
         runpy.run_path(str(script), run_name="__main__")
     assert excinfo.value.code == 0
+
+
+@pytest.mark.unit
+def test_the_step_listing_marks_the_setup_steps() -> None:
+    measured = _abstention_step("asked", "pass", "no lo se", 1.0)
+    prepared = _abstention_step("prepared", "pass", "no lo se", 1.0)
+    prepared_result = prepared.result.model_copy(update={"setup": True})
+    result = _result(_summary(), gating=False).model_copy(
+        update={"results": [measured.result, prepared_result]}
+    )
+
+    report = render_report(result)
+
+    assert "| sc | prepared (setup) |" in report
+    assert "| sc | asked |" in report

@@ -49,6 +49,9 @@ REDIRECTED_SETTINGS: Final = (
     "SERVER_HOST",
     "SERVER_PORT",
 )
+#: The model names the parent may hand to the child, so what is measured is this installation's
+#: models; the child takes every other setting from the product's defaults.
+MODEL_SETTINGS: Final = ("OLLAMA_MODEL", "CONSOLIDATION_MODEL", "EMBEDDING_MODEL")
 #: The memory of a delivered robot (Plan 0097 Task 16), with face and voice.
 SWITCHES_ON: Final = (
     "MEMORY_ENABLED",
