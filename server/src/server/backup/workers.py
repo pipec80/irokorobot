@@ -13,15 +13,17 @@ import asyncio
 import contextvars
 from functools import partial
 import logging
+import os
+from pathlib import Path
 import shutil
+import stat
 import time
 from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
-    from pathlib import Path
 
-__all__ = ["finish_despite_cancel", "in_thread", "remove_or_report"]
+__all__ = ["finish_despite_cancel", "in_thread", "make_writable", "remove_or_report"]
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +78,32 @@ async def in_thread[**P, T](func: Callable[P, T], *args: P.args, **kwargs: P.kwa
     context = contextvars.copy_context()  # the thread keeps the request id, as `to_thread` does
     call = partial(context.run, func, *args, **kwargs)
     return await finish_despite_cancel(asyncio.get_running_loop().run_in_executor(None, call))
+
+
+def make_writable(folder: Path) -> None:
+    """Clear the read-only marks below ``folder``; links are neither followed nor changed.
+
+    restic puts back the Windows attributes of what it saved, the folders on the way included,
+    and Windows refuses to remove anything marked read-only: a fetched copy would stay in the
+    clear, and a copy of a marked folder could not be undone.
+
+    Args:
+        folder: An existing folder.
+
+    Raises:
+        OSError: If something below it cannot be listed or changed.
+    """
+    waiting = [folder]
+    while waiting:
+        with os.scandir(waiting.pop()) as entries:
+            for entry in entries:
+                if entry.is_symlink() or entry.is_junction():
+                    continue
+                folder_bits = stat.S_IRWXU if entry.is_dir(follow_symlinks=False) else 0
+                mode = entry.stat(follow_symlinks=False).st_mode
+                Path(entry.path).chmod(stat.S_IMODE(mode) | stat.S_IWUSR | folder_bits)
+                if folder_bits:
+                    waiting.append(Path(entry.path))
 
 
 def _remove(folder: Path) -> bool:

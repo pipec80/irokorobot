@@ -17,7 +17,7 @@ from uuid import UUID
 
 import numpy as np
 from server.backup import restore as engine, run
-from server.memory import conversation_record, document_store
+from server.memory import conversation_record, document_jobs, document_store
 from server.memory.biometric_consent import grant_face_consent
 from server.memory.conversation_types import RecordedTurn, TurnVerdict
 from server.memory.data_export import gather_export
@@ -49,6 +49,7 @@ CANARY = "canario-olvidado-7Q2K"
 KEPT = "canario-conservado-5M1P"
 DOCUMENT = b"zz-canary-document " * 400
 DOCUMENT_HASH = hashlib.sha256(DOCUMENT).hexdigest()
+QUEUED_ID = 7
 
 
 def unit_vector(dimension: int, seed: int) -> np.ndarray:
@@ -91,7 +92,7 @@ async def add_fact(owner: int, value: str) -> int:
     return fact.id
 
 
-async def _source(owner: int, sha256: str) -> int:
+async def add_source(owner: int, sha256: str) -> int:
     async with db.transaction() as conn:
         return await document_store.insert_source(
             conn,
@@ -117,6 +118,26 @@ async def one_id(sql: str, *params: object) -> int:
     return int(row[0])
 
 
+async def queue_job(job_id: int, data: bytes) -> None:
+    """A job waiting to be read, with its file in ``queue/<job_id>/`` as the intake leaves it."""
+    async with db.transaction() as conn:
+        given = await document_jobs.insert_job(
+            conn,
+            document_jobs.NewJob(
+                file_sha256=hashlib.sha256(data).hexdigest(),
+                file_name="nota-canaria.txt",
+                format="txt",
+                lane=document_jobs.Lane.LIGHT,
+                suggested_level="normal",
+                units_total=0,
+            ),
+        )
+        await conn.execute("UPDATE document_jobs SET id = ? WHERE id = ?", (job_id, given))
+    queued = settings.documents_dir / "queue" / str(job_id)
+    queued.mkdir(parents=True)
+    (queued / "original.txt").write_bytes(data)
+
+
 async def populate(home: BackupHome) -> Household:
     """An owner with a face, a voice, two facts, two turns, a document and the alta's record."""
     owner = await upsert_entity(name="Canary Owner", type="person")
@@ -129,13 +150,11 @@ async def populate(home: BackupHome) -> Household:
     await _turn(owner, f"{KEPT}-frase", 1)
     await _turn(owner, f"{CANARY}-frase", 2)
     turn = await one_id("SELECT id FROM conversation_turns WHERE heard = ?", f"{CANARY}-frase")
-    source = await _source(owner, DOCUMENT_HASH)
+    source = await add_source(owner, DOCUMENT_HASH)
     originals = settings.documents_dir / "originals"
     originals.mkdir(parents=True)
     (originals / f"{DOCUMENT_HASH}.md").write_bytes(DOCUMENT)
-    queued = settings.documents_dir / "queue" / "7"
-    queued.mkdir(parents=True)
-    (queued / "original.txt").write_bytes(b"zz-canary-queued")
+    await queue_job(QUEUED_ID, b"zz-canary-queued")
     commissioning = settings.brain_db_path.parent / "commissioning"
     commissioning.mkdir()
     (commissioning / "acta-canary.md").write_text("zz-canary-acta", encoding="utf-8")

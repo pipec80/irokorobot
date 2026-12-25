@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -45,7 +46,6 @@ from tests.support.restore_home import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
-    from pathlib import Path
 
 pytestmark = pytest.mark.integration
 
@@ -359,7 +359,7 @@ async def test_an_undo_that_cannot_finish_says_half_way_and_the_next_run_finishe
     assert data_tree() == before
 
 
-async def test_a_half_way_restore_that_still_cannot_be_undone_says_so(
+async def test_a_half_way_restore_that_cannot_be_finished_says_where_the_data_is(
     household: Household,
 ) -> None:
     restore_moves.progress_path().write_bytes(b"{")
@@ -367,8 +367,13 @@ async def test_a_half_way_restore_that_still_cannot_be_undone_says_so(
     code, said = await _command()
 
     assert code == 1
-    assert _HALF_WAY in said
+    assert "backups/before-restore-" in said
+    assert "No borres" in said
+    assert "pide ayuda" in said
+    assert _HALF_WAY not in said
+    assert "No se restauró nada" not in said
     assert restore_moves.pending()
+    _no_paths(said)
 
 
 @pytest.mark.parametrize("command", ["health", "backup", "list", "status", "audit"])
@@ -497,6 +502,82 @@ def test_the_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
         parsed("--list", "--snapshot", "0123abcd")
 
 
+# --- what else goes back in time ------------------------------------------------------------------
+
+_GOES_BACK = "Lo que archivaste, corregiste o revocaste después de ese respaldo, y tu PIN, "
+
+
+async def test_the_owner_is_told_what_else_goes_back_before_the_question(
+    household: Household,
+) -> None:
+    lines: list[str] = []
+    seen: list[str] = []
+
+    def read(_prompt: str) -> str:
+        seen.extend(lines)
+        return "SI"
+
+    code = await run_admin_command(
+        AdminRequest(command="restore", actor_label="canario"),
+        read_text=read,
+        read_secret=read,
+        write_text=lines.append,
+        now=instant_text(LATER),
+    )
+
+    assert code == 0
+    assert _GOES_BACK + "vuelven a como estaban ese día." in seen
+    after = "\n".join(lines[len(seen) :])
+    assert _GOES_BACK + "volvieron a como estaban ese día." in after
+    assert "Revísalos; si habías cambiado el PIN, cámbialo de nuevo." in after
+
+
+@pytest.mark.parametrize("approved", [True, False])
+async def test_the_approvals_to_give_again_are_counted(
+    household: Household, approved: bool
+) -> None:
+    if approved:
+        await db.open_db()
+        async with db.transaction() as conn:
+            await conn.execute(
+                "UPDATE document_jobs SET state = 'approved', title = 'Nota', level = 'normal'"
+            )
+        await back_up()
+        await db.close_db()
+
+    code, said = await _command()
+
+    assert code == 0
+    line = "Documentos que habías aprobado y vuelven a esperar tu aprobación: 1."
+    assert (line in said) is approved
+    assert ("admin docs review" in said) is approved
+
+
+async def test_a_damaged_register_here_asks_for_help(household: Household) -> None:
+    (settings.brain_db_path.parent / "deletions.jsonl").write_bytes(b"zz-canary-damaged\n")
+
+    code, said = await _command()
+
+    assert code == 1
+    assert "(register_conflict)" in said
+    assert "pide ayuda" in said
+    assert "hace volver lo que borraste" in said
+    _no_paths(said)
+
+
+def test_the_recipe_fails_when_the_restore_fails() -> None:
+    justfile = (Path(__file__).parents[2] / "justfile").read_text(encoding="utf-8")
+    recipe = justfile.split("\nrestore *ARGS:\n", 1)[1].split("\n\n", 1)[0]
+
+    assert not [line for line in recipe.splitlines() if line.lstrip().startswith("-")]
+
+
+def _leave_half_way() -> None:
+    """What a restore leaves when it is cut before its first move."""
+    plan = restore_moves.plan_moves("before-restore-20261224-100000", new_register=False)
+    restore_moves._write(restore_moves._Phase.MOVING, plan)
+
+
 # --- the server's start ---------------------------------------------------------------------------
 
 
@@ -532,8 +613,10 @@ async def test_the_server_does_not_start_while_a_restore_is_half_way(
     household: Household, server: None, monkeypatch: pytest.MonkeyPatch, backups: bool
 ) -> None:
     monkeypatch.setattr(settings, "backup_enabled", backups)
-    restore_moves.progress_path().write_bytes(b"{}")
-    settings.brain_db_path.unlink()  # moved aside by the restore that was cut
+    _leave_half_way()
+    aside = settings.brain_db_path.parent / "backups" / "before-restore-20261224-100000"
+    aside.mkdir(parents=True, exist_ok=True)
+    settings.brain_db_path.replace(aside / settings.brain_db_path.name)  # as the cut one did
     staging_folder().mkdir(parents=True)
     before = data_tree()
 

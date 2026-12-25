@@ -35,6 +35,7 @@ __all__ = [
     "DATABASE_FILENAME",
     "MANIFEST_FILENAME",
     "StagedSnapshot",
+    "restoring_folder",
     "stage_snapshot",
     "staging_folder",
 ]
@@ -66,6 +67,11 @@ class StagedSnapshot:
 def staging_folder() -> Path:
     """Where every backup is staged: the same folder, so restic finds its previous snapshot."""
     return settings.brain_db_path.parent / "backups" / "staging" / "snapshot"
+
+
+def restoring_folder() -> Path:
+    """Where a snapshot is fetched to: household data in the clear while it is there."""
+    return settings.brain_db_path.resolve().parent / "backups" / "restoring"
 
 
 def _emptied(folder: Path) -> Path:

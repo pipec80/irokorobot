@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import logging
 from typing import TYPE_CHECKING, Final
 
-from server.backup import restic
+from server.backup import restic, restore_moves
 from server.backup.restore import (
     PreparedRestore,
     RestoreReport,
@@ -37,6 +37,8 @@ __all__ = ["run_restore", "waiting_warning"]
 logger = logging.getLogger(__name__)
 
 _WHEN: Final = "%Y-%m-%d %H:%M"
+# The rest of the household's own changes go back too; "olvídate de…" archives, so it is one.
+_GOES_BACK: Final = "Lo que archivaste, corregiste o revocaste después de ese respaldo, y tu PIN,"
 _HALF_WAY: Final = (
     "La restauración quedó a medias: no borres ni muevas nada, cierra cualquier programa que use "
     "tus datos y ejecuta `just restore` otra vez."
@@ -97,6 +99,7 @@ def _tell_what(prepared: PreparedRestore, write_text: Callable[[str], None]) -> 
             "Aviso: aquí no hay registro de borrados: si borraste algo después de ese respaldo, "
             "volverá."
         )
+    write_text(f"{_GOES_BACK} vuelven a como estaban ese día.")
     write_text("Tus datos de ahora se reemplazan por los del respaldo y se apartan, sin borrarse.")
 
 
@@ -114,6 +117,15 @@ def _tell_restored(report: RestoreReport, write_text: Callable[[str], None]) -> 
         write_text(
             f"Lo que había antes quedó en {places}: ahí siguen lo que habías borrado y las caras "
             "y voces de antes. Bórralo cuando compruebes que todo está bien."
+        )
+    write_text(
+        f"{_GOES_BACK} volvieron a como estaban ese día. Revísalos; si habías cambiado el PIN, "
+        "cámbialo de nuevo."
+    )
+    if report.reapproval:
+        write_text(
+            "Documentos que habías aprobado y vuelven a esperar tu aprobación: "
+            f"{report.reapproval}. Revísalos con `just admin docs review`."
         )
     write_text("Vuelve a enrolar tu cara y tu voz.")
     write_text(
@@ -211,5 +223,6 @@ async def run_restore(
         if report is not None:
             _tell_restored(report, write_text)
         elif held and restore_pending():
-            write_text(_HALF_WAY)
+            stuck = restore_moves.blocked()
+            write_text(advice(BackupFailure.RESTORE_STUCK) if stuck else _HALF_WAY)
     return 0 if report is not None else 1

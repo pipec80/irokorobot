@@ -177,7 +177,7 @@ backup:
 # `just restore --list` muestra los respaldos; para restaurar, `just restore --actor tu-nombre`.
 restore *ARGS:
     @echo "iroko-admin restore: the server must be stopped"
-    -uv run --env-file .env --package server iroko-admin restore {{ARGS}}
+    uv run --env-file .env --package server iroko-admin restore {{ARGS}}
 
 # Onboarding unificado: identidad+hijos+PIN, despues la cara (Plan 0029). Re-ejecutable.
 onboard *ARGS:

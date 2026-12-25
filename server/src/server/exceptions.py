@@ -40,6 +40,10 @@ class BrainMemoryError(Exception):
     """Raised when the brain memory layer fails (DB, embeddings, etc)."""
 
 
+class RestorePendingError(BrainMemoryError):
+    """The database is not opened while a restore is half way; the message is a Spanish line."""
+
+
 class ExportPlaceError(BrainMemoryError):
     """An export folder is refused (Plan 0087 D-3); the message is a closed Spanish phrase.
 
@@ -243,6 +247,7 @@ class BackupFailure(StrEnum):
     UNHEALTHY = "unhealthy"
     SCHEMA_TOO_NEW = "schema_too_new"
     DATABASE_IN_USE = "database_in_use"
+    RESTORE_STUCK = "restore_stuck"
     BUSY = "busy"
 
 

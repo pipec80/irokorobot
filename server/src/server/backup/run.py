@@ -17,10 +17,11 @@ from typing import TYPE_CHECKING, Final
 from server import db
 from server.backup import restic
 from server.backup.lock import backup_lock
-from server.backup.snapshot import stage_snapshot, staging_folder
-from server.backup.workers import finish_despite_cancel, remove_or_report
+from server.backup.snapshot import restoring_folder, stage_snapshot, staging_folder
+from server.backup.workers import finish_despite_cancel, make_writable, remove_or_report
 from server.exceptions import BackupError, BackupFailure, BrainMemoryError
 from server.memory.meta import get_flag, set_flag
+from server.restore_marker import restore_half_way
 from server.timestamps import instant_text
 
 if TYPE_CHECKING:
@@ -33,7 +34,9 @@ __all__ = [
     "advice",
     "backup_running",
     "last_backup_at",
+    "remove_leftover_restoring",
     "remove_leftover_staging",
+    "remove_restoring",
     "run_backup",
 ]
 
@@ -109,14 +112,54 @@ async def last_backup_at() -> datetime | None:
     return moment if moment.tzinfo is not None else None
 
 
-async def remove_leftover_staging() -> None:
-    """Remove what a backup killed half way left behind; a failure is reported, not raised.
+async def remove_restoring() -> None:
+    """Remove the copy a restore fetched; what cannot be removed is an ERROR line.
 
-    Such a copy can still hold faces and voices, so it goes at every start, with the backups on
-    or off. It touches the staging folder and nothing else, and never starts restic. While
-    another process holds the backup lock the folder is that process's, and stays. Call it
-    before anything can stage a new copy.
+    It is household data in the clear. The caller holds the backup lock.
     """
+    folder = restoring_folder()
+    if folder.is_dir():
+        try:
+            make_writable(folder)
+        except OSError as exc:  # the removal below says what is left
+            logger.warning("A fetched copy stays read-only (%s)", type(exc).__name__)
+    await remove_or_report(folder)
+    if folder.is_symlink() or folder.is_junction() or folder.exists():
+        logger.error(
+            "Quedó una copia sin cifrar de tus datos: borra la carpeta backups/restoring que "
+            "está dentro de tu carpeta de datos.",
+            extra={"event": "backup.restoring_left"},
+        )
+
+
+async def remove_leftover_restoring() -> None:
+    """Remove the fetched copy that a killed restore left; a failure is reported, not raised.
+
+    It stays while another process holds the backup lock, and while a restore is half way:
+    running it again removes it.
+    """
+    if not restoring_folder().exists():
+        return  # nothing left, so no lock file either for a server with no backups
+    try:
+        async with backup_lock():
+            if not restore_half_way():
+                await remove_restoring()
+    except BackupError as exc:
+        logger.warning(
+            "La copia que bajó una restauración se deja como está (%s).",
+            exc.reason.value,
+            extra={"event": "backup.restoring_kept"},
+        )
+
+
+async def remove_leftover_staging() -> None:
+    """Remove what a backup or a restore killed half way left behind; a failure is only reported.
+
+    Such copies can still hold faces and voices, so they go at every start, with the backups on
+    or off. It never starts restic. While another process holds the backup lock the folders are
+    that process's, and stay. Call it before anything can stage a new copy.
+    """
+    await remove_leftover_restoring()
     if not staging_folder().exists():
         return  # nothing left, so no lock file either for a server with no backups
     try:

@@ -17,7 +17,8 @@ from typing import TYPE_CHECKING, Final, NamedTuple
 import aiosqlite
 import sqlite_vec
 
-from server.exceptions import BrainMemoryError
+from server.exceptions import BrainMemoryError, RestorePendingError
+from server.restore_marker import RESTORE_PENDING, restore_half_way
 from server.settings import settings
 
 if TYPE_CHECKING:
@@ -198,7 +199,7 @@ async def _optimize(conn: aiosqlite.Connection, pragma: str, when: str) -> None:
         await _restore_busy_timeout(conn)
 
 
-async def open_db(*, optimize: bool = True) -> None:
+async def open_db(*, optimize: bool = True, during_restore: bool = False) -> None:
     """Open the global SQLite connection.
 
     Idempotent. Loads the sqlite-vec extension, checks the runtime, configures WAL mode. Any
@@ -209,13 +210,17 @@ async def open_db(*, optimize: bool = True) -> None:
         optimize: Run ``PRAGMA optimize`` on open and again on close (the default). The owner's
             tool passes ``False`` while the server runs: it may write statistics, and a second
             process must not write outside its one short transaction.
+        during_restore: Open although a restore is half way; only the restore passes ``True``.
 
     Raises:
+        RestorePendingError: While a restore is half way; nothing is created or opened.
         BrainMemoryError: If the DB file cannot be opened or the runtime is not supported.
     """
     global _conn, _write_lock, _optimize_on_close  # noqa: PLW0603
     if _conn is not None:
         return
+    if not during_restore and restore_half_way():
+        raise RestorePendingError(RESTORE_PENDING)
 
     # Resolve to an absolute path: brain_db_path is CWD-relative by default,
     # and an ambiguous log line once produced two DBs in different folders.

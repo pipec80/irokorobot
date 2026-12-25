@@ -82,6 +82,7 @@ __all__ = [
     "release_store_claims",
     "require_approved",
     "reread_source_ids",
+    "return_approved_to_review",
     "set_lane",
     "set_units_total",
     "stage_unit",
@@ -987,6 +988,30 @@ async def require_approved(conn: aiosqlite.Connection, job_id: int) -> None:
     state = await _current_state(conn, job_id)
     if state is not JobState.APPROVED:
         raise JobMovedError(f"a job is stored only while it is approved, not {state.value}")
+
+
+async def return_approved_to_review(conn: aiosqlite.Connection) -> int:
+    """Send back to the owner's review what was approved and not yet stored (after a restore).
+
+    State change: ``approved`` -> ``read``, outside the worker's moves. A restored database does
+    not know what happened after its backup: the document may have been stored and then deleted,
+    so it is stored again only on a new approval. A job that already wrote its source stays: the
+    worker finishes it without writing anything.
+
+    Args:
+        conn: The connection of an open write transaction.
+
+    Returns:
+        How many jobs went back.
+    """
+    cursor = await conn.execute(
+        "UPDATE document_jobs SET state = ?, title = NULL, level = NULL, document_date = NULL, "
+        "storing = 0, updated_at = ? WHERE state = ? AND stored_source_id IS NULL",
+        (JobState.READ.value, _instant(), JobState.APPROVED.value),
+    )
+    returned = cursor.rowcount
+    await cursor.close()
+    return returned
 
 
 async def latest_ended_at() -> str | None:

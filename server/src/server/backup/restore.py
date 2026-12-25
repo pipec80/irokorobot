@@ -1,9 +1,9 @@
 """Bring the household back from a snapshot without reviving what was forgotten (Plan 0097).
 
 In order: fetch into ``backups/restoring/`` and check it; compare the deletion register (D-6); set
-aside what is in place (D-7); copy the snapshot in, update its schema, apply the register again
-and check its health. Any failure puts back what was there. The server must be stopped, and the
-caller holds :func:`restore_session` around the whole thing, the undo included.
+aside what is in place (D-7); copy the snapshot in and bring it up to date
+(:mod:`server.backup.restore_database`). Any failure puts back what was there. The server must be
+stopped, and the caller holds :func:`restore_session` around the whole thing, the undo included.
 """
 
 from __future__ import annotations
@@ -12,19 +12,18 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import logging
 import os
-from pathlib import Path
 import shutil
 import sqlite3
-import stat
 from typing import TYPE_CHECKING, Final
 
 from server import db
 from server.backup import restic, restore_moves
 from server.backup.lock import backup_lock, held_elsewhere
+from server.backup.restore_database import BroughtUp, bring_up_to_date
 from server.backup.restore_tree import FetchedSnapshot, read_fetched
-from server.backup.run import advice as backup_advice
-from server.backup.snapshot import COMMISSIONING_DIR, DATABASE_FILENAME
-from server.backup.workers import finish_despite_cancel, remove_or_report
+from server.backup.run import advice as backup_advice, remove_restoring
+from server.backup.snapshot import COMMISSIONING_DIR, DATABASE_FILENAME, restoring_folder
+from server.backup.workers import finish_despite_cancel, make_writable
 from server.exceptions import BackupError, BackupFailure, BrainMemoryError
 from server.memory.admin_audit import (
     AdminActorRole,
@@ -34,24 +33,19 @@ from server.memory.admin_audit import (
     record_admin_operation,
     validated_label,
 )
-from server.memory.db_health import check_health, health_failed
-from server.memory.deletion_register import (
-    REGISTER_FILENAME,
-    last_seq,
-    register_path,
-    replay_register,
-    waiting_deletions,
-)
-from server.memory.document_jobs import release_store_claims
+from server.memory.deletion_register import REGISTER_FILENAME, last_seq, register_path
 from server.memory.document_originals import ORIGINALS_DIR
 from server.memory.document_queue_files import QUEUE_DIR
 from server.memory.household_time import household_zone
+from server.memory.id_floors import read_sequences
+from server.restore_marker import RESTORE_PENDING
 from server.settings import settings
 from server.timestamps import instant_text
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
     from datetime import datetime
+    from pathlib import Path
 
 __all__ = [
     "RESTORE_PENDING",
@@ -68,7 +62,6 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-RESTORE_PENDING: Final = "Hay una restauración a medias: ejecuta `just restore`."
 _IN_COURSE: Final = (
     "Hay un respaldo o una restauración en curso: espera a que termine y vuelve a arrancar."
 )
@@ -78,7 +71,14 @@ _ADVICE: Final = {
     BackupFailure.REGISTER_CONFLICT: (
         "El registro de borrados de ahora es más corto que el del respaldo, distinto o no se "
         "puede leer: no edites deletions.jsonl y comprueba que el disco de respaldo sea el de "
-        "este hogar."
+        "este hogar. Si el dañado es el registro de ahora, pide ayuda: apartarlo hace volver "
+        "lo que borraste después del respaldo."
+    ),
+    BackupFailure.RESTORE_STUCK: (
+        "La restauración a medias no se puede terminar sola: los datos de antes están en "
+        "backups/before-restore-…, dentro de tu carpeta de datos (y, si guardas los documentos "
+        "en otro disco, en una carpeta before-restore-… junto a ellos). No borres ni muevas "
+        "nada y pide ayuda."
     ),
     BackupFailure.SCHEMA_TOO_NEW: "Actualiza el servidor antes de restaurar.",
     BackupFailure.UNHEALTHY: (
@@ -127,10 +127,12 @@ class RestoreReport:
     Attributes:
         aside: The folders that keep what was in place; empty when nothing was.
         waiting: Deletions an identity key still holds back (``iroko-admin`` says the same).
+        reapproval: Documents that were approved and wait for the owner's approval again.
     """
 
     aside: tuple[Path, ...]
     waiting: int
+    reapproval: int
 
 
 def advice(reason: BackupFailure) -> str:
@@ -158,7 +160,9 @@ def start_refusal() -> str | None:
     """
     if held_elsewhere():
         return _IN_COURSE
-    return RESTORE_PENDING if restore_moves.pending() else None
+    if not restore_moves.pending():
+        return None
+    return advice(BackupFailure.RESTORE_STUCK) if restore_moves.blocked() else RESTORE_PENDING
 
 
 async def undo_cut_restore() -> bool:
@@ -168,55 +172,17 @@ async def undo_cut_restore() -> bool:
         Whether there was one.
 
     Raises:
-        BackupError: If its progress cannot be read or followed, or ``database_in_use``.
+        BackupError: ``restore_stuck`` if its progress cannot be trusted or followed, or
+            ``database_in_use``.
         OSError: If something cannot be moved back; it can be run again.
     """
     if not restore_moves.pending():
         return False
+    if restore_moves.blocked():  # before the database is even opened: nothing may change
+        raise BackupError(BackupFailure.RESTORE_STUCK)
     restore_moves.require_free(settings.brain_db_path.resolve())
     restore_moves.undo()
     return True
-
-
-def _restoring_folder() -> Path:
-    """Where the snapshot is fetched to: household data in the clear while it is there."""
-    return settings.brain_db_path.resolve().parent / "backups" / "restoring"
-
-
-def _make_writable(folder: Path) -> None:
-    """Clear the read-only marks below ``folder``; links are neither followed nor changed.
-
-    restic puts back the Windows attributes of what it saved, the folders on the way included,
-    and Windows refuses to remove anything marked read-only: the fetched copy would stay in the
-    clear, and a copy of a marked folder could not be undone.
-    """
-    waiting = [folder]
-    while waiting:
-        with os.scandir(waiting.pop()) as entries:
-            for entry in entries:
-                if entry.is_symlink() or entry.is_junction():
-                    continue
-                folder_bits = stat.S_IRWXU if entry.is_dir(follow_symlinks=False) else 0
-                mode = entry.stat(follow_symlinks=False).st_mode
-                Path(entry.path).chmod(stat.S_IMODE(mode) | stat.S_IWUSR | folder_bits)
-                if folder_bits:
-                    waiting.append(Path(entry.path))
-
-
-async def _remove_restoring() -> None:
-    folder = _restoring_folder()
-    if folder.is_dir():
-        try:
-            _make_writable(folder)
-        except OSError as exc:  # the removal below says what is left
-            logger.warning("A fetched copy stays read-only (%s)", type(exc).__name__)
-    await remove_or_report(folder)
-    if restore_moves.present(folder):
-        logger.error(
-            "Quedó una copia sin cifrar de tus datos: borra la carpeta backups/restoring que "
-            "está dentro de tu carpeta de datos.",
-            extra={"event": "backup.restoring_left"},
-        )
 
 
 @asynccontextmanager
@@ -233,7 +199,7 @@ async def restore_session() -> AsyncGenerator[None]:
         try:
             yield
         finally:
-            await _remove_restoring()
+            await remove_restoring()
 
 
 def _complete_lines(register: Path) -> bytes:
@@ -296,16 +262,16 @@ async def prepare_restore(snapshot: str, *, now: datetime) -> PreparedRestore:
     Raises:
         BackupError: With a closed reason; the fetched copy is removed then.
     """
-    await _remove_restoring()  # what an earlier restore left must not be mixed with this one
+    await remove_restoring()  # what an earlier restore left must not be mixed with this one
     config = restic.config_from_settings()
-    folder = _restoring_folder()
+    folder = restoring_folder()
     complete = False
     try:
         if restore_moves.present(folder):
             raise BackupError(BackupFailure.FAILED)
         folder.mkdir(parents=True)
         await finish_despite_cancel(restic.fetch(config, snapshot, folder))
-        _make_writable(folder)
+        make_writable(folder)
         prepared = _prepared(read_fetched(folder), now)
         complete = True
     except OSError as exc:
@@ -313,7 +279,7 @@ async def prepare_restore(snapshot: str, *, now: datetime) -> PreparedRestore:
         raise BackupError(BackupFailure.FAILED) from None
     finally:
         if not complete:
-            await _remove_restoring()
+            await remove_restoring()
     return prepared
 
 
@@ -342,27 +308,6 @@ def _copy_in(fetched: FetchedSnapshot, *, register: bool) -> None:
     ):
         if source is not None and source.is_dir():
             shutil.copytree(source, target, copy_function=_copy_file)
-
-
-async def _bring_up_to_date() -> int:
-    """Open the restored database, migrate it, apply the deletions again and check it.
-
-    Returns:
-        How many deletions an identity key still holds back.
-
-    Raises:
-        BackupError: ``unhealthy`` for a report with faults.
-        BrainMemoryError: If it cannot be opened, migrated or replayed.
-    """
-    await db.open_db()
-    await db.run_migrations()
-    await replay_register()
-    # As every start does: a claim saved in the backup belongs to no running store.
-    await release_store_claims()
-    waiting = await waiting_deletions()
-    if health_failed(await check_health(db.get_conn())):
-        raise BackupError(BackupFailure.UNHEALTHY)
-    return waiting
 
 
 async def _audit(actor_label: str, now: datetime) -> None:
@@ -397,29 +342,26 @@ async def _replace(prepared: PreparedRestore, actor_label: str, now: datetime) -
     """Set aside, copy, update and audit; anything short of the end is put back."""
     # Both again, or for the first time, just before moving: the owner took a while to answer.
     from_backup, _later = _register_choice(prepared.fetched.root)
-    restore_moves.require_free(settings.brain_db_path.resolve())
+    database = settings.brain_db_path.resolve()
+    restore_moves.require_free(database)
+    # Read before it moves, from a copy: the ids it handed out must not be handed out again.
+    previous_ids = read_sequences(database, restoring_folder() / "previous-database")
     stamp = now.astimezone(household_zone()).strftime("%Y%m%d-%H%M%S")
-    moves, folders = restore_moves.plan_moves(
-        f"before-restore-{stamp}",
-        database=settings.brain_db_path.resolve(),
-        documents=settings.documents_dir.resolve(),
-        places=(ORIGINALS_DIR, QUEUE_DIR),
-        new=(register_path().resolve(),) if from_backup else (),
-    )
+    plan = restore_moves.plan_moves(f"before-restore-{stamp}", new_register=from_backup)
     complete = False
     try:
-        restore_moves.move_aside(moves, folders)
+        restore_moves.move_aside(plan)
         _copy_in(prepared.fetched, register=from_backup)
-        waiting = await _bring_up_to_date()
+        brought: BroughtUp = await bring_up_to_date(previous_ids)
         await _audit(actor_label, now)
         await db.close_db()
-        await _remove_restoring()
+        await remove_restoring()
         aside = restore_moves.commit()
         complete = True
     finally:
         if not complete:
             await _put_back()
-    return RestoreReport(aside=aside, waiting=waiting)
+    return RestoreReport(aside=aside, waiting=brought.waiting, reapproval=brought.reapproval)
 
 
 async def apply_restore(

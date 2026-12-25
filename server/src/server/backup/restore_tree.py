@@ -16,6 +16,7 @@ import logging
 import os
 from pathlib import Path
 import sqlite3
+from typing import Final
 
 import sqlite_vec
 
@@ -29,6 +30,11 @@ from server.memory.document_queue_files import QUEUE_DIR
 __all__ = ["FetchedSnapshot", "read_fetched"]
 
 logger = logging.getLogger(__name__)
+
+# A manifest is three short values; anything longer is not one of ours.
+_MANIFEST_MAX_BYTES: Final = 4_096
+# No backup of ours is older than the robot; the upper bound keeps every zone inside the calendar.
+_YEARS: Final = range(2000, 9999)
 
 
 @dataclass(frozen=True)
@@ -80,16 +86,20 @@ def _walk(folder: Path) -> tuple[list[Path], list[Path]]:
 
 def _manifest(path: Path) -> tuple[int, datetime, int]:
     """The schema version, the instant and the register's last line that the manifest says."""
+    if path.stat().st_size > _MANIFEST_MAX_BYTES:
+        raise _refused("its manifest is too large")
     try:
         content = json.loads(path.read_text(encoding="utf-8"))
         schema, seq = content["schema_version"], content["register_seq"]
         taken_at = datetime.fromisoformat(content["taken_at"])
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, RecursionError):
         raise _refused("its manifest cannot be read") from None
     if not (type(schema) is int and schema > 0 and type(seq) is int and seq >= 0):  # no bool
         raise _refused("its manifest holds another kind of value")
     if taken_at.tzinfo is None:
         raise _refused("its manifest has a time with no zone")
+    if taken_at.year not in _YEARS:
+        raise _refused("its manifest has a time outside any backup")
     return schema, taken_at, seq
 
 

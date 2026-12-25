@@ -28,7 +28,7 @@ import httpx
 from server import db
 from server.backup.restore import RESTORE_PENDING, restore_pending
 from server.backup.restore_command import run_restore, waiting_warning
-from server.backup.run import advice, last_backup_at, run_backup
+from server.backup.run import advice, last_backup_at, remove_leftover_restoring, run_backup
 from server.backup.workers import finish_despite_cancel
 from server.cognition.clock import utc_now
 from server.conversation_admin import export_records, summary_line
@@ -1061,6 +1061,7 @@ async def run_admin_command(
         # Before "there is no database": a restore cut half way may have moved it aside.
         if restore_pending():
             raise _RefusedError(RESTORE_PENDING)
+        await remove_leftover_restoring()  # a killed restore leaves data in the clear
         if not database.is_file():
             raise _RefusedError("No existe la base de datos: créala con `just setup-personal`.")
         if request.command == "backup":

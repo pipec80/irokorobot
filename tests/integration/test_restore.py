@@ -24,7 +24,7 @@ import time
 from typing import TYPE_CHECKING
 
 import pytest
-from server.backup import job, restic, restore as engine, restore_moves, run
+from server.backup import job, restic, restore as engine, restore_database, restore_moves, run
 from server.backup.lock import backup_lock, lock_file
 from server.exceptions import BackupError, BackupFailure, BrainMemoryError
 from server.memory import deletion_register
@@ -224,13 +224,13 @@ async def test_an_older_schema_is_migrated_before_the_register_is_replayed(
         await forget([Deletion(DeletionKind.LITERAL_FACT, fact)], now=NOW)
         await db.close_db()
         versions: list[int] = []
-        replay = engine.replay_register
+        replay = restore_database.replay_register
 
         async def spy() -> int:
             versions.append(await one_id("PRAGMA user_version"))
             return await replay()
 
-        monkeypatch.setattr(engine, "replay_register", spy)
+        monkeypatch.setattr(restore_database, "replay_register", spy)
 
         await restore()
 
@@ -400,11 +400,13 @@ def _on_the_migration(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _on_the_replay(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(engine, "replay_register", _fail_with(BrainMemoryError("zz-canary")))
+    monkeypatch.setattr(
+        restore_database, "replay_register", _fail_with(BrainMemoryError("zz-canary"))
+    )
 
 
 def _on_an_unhealthy_report(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(engine, "health_failed", lambda _: True)
+    monkeypatch.setattr(restore_database, "health_failed", lambda _: True)
 
 
 def _on_the_audit(monkeypatch: pytest.MonkeyPatch) -> None:

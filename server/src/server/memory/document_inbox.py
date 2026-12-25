@@ -97,7 +97,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["IgnoredInInbox", "ignored_in_inbox", "intake_once"]
+__all__ = ["STAGING_PREFIX", "IgnoredInInbox", "ignored_in_inbox", "intake_once"]
 
 _EVENT: Final = "document.intake"
 _INBOX_DIR: Final = "inbox"
@@ -108,7 +108,7 @@ _LEVEL_OF_FOLDER: Final[Mapping[str, DocumentLevel]] = {
     "sensitive": "sensitive",
 }
 _IGNORED_PREFIXES: Final = ("~$", ".")
-_STAGING_PREFIX: Final = ".staging-"
+STAGING_PREFIX: Final = ".staging-"
 #: The endings of a name that Win32 strips: the entry exists but nothing can look at it by name.
 _UNRESOLVABLE_TAILS: Final = (".", " ")
 #: The name of a queued file (plus its lower-cased suffix): never the owner's own name.
@@ -349,7 +349,7 @@ def _clear_leftovers(root: Path, keep: frozenset[Path]) -> tuple[int, int, tuple
     sensitive = root / _INBOX_DIR / _SENSITIVE_DIR
     deleted = recovered = 0
     stuck: list[Path] = []
-    for leftover in queue.glob(f"{_STAGING_PREFIX}*"):
+    for leftover in queue.glob(f"{STAGING_PREFIX}*"):
         if leftover in keep:
             continue
         try:
@@ -492,7 +492,7 @@ def _move_out(root: Path, entry: _Entry) -> Path:
     queue = root / _QUEUE_DIR
     if not (_plain_folders(root, entry.path.parent) and files.is_plain_dir(queue)):
         raise _NotReady(_Outcome.REFUSED, _FOLDER_NOT_PLAIN)
-    staged = queue / f"{_STAGING_PREFIX}{uuid4().hex}{files.safe_suffix(entry.path.suffix)}"
+    staged = queue / f"{STAGING_PREFIX}{uuid4().hex}{files.safe_suffix(entry.path.suffix)}"
     try:
         files.rename(entry.path, staged)
     except OSError as exc:
