@@ -2,11 +2,13 @@
 
 Local administration (ADR 0025 decisions 2 level A, 4, 11): whoever runs it on the server's
 machine, with the server stopped, over SSH. It opens an existing database at the latest schema and
-never creates or migrates one (``backup`` alone takes an older one, to save it as it is), prints
-the database it uses, shows the pool, the contacts, each section's status and the audit, and edits a datum through the canonical writers (channel
-``admin_local``). A value is read from standard input, never from an argument, so it never lands in
-the shell history; a write to sensitive data or a contact asks for the owner's PIN; every write
-asks for confirmation and honours ``--dry-run``. No value reaches a log.
+never creates or migrates one (``backup`` alone takes an older one, to save it as it is, and
+``restore`` alone puts one in place and brings it up to date, Plan 0097), prints
+the database it uses, shows the pool, the contacts, each section's status and the audit, and edits
+a datum through the canonical writers (channel ``admin_local``). A value is read from standard
+input, never from an argument, so it never lands in the shell history; a write to sensitive data or
+a contact asks for the owner's PIN; every write asks for confirmation and honours ``--dry-run``. No
+value reaches a log.
 """
 
 from __future__ import annotations
@@ -14,16 +16,20 @@ from __future__ import annotations
 import argparse
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 import getpass
 from pathlib import Path
 import sqlite3
 import sys
+from typing import TYPE_CHECKING, Final
 
 import httpx
 
 from server import db
+from server.backup.restore import RESTORE_PENDING, restore_pending
+from server.backup.restore_command import run_restore, waiting_warning
 from server.backup.run import advice, last_backup_at, run_backup
+from server.backup.workers import finish_despite_cancel
 from server.cognition.clock import utc_now
 from server.conversation_admin import export_records, summary_line
 from server.exceptions import AdminPinError, BackupError, BrainMemoryError, ExportPlaceError
@@ -96,9 +102,16 @@ from server.personal_setup import check_db_available
 from server.settings import settings
 from server.timestamps import instant_text
 
+if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
 __all__ = ["main", "run_admin_command"]
 
 _PROBE_TIMEOUT_S = 2.0
+_BACKUP_STARTING: Final = "Respaldando: puede tardar unos minutos, no desconectes el disco."
+_BACKUP_INTERRUPTED: Final = (
+    "Respaldo interrumpido: espera a que termine el paso en curso y no desconectes el disco."
+)
 _CONFIRM = "SI"  # the typed confirmation word, not a secret
 _MAX_PIN_TRIES = 3
 _DEFAULT_ACTOR = "local-admin"
@@ -150,6 +163,8 @@ class AdminRequest:
     now_job: int | None = None
     all_jobs: bool = False
     rereads: bool = False
+    snapshot: str | None = None
+    list_only: bool = False
 
 
 def _runs_with_server(request: AdminRequest) -> bool:
@@ -914,7 +929,10 @@ async def _backup_age(now: str) -> str:
     last = await last_backup_at()
     if last is None:
         return "nunca"
-    days = max((datetime.fromisoformat(now) - last).days, 0)
+    age = datetime.fromisoformat(now) - last
+    if age < timedelta():
+        return "fecha no confiable (está en el futuro): revisa el reloj del equipo."
+    days = age.days
     return f"hace {days} {'día' if days == 1 else 'días'}"
 
 
@@ -925,9 +943,10 @@ async def _backup(write_text: WriteText, now: str) -> int:
     This is the one backup that creates the repository when there is none (D-11), and it says so:
     a repository that appears on another drive must not go unnoticed.
     """
+    write_text(_BACKUP_STARTING)
     await db.open_db(optimize=False)  # nothing is written to it but the instant of the success
     try:
-        snapshot_id = await run_backup(
+        saving = run_backup(
             now=datetime.fromisoformat(now),
             create_repository=True,
             on_created=lambda: write_text(
@@ -935,6 +954,7 @@ async def _backup(write_text: WriteText, now: str) -> int:
                 "revisa que sea el disco correcto."
             ),
         )
+        snapshot_id = await _announcing_interruption(saving, write_text)
     except BackupError as exc:
         write_text(f"No se hizo el respaldo ({exc.reason.value}). {advice(exc.reason)}")
         return 1
@@ -944,15 +964,38 @@ async def _backup(write_text: WriteText, now: str) -> int:
     return 0
 
 
+async def _announcing_interruption(work: Awaitable[str], write_text: WriteText) -> str:
+    """Await ``work``; on a Ctrl+C say so at once, not only when the step in course ends.
+
+    Raises:
+        asyncio.CancelledError: After ``work`` ended, when the command was interrupted.
+    """
+    running = asyncio.ensure_future(work)
+    try:
+        await asyncio.wait({running})
+    except asyncio.CancelledError:
+        write_text(_BACKUP_INTERRUPTED)
+        running.cancel()
+        await finish_despite_cancel(running)
+        raise
+    return running.result()
+
+
 async def _check_schema(database: Path) -> None:
     """Refuse a database behind the latest schema before it is opened for writing."""
     try:
         version = await asyncio.to_thread(_schema_version, database)
     except sqlite3.Error as exc:
         raise _RefusedError("No se pudo leer la base de datos.") from exc
+    if version > db.latest_schema_version():
+        raise _RefusedError(
+            "La base de datos es de una versión más nueva que este programa: actualiza el "
+            "servidor y vuelve a intentarlo."
+        )
     if version != db.latest_schema_version():
         raise _RefusedError(
-            "La base de datos no está en la última versión: revisa `just setup-personal status`."
+            "La base de datos no está en la última versión: arranca el servidor una vez con "
+            "`just run-server`, que la actualiza, y vuelve a intentarlo."
         )
 
 
@@ -974,10 +1017,7 @@ async def _replay_and_warn(write_text: WriteText) -> None:
     # Before anything is read: a deletion a restored backup still holds is applied again.
     await replay_register()
     if waiting := await waiting_deletions():
-        write_text(
-            f"Aviso: {waiting} borrados prometidos esperan: una clave de identidad "
-            "(rol, consentimiento, perfil) los retiene. Revócala y se aplican solos."
-        )
+        write_text(waiting_warning(waiting))
     # The server is off, so no claim is alive: one a crash left would exempt its job from an
     # owner's later deletion of the source it replaces. After the replay, which still needs it.
     # Released even when a line waits: only a RESTRICT key makes a line wait, and no key on
@@ -1008,6 +1048,19 @@ async def run_admin_command(
     database = settings.brain_db_path.resolve()
     write_text(f"Base de datos: {database}")
     try:
+        if request.command == "restore":  # it may have no database, or half of one
+            return await run_restore(
+                snapshot=request.snapshot,
+                list_only=request.list_only,
+                actor_label=request.actor_label,
+                now=datetime.fromisoformat(now),
+                write_text=write_text,
+                confirm=lambda: _confirm(request, read_text, write_text),
+                server_answers=_server_answers,
+            )
+        # Before "there is no database": a restore cut half way may have moved it aside.
+        if restore_pending():
+            raise _RefusedError(RESTORE_PENDING)
         if not database.is_file():
             raise _RefusedError("No existe la base de datos: créala con `just setup-personal`.")
         if request.command == "backup":
@@ -1101,6 +1154,13 @@ def _parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one statement per o
     sub.add_parser("status", help="muestra el estado de las secciones del acta")
     sub.add_parser("health", help="revisa la salud de la base de datos (solo conteos, sin PIN)")
     sub.add_parser("backup", help="respalda ahora en el disco de respaldo (sin PIN)")
+    restore = sub.add_parser("restore", help="restaura un respaldo; pide escribir SI (sin PIN)")
+    which = restore.add_mutually_exclusive_group()
+    which.add_argument("--snapshot", help="el identificador que muestra --list (si no, el último)")
+    which.add_argument(
+        "--list", action="store_true", dest="list_only", help="muestra los respaldos"
+    )
+    restore.add_argument("--actor", nargs="+", help="etiqueta de quien administra (para restaurar)")
     audit = sub.add_parser("audit", help="muestra la auditoría (sin valores)")
     audit.add_argument("--limit", type=int, default=50)
     for verb in ("add", "change"):
@@ -1168,7 +1228,9 @@ def _parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one statement per o
 
 
 def _request(args: argparse.Namespace) -> AdminRequest:
-    actor = " ".join(args.actor) if getattr(args, "actor", None) else _DEFAULT_ACTOR
+    # A restore takes no default name: without one it only finishes a restore left half way.
+    unnamed = "" if args.command == "restore" else _DEFAULT_ACTOR
+    actor = " ".join(args.actor) if getattr(args, "actor", None) else unnamed
     return AdminRequest(
         command=args.command,
         field=" ".join(args.field) if getattr(args, "field", None) else None,
@@ -1188,6 +1250,8 @@ def _request(args: argparse.Namespace) -> AdminRequest:
         now_job=getattr(args, "now_job", None),
         all_jobs=getattr(args, "all_jobs", False),
         rereads=getattr(args, "rereads", False),
+        snapshot=getattr(args, "snapshot", None),
+        list_only=getattr(args, "list_only", False),
     )
 
 

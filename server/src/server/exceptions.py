@@ -241,6 +241,9 @@ class BackupFailure(StrEnum):
     FAILED = "failed"
     REGISTER_CONFLICT = "register_conflict"
     UNHEALTHY = "unhealthy"
+    SCHEMA_TOO_NEW = "schema_too_new"
+    DATABASE_IN_USE = "database_in_use"
+    BUSY = "busy"
 
 
 class BackupError(Exception):

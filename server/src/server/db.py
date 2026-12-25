@@ -309,7 +309,31 @@ async def copy_into(target: sqlite3.Connection) -> None:
     if _write_lock is None:
         raise BrainMemoryError("DB not open — call open_db() first")
     async with _write_lock:
-        await conn.backup(target)
+        try:
+            await conn.backup(target)
+        finally:
+            await _wait_for_connection_thread(conn)
+
+
+async def _wait_for_connection_thread(conn: aiosqlite.Connection) -> None:
+    """Return only when ``conn``'s own thread ended its work, whatever cancels arrive.
+
+    Cancelling an await on the connection does not stop its thread, and a second Ctrl+C cancels
+    every task: the copy's target must not be closed or removed under it. A statement queued
+    behind that work returns only after it.
+
+    Raises:
+        asyncio.CancelledError: After the wait, when a cancel arrived during it.
+    """
+    cancellation: asyncio.CancelledError | None = None
+    while True:
+        try:
+            await conn.execute_fetchall("SELECT 1")
+            break
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+    if cancellation is not None:
+        raise cancellation
 
 
 async def checkpoint_wal() -> bool:

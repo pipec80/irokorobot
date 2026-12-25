@@ -21,7 +21,7 @@ from server.exceptions import BackupError, BackupFailure
 from server.idle_gate import IdleGate
 from server.main import app, lifespan
 from server.memory.meta import set_flag
-from server.settings import settings
+from server.settings import Settings, settings
 from server.timestamps import instant_text
 
 from server import db, main
@@ -34,7 +34,7 @@ from tests.support.backup_home import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
     from pathlib import Path
 
 pytestmark = pytest.mark.integration
@@ -449,3 +449,136 @@ async def test_a_leftover_that_cannot_be_removed_does_not_stop_the_start(
     assert record.__dict__["event"] == "backup.staging_left"
     assert "PermissionError" in record.getMessage()
     assert str(tmp_path) not in record.getMessage()
+
+
+async def test_automatic_backups_without_the_memory_are_warned_about(
+    server: Automatic, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(settings, "memory_enabled", False)
+
+    async with lifespan(app):
+        assert app.state.ready is True
+
+    [record] = _events(caplog, "backup.memory_off")
+    assert record.levelno == logging.WARNING
+    assert "MEMORY_ENABLED" in record.getMessage()
+    assert server.home.fake.calls() == []
+
+
+@pytest.mark.parametrize("memory, backups", [(True, True), (False, False)])
+async def test_no_warning_when_the_backups_run_or_are_off(
+    server: Automatic,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    memory: bool,
+    backups: bool,
+) -> None:
+    server.gate.request_started()
+    monkeypatch.setattr(settings, "memory_enabled", memory)
+    monkeypatch.setattr(settings, "backup_enabled", backups)
+
+    async with lifespan(app):
+        assert app.state.ready is True
+
+    assert _events(caplog, "backup.memory_off") == []
+
+
+async def test_the_leftover_goes_before_the_database_opens_with_the_backups_on(
+    server: Automatic, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server.gate.request_started()
+    staging_folder().mkdir(parents=True)
+    (staging_folder() / "omnibot.db").write_bytes(b"canary copy")
+    left_at_open: list[bool] = []
+    real_open = main.open_db
+
+    async def opening() -> None:
+        left_at_open.append(staging_folder().exists())
+        await real_open()
+
+    monkeypatch.setattr(main, "open_db", opening)
+
+    async with lifespan(app):
+        assert app.state.ready is True
+
+    assert left_at_open == [False]
+
+
+async def test_the_backup_job_stops_after_the_other_jobs_and_before_the_database(
+    server: Automatic, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server.gate.request_started()
+    monkeypatch.setattr(settings, "conversation_record_enabled", True)
+    stopped: list[str] = []
+
+    def recording(name: str, real: Callable[[], Awaitable[None]]) -> Callable[[], Awaitable[None]]:
+        async def stop() -> None:
+            stopped.append(name)
+            await real()
+
+        return stop
+
+    for name, module in (
+        ("backup", main.backup_job),
+        ("retention", main.retention),
+        ("conversation", main.conversation_jobs),
+    ):
+        monkeypatch.setattr(
+            module, "stop_background_job", recording(name, module.stop_background_job)
+        )
+    monkeypatch.setattr(main, "close_db", recording("database", main.close_db))
+
+    async with lifespan(app):
+        assert app.state.ready is True
+
+    assert stopped == ["conversation", "retention", "backup", "database"]
+
+
+# --- databases the pre-migration backup must read right ------------------------------------------
+
+
+async def test_the_first_schema_is_saved_although_it_cannot_record_the_success(
+    automatic: Automatic, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    await make_database(monkeypatch, version=1)
+    automatic.home.plug_in_repository()
+    await db.open_db()
+    try:
+        cursor = await db.get_conn().execute("SELECT 1 FROM sqlite_master WHERE name = 'meta'")
+        assert await cursor.fetchone() is None
+        await cursor.close()
+
+        await job.backup_before_migration(now=NOW)
+    finally:
+        await db.close_db()
+
+    assert len(automatic.home.saved_databases()) == 1
+    assert _events(caplog, "backup.unrecorded") == []
+
+
+async def test_a_newer_schema_is_not_backed_up_as_a_pending_migration(opened: Automatic) -> None:
+    await db.get_conn().execute(f"PRAGMA user_version = {db.latest_schema_version() + 1}")
+
+    await job.backup_before_migration(now=NOW)
+
+    assert opened.home.fake.calls() == []
+
+
+def test_a_test_that_builds_its_own_settings_reads_no_backup_variable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".env").write_text(
+        "BACKUP_ENABLED=true\n"
+        f"BACKUP_REPOSITORY={tmp_path / 'real-drive'}\n"
+        f"BACKUP_PASSWORD_FILE={tmp_path / 'real-password.txt'}\n"
+        "RESTIC_EXECUTABLE=canary-restic\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    built = Settings()
+
+    assert built.backup_enabled is False
+    assert built.backup_repository is None
+    assert built.backup_password_file is None
+    assert built.restic_executable == "restic"

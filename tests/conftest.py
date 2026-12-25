@@ -114,6 +114,14 @@ _BACKUP_SETTINGS = (
     "backup_password_file",
     "restic_executable",
 )
+# A `Settings` a test builds itself reads the environment before `.env`, so these hide the
+# developer's lines there too; an empty path is read as unset.
+_NO_BACKUP_ENVIRONMENT = {
+    "BACKUP_ENABLED": "false",
+    "BACKUP_REPOSITORY": "",
+    "BACKUP_PASSWORD_FILE": "",
+    "RESTIC_EXECUTABLE": "restic",
+}
 
 
 @pytest.fixture(autouse=True)
@@ -125,6 +133,8 @@ def _backups_off(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     for name in _BACKUP_SETTINGS:
         monkeypatch.setattr(settings, name, Settings.model_fields[name].default)
+    for variable, value in _NO_BACKUP_ENVIRONMENT.items():
+        monkeypatch.setenv(variable, value)
 
 
 @pytest.fixture(autouse=True)
@@ -135,6 +145,8 @@ def _leftover_staging_kept(monkeypatch: pytest.MonkeyPatch) -> None:
     removal puts the real function back, over a temporary data folder.
     """
     monkeypatch.setattr("server.main.remove_leftover_staging", AsyncMock())
+    # The same start looks at the lock and the progress of a restore in that folder.
+    monkeypatch.setattr("server.main.start_refusal", lambda: None)
 
 
 @pytest.fixture(autouse=True)

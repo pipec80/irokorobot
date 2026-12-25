@@ -7,7 +7,6 @@ queue are not copied: restic reads them where they are.
 
 from __future__ import annotations
 
-import asyncio
 from contextlib import closing
 from dataclasses import dataclass
 import json
@@ -19,7 +18,7 @@ from typing import TYPE_CHECKING, Final
 import sqlite_vec
 
 from server import db
-from server.backup.workers import finish_despite_cancel, remove_or_report
+from server.backup.workers import finish_despite_cancel, in_thread, remove_or_report
 from server.exceptions import BackupError, BackupFailure, BrainMemoryError
 from server.memory.deletion_register import REGISTER_FILENAME, last_seq, register_path
 from server.memory.document_originals import ORIGINALS_DIR
@@ -111,7 +110,7 @@ async def _copy_database(target: Path) -> int:
     """Copy the live database to ``target``, strip it and return its schema version."""
     with closing(sqlite3.connect(target, check_same_thread=False)) as copy:
         await finish_despite_cancel(db.copy_into(copy))
-    return await finish_despite_cancel(asyncio.to_thread(_strip_biometrics, target))
+    return await in_thread(_strip_biometrics, target)
 
 
 def _add_the_files(root: Path, schema_version: int, now: datetime) -> None:
@@ -155,12 +154,10 @@ async def stage_snapshot(staging: Path, *, now: datetime) -> StagedSnapshot:
     """
     complete = False
     try:
-        root = await finish_despite_cancel(asyncio.to_thread(_emptied, staging))
+        root = await in_thread(_emptied, staging)
         schema_version = await _copy_database(root / DATABASE_FILENAME)
         try:
-            await finish_despite_cancel(
-                asyncio.to_thread(_add_the_files, root, schema_version, now)
-            )
+            await in_thread(_add_the_files, root, schema_version, now)
         except BrainMemoryError as exc:  # the register's copy cannot be read
             raise BackupError(BackupFailure.UNHEALTHY) from exc
         paths = (root, *_document_folders())

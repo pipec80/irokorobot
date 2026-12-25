@@ -18,6 +18,7 @@ import uvicorn
 
 from server import stt, tts
 from server.backup import job as backup_job
+from server.backup.restore import start_refusal
 from server.backup.run import remove_leftover_staging
 from server.chat_ui import mount_chat_ui
 from server.cognition.clock import utc_now
@@ -165,6 +166,10 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         # The quiet period counts from this instant, not from the server being ready.
         idle_gate.started(utc_now())
         stack.callback(idle_gate.stopped)
+        # A restore may be replacing the data folder, or have left it half way (Plan 0097):
+        # nothing of it is touched then. Looked at here, right before the folder is used.
+        if refusal := start_refusal():
+            raise RuntimeError(refusal)
         # A backup killed half way leaves a copy that may hold faces and voices (Plan 0097): it
         # goes at every start, whatever the switches, before anything can stage a new one.
         await remove_leftover_staging()
@@ -199,6 +204,12 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             logger.info("Brain memory enabled: %s", cfg.brain_db_path)
         else:
             logger.info("Memory disabled via MEMORY_ENABLED")
+            if cfg.backup_enabled:
+                logger.warning(
+                    "BACKUP_ENABLED está activo pero MEMORY_ENABLED no: no se hacen respaldos "
+                    "automáticos.",
+                    extra={"event": "backup.memory_off"},
+                )
 
         _app.state.ready = True
         # The last line an operator reads: it repeats that Ollama did not answer the probe.

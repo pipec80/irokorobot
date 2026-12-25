@@ -2,21 +2,26 @@
 
 A staged copy holds household data, and for a while the faces and the voices. Cancelling the
 await of a worker thread does not stop the thread: a removal started then is refused by Windows
-while the thread holds a file, and the copy stays.
+while the thread holds a file, and the copy stays. A second Ctrl+C makes ``asyncio.run`` cancel
+every task, so thread work is waited for by :func:`in_thread`, which holds the thread's own
+future: that is not a task, and nothing cancels it.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextvars
+from functools import partial
 import logging
 import shutil
+import time
 from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable
+    from collections.abc import Awaitable, Callable
     from pathlib import Path
 
-__all__ = ["finish_despite_cancel", "remove_or_report"]
+__all__ = ["finish_despite_cancel", "in_thread", "remove_or_report"]
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +32,9 @@ _REMOVAL_PAUSE_S = 1.0
 
 async def finish_despite_cancel[T](work: Awaitable[T]) -> T:
     """Await ``work`` to its end even if the caller is cancelled, then pass the cancel on.
+
+    A coroutine given here runs as a task, which a sweep of every task still cancels: what
+    must reach its end inside it goes through :func:`in_thread`.
 
     Args:
         work: What must not be left running behind the caller's back.
@@ -51,15 +59,34 @@ async def finish_despite_cancel[T](work: Awaitable[T]) -> T:
     raise cancellation
 
 
-async def _remove(folder: Path) -> bool:
+async def in_thread[**P, T](func: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+    """``asyncio.to_thread`` whose await ends only when the thread did.
+
+    Args:
+        func: Blocking work.
+        *args: Its arguments.
+        **kwargs: Its keyword arguments.
+
+    Returns:
+        What ``func`` returns.
+
+    Raises:
+        asyncio.CancelledError: After ``func`` ended, when the caller was cancelled meanwhile.
+    """
+    context = contextvars.copy_context()  # the thread keeps the request id, as `to_thread` does
+    call = partial(context.run, func, *args, **kwargs)
+    return await finish_despite_cancel(asyncio.get_running_loop().run_in_executor(None, call))
+
+
+def _remove(folder: Path) -> bool:
     if not folder.exists():
         return False
     failure = ""
     for attempt in range(_REMOVAL_TRIES):
         if attempt:
-            await asyncio.sleep(_REMOVAL_PAUSE_S)
+            time.sleep(_REMOVAL_PAUSE_S)  # a worker thread: no cancel cuts the retries short
         try:
-            await asyncio.to_thread(shutil.rmtree, folder)
+            shutil.rmtree(folder)
         except OSError as exc:
             failure = type(exc).__name__  # the class only: the message names a path
         if not folder.exists():
@@ -87,4 +114,4 @@ async def remove_or_report(folder: Path) -> bool:
     Raises:
         asyncio.CancelledError: After the removal ended, when the caller was cancelled meanwhile.
     """
-    return await finish_despite_cancel(_remove(folder))
+    return await in_thread(_remove, folder)

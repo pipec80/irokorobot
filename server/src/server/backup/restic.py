@@ -21,6 +21,7 @@ import subprocess
 import sys
 from typing import TYPE_CHECKING, Final
 
+from server.backup.workers import in_thread
 from server.exceptions import BackupError, BackupFailure
 from server.settings import checked_backup_paths, settings
 
@@ -96,6 +97,13 @@ class Snapshot:
     taken_at: datetime
 
 
+def _is_there(password_file: Path) -> bool:
+    try:
+        return password_file.is_file()
+    except OSError:
+        return False
+
+
 def config_from_settings() -> ResticConfig:
     """Build the configuration from the settings, with ``BACKUP_ENABLED`` on or off.
 
@@ -103,7 +111,8 @@ def config_from_settings() -> ResticConfig:
         The configuration, with absolute paths.
 
     Raises:
-        BackupError: ``not_configured``, when a path is unset or badly placed.
+        BackupError: ``not_configured``, when a path is unset or badly placed, or the password
+            file is not there.
     """
     try:
         repository, password_file = checked_backup_paths(
@@ -115,6 +124,10 @@ def config_from_settings() -> ResticConfig:
     except ValueError as exc:
         logger.warning("Backups are not configured: %s", exc)  # names a setting, never a path
         raise BackupError(BackupFailure.NOT_CONFIGURED) from exc
+    # Before any restic call: without it restic fails in words that point at the drive.
+    if not _is_there(password_file):
+        logger.warning("Backups are not configured: BACKUP_PASSWORD_FILE is not a file")
+        raise BackupError(BackupFailure.NOT_CONFIGURED)
     return ResticConfig(settings.restic_executable, repository, password_file)
 
 
@@ -184,7 +197,8 @@ def _run(config: ResticConfig, args: Sequence[str]) -> str:
 
 
 async def _call(config: ResticConfig, *args: str) -> str:
-    return await asyncio.to_thread(_run, config, args)
+    # Even cancelled, it returns only once restic ended: restic reads or writes the staged data.
+    return await in_thread(_run, config, args)
 
 
 async def _require_version(config: ResticConfig) -> None:
@@ -228,6 +242,18 @@ def _snapshot(entry: object) -> Snapshot:
     raise BackupError(BackupFailure.FAILED)
 
 
+async def _is_folder(folder: Path) -> bool:
+    """Whether ``folder`` is there to hold a repository.
+
+    Raises:
+        BackupError: ``repository_missing``, when the drive cannot even be asked.
+    """
+    try:
+        return await asyncio.to_thread(folder.is_dir)
+    except OSError:  # its message names the path
+        raise BackupError(BackupFailure.REPOSITORY_MISSING) from None
+
+
 async def ensure_repository(config: ResticConfig) -> bool:
     """Create the repository when there is none; only a backup asked for by hand does (D-11).
 
@@ -251,7 +277,7 @@ async def ensure_repository(config: ResticConfig) -> bool:
     except BackupError as exc:
         if exc.reason is not BackupFailure.REPOSITORY_MISSING:
             raise
-        if not await asyncio.to_thread(config.repository.parent.is_dir):
+        if not await _is_folder(config.repository.parent):
             raise
         await _call(config, "init")
         return True

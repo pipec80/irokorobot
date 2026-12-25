@@ -278,6 +278,27 @@ async def test_a_repository_is_never_created_where_the_drive_is_not(
     assert not repository.parent.exists()
 
 
+async def test_a_drive_that_cannot_be_read_is_a_missing_repository(
+    config: ResticConfig, fake: FakeRestic, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = Path.is_dir
+
+    def is_dir(self: Path) -> bool:
+        if self == config.repository.parent:
+            raise OSError(21, "the device is not ready", str(self))
+        return real(self)
+
+    monkeypatch.setattr(Path, "is_dir", is_dir)
+
+    error = await _refused(restic.ensure_repository(config))
+
+    assert error.reason is BackupFailure.REPOSITORY_MISSING
+    assert error.__cause__ is None
+    assert error.__suppress_context__
+    assert str(tmp_path) not in "".join(traceback.format_exception(error))
+    assert "init" not in fake.commands()
+
+
 async def test_a_repository_at_the_root_of_a_drive_can_be_created(
     config: ResticConfig, fake: FakeRestic, tmp_path: Path
 ) -> None:
@@ -452,11 +473,28 @@ def test_empty_backup_paths_are_unset(tmp_path: Path) -> None:
     assert empty.backup_password_file is None
 
 
+def test_a_missing_password_file_is_not_configured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    paths = _paths(tmp_path)
+    monkeypatch.setattr(settings, "brain_db_path", paths["data"] / "omnibot.db")
+    monkeypatch.setattr(settings, "backup_repository", paths["repo"])
+    monkeypatch.setattr(settings, "backup_password_file", paths["password"])
+
+    with pytest.raises(BackupError) as caught:
+        restic.config_from_settings()
+
+    assert caught.value.reason is BackupFailure.NOT_CONFIGURED
+    assert "BACKUP_PASSWORD_FILE" in caplog.text
+    assert str(tmp_path) not in caplog.text
+
+
 def test_an_unplugged_drive_is_not_a_configuration_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repository = _absent_drive()
     password = tmp_path / "password.txt"
+    password.write_text(_PASSWORD_CANARY, encoding="utf-8")
     _settings(tmp_path, enabled=True, repository=repository, password=password)
     monkeypatch.setattr(settings, "brain_db_path", tmp_path / "data" / "omnibot.db")
     monkeypatch.setattr(settings, "backup_repository", repository)
@@ -469,6 +507,7 @@ def test_the_configuration_is_built_with_the_switch_off(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     paths = _paths(tmp_path)
+    paths["password"].write_text(_PASSWORD_CANARY, encoding="utf-8")
     monkeypatch.setattr(settings, "brain_db_path", paths["data"] / "omnibot.db")
     monkeypatch.setattr(settings, "backup_enabled", False)
     monkeypatch.setattr(settings, "backup_repository", paths["repo"])

@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 import socket
+import sqlite3
 import sys
+import threading
 from typing import TYPE_CHECKING
 
 import pytest
 from server.admin_cli import AdminRequest, run_admin_command
-from server.backup import run
+from server.backup import restic, run
 from server.backup.snapshot import staging_folder
 from server.memory.meta import set_flag
 from server.settings import settings
@@ -26,11 +29,16 @@ from tests.support.backup_home import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
 pytestmark = pytest.mark.integration
 
 NOW = datetime(2026, 12, 24, 10, 0, tzinfo=UTC)
+_STARTING = "Respaldando: puede tardar unos minutos, no desconectes el disco."
+_UNTRUSTED_DATE = (
+    "Último respaldo: fecha no confiable (está en el futuro): revisa el reloj del equipo."
+)
 
 
 @pytest.fixture
@@ -185,6 +193,88 @@ def test_a_probe_that_times_out_counts_as_a_server_that_is_on(
     assert admin_cli._server_answers() is False
 
 
+async def test_admin_backup_says_it_started_before_it_touches_anything(
+    home: BackupHome,
+) -> None:
+    home.plug_in_repository()
+
+    code, lines = await _admin("backup")
+
+    assert code == 0
+    assert lines[1] == _STARTING
+
+
+async def test_an_interrupted_backup_by_hand_says_so_at_once_and_waits(
+    home: BackupHome, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home.plug_in_repository()
+    started, release = threading.Event(), threading.Event()
+    real = restic._run
+
+    def held(config: restic.ResticConfig, args: Sequence[str]) -> str:
+        if args[0] == "backup":
+            started.set()
+            assert release.wait(30)
+        return real(config, args)
+
+    monkeypatch.setattr(restic, "_run", held)
+    lines: list[str] = []
+    command = asyncio.create_task(
+        run_admin_command(
+            AdminRequest(command="backup"),
+            read_text=_nobody,
+            read_secret=_nobody,
+            write_text=lines.append,
+            now=instant_text(NOW),
+        )
+    )
+    assert await asyncio.to_thread(started.wait, 30)
+    try:
+        command.cancel()  # what the first Ctrl+C does
+        await asyncio.sleep(0.2)
+        assert not command.done()
+        assert "Respaldo interrumpido" in lines[-1]
+        assert "no desconectes el disco" in lines[-1]
+    finally:
+        release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await command
+
+    assert not staging_folder().exists()
+    assert not db.is_open()
+
+
+async def test_another_command_on_an_older_database_says_to_start_the_server_once(
+    home: BackupHome, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home.database.unlink()
+    await make_database(monkeypatch, version=26)
+
+    code, lines = await _admin("health")
+
+    assert code == 1
+    said = _after_the_database_line(lines)
+    assert "no está en la última versión" in said
+    assert "arranca el servidor una vez" in said
+    assert "setup-personal" not in said  # that one migrates with no backup
+    assert schema_version(home.database) == 26
+
+
+async def test_another_command_on_a_newer_database_says_to_update_the_server(
+    home: BackupHome,
+) -> None:
+    with closing(sqlite3.connect(home.database)) as connection:
+        connection.execute(f"PRAGMA user_version = {db.latest_schema_version() + 1}")
+
+    code, lines = await _admin("health")
+
+    assert code == 1
+    said = _after_the_database_line(lines)
+    assert "más nueva que este programa: actualiza el servidor" in said
+    assert "run-server" not in said  # starting it would not help
+
+
 # --- the line of `iroko-admin health` ------------------------------------------------------------
 
 
@@ -195,6 +285,8 @@ def test_a_probe_that_times_out_counts_as_a_server_that_is_on(
         (timedelta(days=5, hours=2), "Último respaldo: hace 5 días"),
         (timedelta(days=1), "Último respaldo: hace 1 día"),
         (timedelta(hours=3), "Último respaldo: hace 0 días"),
+        (timedelta(hours=-1), _UNTRUSTED_DATE),
+        (timedelta(days=-40), _UNTRUSTED_DATE),
     ],
 )
 async def test_health_says_when_the_last_backup_was(

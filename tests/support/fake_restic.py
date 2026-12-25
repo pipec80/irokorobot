@@ -72,7 +72,8 @@ class FakeRestic:
 
         Args:
             **answers: ``exits`` (command to exit code), ``says`` (text printed when an exit is
-                scripted), ``version_output`` and ``sleep_s``.
+                scripted), ``version_output``, ``sleep_s`` and ``sleep_on`` (the only command
+                that sleeps; all of them when unset).
         """
         self._script.update(answers)
         (self._state / _SCRIPT).write_text(json.dumps(self._script), encoding="utf-8")
@@ -192,7 +193,8 @@ def main(argv: Sequence[str]) -> int:
     _record(state, args)
     script = json.loads((state / _SCRIPT).read_text(encoding="utf-8"))
     command = _plain(args)[0]
-    time.sleep(script.get("sleep_s", 0))
+    if script.get("sleep_on") in (None, command):
+        time.sleep(script.get("sleep_s", 0))
     code = script.get("exits", {}).get(command)
     if code is not None:
         said = script.get("says", "")

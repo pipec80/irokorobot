@@ -2,7 +2,8 @@
 
 The daily job, the backup before a migration and `iroko-admin backup` all go through
 :func:`run_backup`. A stop or a cancellation waits for the running restic call, which goes on
-reading the staging folder, and only then removes the folder.
+reading the staging folder, and only then removes the folder. The staging folder is one for every
+process, so it is touched only while :mod:`server.backup.lock` is held.
 """
 
 from __future__ import annotations
@@ -10,19 +11,23 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 import logging
+import sqlite3
 from typing import TYPE_CHECKING, Final
 
 from server import db
 from server.backup import restic
+from server.backup.lock import backup_lock
 from server.backup.snapshot import stage_snapshot, staging_folder
 from server.backup.workers import finish_despite_cancel, remove_or_report
-from server.exceptions import BackupFailure
+from server.exceptions import BackupError, BackupFailure, BrainMemoryError
 from server.memory.meta import get_flag, set_flag
 from server.timestamps import instant_text
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable
     from pathlib import Path
+
+    from server.backup.snapshot import StagedSnapshot
 
 __all__ = [
     "advice",
@@ -43,7 +48,8 @@ _one_run = asyncio.Lock()
 _ADVICE: Final = {
     BackupFailure.NOT_CONFIGURED: (
         "Revisa BACKUP_REPOSITORY y BACKUP_PASSWORD_FILE en el archivo .env: hacen falta las "
-        "dos, como rutas completas y fuera de la carpeta de datos."
+        "dos, como rutas completas y fuera de la carpeta de datos, y el archivo de la contraseña "
+        "tiene que existir."
     ),
     BackupFailure.RESTIC_MISSING: "Instala restic, o indica en RESTIC_EXECUTABLE dónde está.",
     BackupFailure.RESTIC_TOO_OLD: "Actualiza restic a la versión 0.17.1 o a una más nueva.",
@@ -55,17 +61,20 @@ _ADVICE: Final = {
         "letra de siempre."
     ),
     BackupFailure.REPOSITORY_LOCKED: (
-        "Cierra cualquier otro restic que use el repositorio; si no hay ninguno, desbloquéalo "
-        "con «restic unlock»."
+        "Espera unos minutos y vuelve a intentarlo. Si sigue así y no hay ningún restic "
+        "abierto, desbloquéalo con «restic unlock», indicándole el repositorio y el archivo de "
+        "la contraseña."
     ),
     BackupFailure.INCOMPLETE: "restic no pudo leer algún archivo: vuelve a intentarlo.",
     BackupFailure.UNHEALTHY: (
-        "La copia de la base de datos o del registro de borrados no pasó la revisión: revisa la "
-        "base con «just db-health»."
+        "La copia de la base de datos o del registro de borrados no pasó la revisión: no borres "
+        "nada. Si la base está en la última versión, revísala con «just db-health»."
     ),
     BackupFailure.FAILED: (
-        "Revisa el disco de respaldo y el espacio libre, y vuelve a intentarlo."
+        "Revisa el disco de respaldo, el espacio libre y la carpeta de datos, y vuelve a "
+        "intentarlo."
     ),
+    BackupFailure.BUSY: "Hay otro respaldo o una restauración en curso: espera a que termine.",
 }
 
 
@@ -104,10 +113,23 @@ async def remove_leftover_staging() -> None:
     """Remove what a backup killed half way left behind; a failure is reported, not raised.
 
     Such a copy can still hold faces and voices, so it goes at every start, with the backups on
-    or off. It touches the staging folder and nothing else, and never starts restic. Call it
+    or off. It touches the staging folder and nothing else, and never starts restic. While
+    another process holds the backup lock the folder is that process's, and stays. Call it
     before anything can stage a new copy.
     """
-    if await remove_or_report(staging_folder()):
+    if not staging_folder().exists():
+        return  # nothing left, so no lock file either for a server with no backups
+    try:
+        async with backup_lock():
+            removed = await remove_or_report(staging_folder())
+    except BackupError as exc:
+        logger.warning(
+            "La copia temporal del respaldo se deja como está (%s).",
+            exc.reason.value,
+            extra={"event": "backup.staging_kept"},
+        )
+        return
+    if removed:
         logger.warning(
             "Se borró la copia temporal que dejó un respaldo interrumpido.",
             extra={"event": "backup.staging_leftover"},
@@ -129,11 +151,32 @@ async def _has_meta() -> bool:
     return row is not None
 
 
-async def _save(config: restic.ResticConfig, paths: Sequence[Path], now: datetime) -> str:
-    """Have restic save, and only then record the instant of the success."""
-    snapshot_id = await restic.save(config, paths)
-    if await _has_meta():
-        await set_flag(_LAST_OK, instant_text(now))
+def _files_under(folder: Path) -> list[Path]:
+    return [path for path in folder.rglob("*") if path.is_file()]
+
+
+async def _record_success(now: datetime) -> None:
+    """Note the instant of a success. The snapshot exists whatever happens here."""
+    try:
+        if await _has_meta():
+            await set_flag(_LAST_OK, instant_text(now))
+    except (sqlite3.Error, BrainMemoryError, ValueError) as exc:  # ValueError: closed connection
+        logger.warning(
+            "El respaldo se guardó, pero no se pudo anotar su fecha (%s).",
+            type(exc).__name__,
+            extra={"event": "backup.unrecorded"},
+        )
+
+
+async def _save(config: restic.ResticConfig, staged: StagedSnapshot, now: datetime) -> str:
+    """Have restic save, check what it read, and only then record the success."""
+    staged_files = _files_under(staged.root)
+    snapshot_id = await restic.save(config, staged.paths)
+    # restic can answer with a good id for a snapshot that lacks a file removed under it.
+    if not all(path.is_file() for path in staged_files):
+        logger.warning("A staged file was gone after restic saved")
+        raise BackupError(BackupFailure.INCOMPLETE)
+    await _record_success(now)
     return snapshot_id
 
 
@@ -145,6 +188,9 @@ async def run_backup(
 ) -> str:
     """Back up the open database and the files beside it, one run at a time.
 
+    Runs of this process wait for each other; a backup or a restore of another process is
+    refused, never waited for.
+
     Args:
         now: The instant of this backup (timezone-aware).
         create_repository: Create the repository when there is none. Only a backup asked for by
@@ -155,11 +201,12 @@ async def run_backup(
         The snapshot id.
 
     Raises:
-        BackupError: With a closed reason; no success is recorded then.
+        BackupError: With a closed reason (``busy`` when another process holds the backup lock);
+            no success is recorded then.
         BrainMemoryError: If the database is not open.
     """
     config = restic.config_from_settings()
-    async with _one_run:
+    async with _one_run, backup_lock():
         created = create_repository and await finish_despite_cancel(
             restic.ensure_repository(config)
         )
@@ -167,6 +214,6 @@ async def run_backup(
             on_created()
         try:
             staged = await stage_snapshot(staging_folder(), now=now)
-            return await finish_despite_cancel(_save(config, staged.paths, now))
+            return await finish_despite_cancel(_save(config, staged, now))
         finally:
             await remove_or_report(staging_folder())
