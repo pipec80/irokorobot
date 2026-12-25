@@ -446,9 +446,8 @@ no owner face in the frame is never even embedded. Off by default.
 Enable and enrol (server on loopback, owner and PIN already configured):
 
 1. Put `SPEAKER_AUTHENTICATION_ENABLED=true` in `.env` and restart
-   `just run-server`. Optional but recommended: `HF_HUB_OFFLINE=1`, which stops
-   `huggingface_hub` from its once-a-day request to `huggingface.co` (an agent
-   registry lookup, not a model download; verified to load the model normally).
+   `just run-server`. Loading the model makes no request to `huggingface.co` (Plan 0097);
+   `HF_HUB_OFFLINE=1` is only the way to prove it.
 2. `just speaker-auth-demo --enroll` three times (5 s each, quiet room, normal
    distance). It asks for the PIN each time (it unlocks for `biometric_admin`) and keeps
    the audio in memory only.
@@ -700,7 +699,7 @@ The reply is an ordinary request with one extra form field, `short_reply=true`, 
 is a fixed list of hotwords for the speech-to-text (`sí`, `no`, `acepto`, `autorizo`, `apruebo`,
 `guárdalo`, `guárdala`; `SHORT_REPLY_HOTWORDS` in `server/src/server/stt.py`). It changes nothing
 about who may answer, the open-offer lookup or the words accepted: a reply that is not an answer
-(«¿qué hora es?») gets the ordinary reply. An older robot ignores the hint and an older server
+(«¿qué día es hoy?») is answered as in any turn. An older robot ignores the hint and an older server
 never sends it; both keep working. In the log a reply turn looks like any other turn: the same
 `Speaker verdict`, `Identity fusion` and `Candidate answer` lines, and `Speaker verdict` is
 unchanged (a `unknown` on a short clip is still the voice check, not a listening problem; since
@@ -1421,6 +1420,137 @@ One turn shares one request id from the robot's `Turn sent` line to every server
 (`turn.start` and `pipeline.timing` with the free memory, `turn.decision` with `decide_ms`); a
 background job logs `conversation.job` with its row, model, time and outcome.
 
+### Backups and restore (Plan 0097, ADR 0033): off by default
+
+A backup is one sealed copy of the memory, made by [restic](https://restic.net) on a disk apart (today a
+USB drive). Without the password nobody can open it, not even you.
+
+**What it holds:** the database, the deletion register, the record of the alta (`data/commissioning/`), the
+kept originals of your documents and the ones still in the queue. **What it does not hold:** faces and
+voices (you enrol again after a restore), the inbox (your own copies), `.env`, the models, the logs, the
+exports, and the password itself.
+
+#### Prepare it, once
+
+1. **restic** 0.17.1 or newer. Close and open the terminal afterwards:
+
+   ```powershell
+   winget install --exact --id restic.restic
+   ```
+
+2. **The USB drive, always with the same letter.** Plug it in, open *Disk Management*
+   (`diskmgmt.msc`), right-click its volume, *Change Drive Letter and Paths*, and pick a letter far
+   from the usual ones, for example `R:`. Windows remembers it for that drive.
+3. **The password file, by hand.** Create a text file outside the repository, outside `data/` and
+   **not on the USB drive**, for example `C:\iroko\backup-password.txt`, with one long line. Keep a
+   second copy off the laptop (on paper, or in your password manager). Lose both and every backup is
+   lost; keep it beside the backups and the seal protects nothing. Never paste it in a chat, an issue
+   or a log.
+4. **The settings,** in `.env`, with full paths:
+
+   ```
+   BACKUP_REPOSITORY=R:\iroko-backup
+   BACKUP_PASSWORD_FILE=C:\iroko\backup-password.txt
+   BACKUP_ENABLED=false
+   # RESTIC_EXECUTABLE=C:\full\path\restic.exe   (only when restic is not on the PATH)
+   ```
+
+5. **The first backup, by hand,** with the server stopped and the drive plugged in:
+
+   ```powershell
+   just backup
+   ```
+
+   It creates the repository and says so. If it says that again another day, the drive is not the one
+   you think.
+6. `BACKUP_ENABLED=true`, and start the server.
+
+#### Every day
+
+- With the switch on (it needs `MEMORY_ENABLED=true`) the server saves once a day, when nobody has
+  talked for two minutes, and before a database update. It never creates a repository: only
+  `just backup` does.
+- **The drive may be away.** The robot keeps working; the log gets one `backup.failed` line with
+  `repository_missing` each hour, and the next try after you plug it in saves. A start with a last
+  success older than 3 days warns.
+- **An update with the drive away** stops the start, on purpose. Plug the drive in, or set
+  `BACKUP_ENABLED=false` for that start.
+- `just db-health` ends with «Último respaldo: hace N días» or «Último respaldo: nunca».
+- **Before you take the drive out,** eject it from the taskbar. Not while a backup runs.
+- `just backup` works with the switch off too. The server must be stopped, and stays stopped until
+  the command ends: a start in the middle is refused.
+
+#### Restore
+
+Server stopped, drive plugged in:
+
+```powershell
+just restore --list
+just restore --actor pipec
+```
+
+The first shows the date and the id of each backup, newest first. The second restores the newest one
+(`--snapshot <id>` for another). Works with `BACKUP_ENABLED` off too.
+
+1. It fetches the backup and checks it. Nothing of yours has moved yet.
+2. It says the date of the backup, its documents, and how many deletions made since then will be applied
+   again. **What you deleted for good (`just admin forget …`, `just admin docs remove`) stays deleted.**
+   It also says what goes back to that day: whatever you archived («olvídate de…» by voice only
+   archives, so the robot may say it again), corrected or revoked later, **and your PIN**.
+3. It asks for `SI`, in capitals. Anything else leaves everything as it was.
+4. At the end: start the server, enrol your face (`just onboard`) and your voice
+   (`just speaker-auth-demo --enroll`), look at what you had archived or revoked, and change the PIN again
+   if you had changed it. Documents that were approved and not stored yet wait for your approval again
+   (`just admin docs review`).
+
+- **What was there before** is kept in `data/backups/before-restore-<date>/` (and in the documents folder
+  when it is on another drive). It still holds what you had deleted and the old faces and voices, in the
+  clear: delete it once you have checked that all is well.
+- **Free space** needed on the data drive: twice the size of the backup plus one copy of the database.
+- **If it is cut** (power, a closed window), nothing opens the database until it is put right: the server
+  says «Hay una restauración a medias: ejecuta `just restore`.». Run it; it puts everything back as it was
+  and then starts again. If it says that it cannot finish, your data is in `backups/before-restore-…`:
+  delete and move nothing, and ask for help (if your documents live on another drive, connect it and
+  try again first). Do not change `DOCUMENTS_DIR` or `BRAIN_DB_PATH` in between.
+- **With the laptop's disk lost,** restore before anything else: do not load documents, delete or commission
+  on the new empty database first. There is no deletion register to compare with, so what you deleted after
+  that backup comes back, and the command says so.
+- **«N archivos del respaldo no tenían registro…»:** files that were arriving while that backup was made.
+  They are not put back, and they are still inside the backup.
+
+#### Update the server
+
+1. Stop it (one `Ctrl+C`, and wait).
+2. `just backup`
+3. `git pull`, then `uv sync --extra cuda` when `uv.lock` changed.
+4. `just run-server`, **before any other command**: the start saves the database again if it needs an
+   update and then updates it. `just setup-personal`, `just commission` and the enrolment scripts
+   also update the database, without that backup.
+
+#### Stopping the server
+
+Press `Ctrl+C` **once** and wait. The answer in flight is finished and recorded, for at most 30 seconds,
+and a backup in progress is waited for (seconds to minutes). A second press does not hurry it: it only
+loses the record of that last exchange. A scene description takes longer than 30 seconds, so stopping
+in the middle of one loses that answer.
+
+#### The laptop's own disk
+
+The backup is sealed; `data/` on the laptop is protected only by the disk's encryption. In a PowerShell
+opened as administrator:
+
+```powershell
+manage-bde -status C:
+```
+
+«Protection On» («Protección activada») is what you want.
+
+#### When the server moves to another machine
+
+Nothing here depends on Windows: the paths are settings and restic runs on Linux and macOS. On Linux an
+unplugged disk can leave its mount folder empty, and a `just backup` by hand would then create a
+repository on the internal disk: check that the disk is mounted before the first one.
+
 ## 4. Feature-flag reference
 
 | Variable | Default | Effect |
@@ -1466,6 +1596,9 @@ background job logs `conversation.job` with its row, model, time and outcome.
 | `HOUSEHOLD_TIMEZONE` | `America/Santiago` | Server: where a spoken day («ayer», «el martes») is cut; an unknown zone stops the server at start-up |
 | `PROFILE_CARD_POSITION` | `with_memory` | Where the card sits in the system prompt: `with_memory` (right after the emotion adaptation) or `before_language` (right before the language rule, which stays last); any other value stops the server at start-up. Try both and keep the one the model follows better (acceptance 8 of Plan 0074) |
 | `VAD_REPLY_SILENCE_MS` / `REPLY_WAIT_S` | `1600` / `15` | Robot, streaming mode: end-of-speech silence and wait for speech when the robot listens once to the reply to a spoken memory offer (Plan 0067); first values to tune, see the memory dialogue above |
+| `BACKUP_ENABLED` | `false` | Server: the daily sealed backup and the one before a database update (Plan 0097); needs `MEMORY_ENABLED`, the two paths below and restic. Off, the server never looks for restic; `just backup` and `just restore` work either way |
+| `BACKUP_REPOSITORY` / `BACKUP_PASSWORD_FILE` | unset | Full paths, outside `data/`: the folder of the backups, and the file that holds only their password |
+| `RESTIC_EXECUTABLE` | `restic` | The restic program: a name on the PATH or a full path; 0.17.1 or newer |
 | `UVICORN_WORKERS` | `1` | Must stay `1` — owner/face grants are process-local; the server refuses to start otherwise |
 
 **No startup guard between streaming and vision** (Plan 0089): the robot starts in streaming

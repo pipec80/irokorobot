@@ -94,8 +94,10 @@ generated from the code, not hand-maintained).
 
 Two distinct probes (Plan 0040):
 
-- `GET /health` — liveness only. Returns `200` once the process answers
-  requests at all.
+- `GET /health` — liveness. Always returns `200`, in under 2 s, once the
+  process answers requests at all. Its `ollama` field (`up` or `down`,
+  Plan 0097) says whether Ollama answered just then; `down` is not an
+  error of the server, which still answers what needs no model.
 - `GET /ready` — readiness. Returns `200` only once the lifespan has
   completed and every mandatory local resource is confirmed loaded (STT
   model, TTS voice, and the database when `MEMORY_ENABLED=true`), with no

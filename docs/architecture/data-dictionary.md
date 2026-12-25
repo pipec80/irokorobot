@@ -663,7 +663,7 @@ The table is STRICT.
 - **Owner module:** `memory/meta.py`
 - **Domain:** administration
 - **Classification:** system state
-- **Retention:** Kept; a flag is overwritten in place. `deletion_register_seq` is the register's replay marker; `deletion_register_waiting` the lines a key refused; `document_originals_owed` the comma separated hashes of deleted document sources whose kept original is still to be unlinked (written by the trigger `document_sources_forgotten`, by `docs add` and `docs replace` before a copy, and settled by the sweep or by storing a source with that hash).
+- **Retention:** Kept; a flag is overwritten in place. `deletion_register_seq` is the register's replay marker; `deletion_register_waiting` the lines a key refused; `document_originals_owed` the comma separated hashes of deleted document sources whose kept original is still to be unlinked (written by the trigger `document_sources_forgotten`, by `docs add` and `docs replace` before a copy, and settled by the sweep or by storing a source with that hash); `backup_last_ok_at` the instant of the last sealed backup that ended well (`backup/run.py`, Plan 0097).
 
 | Column | Type | Rules |
 |---|---|---|
