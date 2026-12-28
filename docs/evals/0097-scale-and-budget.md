@@ -15,6 +15,9 @@ Two measurements on the laptop (Windows, i7-11390H, 15.7 GB, MX450 2 GB), with i
   answered, but once took 2.54 s with eight turns at once (its promise is under 2 s). The model
   answered every turn only up to two at a time. `UVICORN_LIMIT_CONCURRENCY` goes from 100 to **8** (twice two,
   never under 8). An existing `.env` that sets the old value keeps it until edited.
+- **`/health` can say `ollama: down` while Ollama is only busy.** While the model was generating,
+  Ollama often took longer to list its models than the 1 s `/health` waits for it (its log shows
+  those calls cancelled). Seen here, not changed here.
 - **A turn is slow.** One turn alone took 37.6 s, 30 s of it in the model (75 s for the unmeasured
   first one). With Whisper `medium` on the 2 GB GPU, Ollama put 5 of the model's 37 layers on the
   GPU and generated 1.5 to 3 tokens per second; the prompt was 915 tokens. The server's own logs of
