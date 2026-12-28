@@ -278,6 +278,89 @@ async def test_forgetting_a_taste_with_one_ended_row_says_it_in_the_singular(
     assert await _rows() == set()
 
 
+async def _told(owner: int, *turns: tuple[str, str]) -> list[int]:
+    """Store ``(heard, said)`` turns and return their ids."""
+    found: list[int] = []
+    await db.open_db()
+    for number, (heard, said) in enumerate(turns):
+        turn = make_turn(
+            heard,
+            said,
+            voice=TurnVerdict.VERIFIED,
+            correlation_id=UUID(int=500 + number),
+            at=_T0 + timedelta(hours=6, seconds=number),
+        )
+        await record.append_turn(turn, owner_entity_id=owner, now=turn.at)
+        async with db.transaction() as conn:
+            turn_id = await record.find_turn_id(conn, turn.correlation_id)
+        assert turn_id is not None
+        found.append(turn_id)
+    await db.close_db()
+    db._conn = None
+    return found
+
+
+@pytest.mark.parametrize(
+    "turns, held, start",
+    [
+        (
+            (("Me gusta mucho el Té.", "qué bueno"), ("¿te acuerdas?", "no te oí")),
+            (0,),
+            "El diario todavía lo dice en 1 turno. Sigue guardado; bórralo con `forget turn`",
+        ),
+        (
+            (("me gusta el té", "qué bueno"), ("¿qué me gusta?", "Te gusta el té.")),
+            (0, 1),
+            "El diario todavía lo dice en 2 turnos. Siguen guardados; bórralos con `forget turn`",
+        ),
+    ],
+)
+async def test_forgetting_a_taste_names_the_diary_turns_that_still_say_it(
+    ids: dict[str, int], turns: tuple[tuple[str, str], ...], held: tuple[int, ...], start: str
+) -> None:
+    """The turns are separate memories (ADR 0032 decision 2): named, never deleted here."""
+    stored = await _told(ids["owner"], *turns)
+    lines, write = _sink()
+
+    assert await _run(_forget("fact", ids["taste"]), _Script(_PIN, "SI"), write) == 0
+
+    announced = f"{start} ({', '.join(str(stored[at]) for at in held)})."
+    assert announced in lines
+    assert lines.index(announced) < lines.index("Esto no se puede deshacer.")
+    assert await _count("SELECT COUNT(*) FROM conversation_turns") == 3 + len(turns)
+
+
+async def test_a_taste_is_found_in_a_turn_heard_without_its_accent(ids: dict[str, int]) -> None:
+    likes = resolve_predicate("likes")
+    assert likes is not None
+    await db.open_db()
+    fact = await relational_v4.assert_literal_fact(
+        subject_entity_id=ids["owner"],
+        definition=likes,
+        value="el maní",
+        visibility="personal",
+        sensitivity="normal",
+    )
+    await db.close_db()
+    db._conn = None
+    [turn] = await _told(ids["owner"], ("me gusta el mani", "qué bueno"))
+    lines, write = _sink()
+
+    assert await _run(_forget("fact", fact.id), _Script(_PIN, "SI"), write) == 0
+
+    assert any(line.endswith(f"`forget turn` ({turn}).") for line in lines)
+
+
+async def test_forgetting_a_taste_no_turn_says_adds_no_line(ids: dict[str, int]) -> None:
+    """The pronoun «te» is not the taste «el té»."""
+    await _told(ids["owner"], ("¿te acuerdas?", "no te oí"))
+    lines, write = _sink()
+
+    assert await _run(_forget("fact", ids["taste"]), _Script(_PIN, "SI"), write) == 0
+
+    assert not any("diario" in line or "forget turn" in line for line in lines)
+
+
 async def test_a_wrong_pin_deletes_nothing_and_audits_the_refusal(ids: dict[str, int]) -> None:
     code = await _run(
         _forget("fact", ids["taste"]), _Script("000000", "000000", "000000"), _sink()[1]

@@ -13,7 +13,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING
+import re
+from typing import TYPE_CHECKING, Final
+import unicodedata
 
 from server import db
 from server.memory import (
@@ -31,10 +33,15 @@ from server.memory.admin_audit import (
 )
 from server.memory.candidates import facts_confirmed_from_turn
 from server.memory.deletion_register import Deletion, DeletionKind, ForgetResult, forget
-from server.memory.forget_scope import person_deletions, person_scope, restore_archived
+from server.memory.forget_scope import (
+    mentions,
+    person_deletions,
+    person_scope,
+    restore_archived,
+)
 from server.memory.lexicon import CHANGE_TASTES
 from server.memory.predicate_registry import resolve_predicate
-from server.text_keys import comparison_key
+from server.text_keys import ARTICLES, comparison_key
 
 if TYPE_CHECKING:
     from server.memory.admin_ops import AdminActor
@@ -53,6 +60,9 @@ __all__ = [
 ]
 
 _SHORT_TEXT = 60
+#: A value this short can meet a pronoun once its accent is folded away («té», «te»).
+_SHORT_VALUE: Final = 3
+_WORD: Final = re.compile(r"\w+")
 
 
 class ForgetKind(StrEnum):
@@ -127,17 +137,67 @@ def _also_deleted(history: list[int]) -> tuple[str, ...]:
     return (f"También se borran {len(history)} datos anteriores con el mismo valor ({ids}).",)
 
 
-async def _plan_fact(row_id: int) -> ForgetPlan:
+def _words(text: str) -> list[str]:
+    """The words of *text*, case-folded, their accents kept."""
+    return _WORD.findall(unicodedata.normalize("NFC", text).casefold())
+
+
+def _holds(text: str, value: str) -> bool:
+    """Whether *text* says *value* as whole words; only a short value must keep its accents."""
+    key = comparison_key(value)
+    if len(key) > _SHORT_VALUE:
+        return mentions(text, (key,))
+    wanted = _words(value)
+    while wanted and wanted[0] in ARTICLES:
+        wanted.pop(0)
+    return bool(wanted) and f" {' '.join(wanted)} " in f" {' '.join(_words(text))} "
+
+
+async def _still_told(owner_entity_id: int, value: str) -> tuple[str, ...]:
+    """The line that names the diary turns still holding the value: a count and ids only.
+
+    They are memories of their own (ADR 0032 decision 2), so they are not deleted with the fact;
+    left unsaid, recall would go on quoting them as current.
+    """
+    turns = sorted(
+        turn_id
+        for turn_id, heard, said in await conversation_record.turn_texts(owner_entity_id)
+        if _holds(heard, value) or _holds(said, value)
+    )
+    if not turns:
+        return ()
+    ids = ", ".join(str(turn_id) for turn_id in turns)
+    if len(turns) == 1:
+        return (
+            "El diario todavía lo dice en 1 turno. Sigue guardado; bórralo con "
+            f"`forget turn` ({ids}).",
+        )
+    return (
+        f"El diario todavía lo dice en {len(turns)} turnos. Siguen guardados; bórralos con "
+        f"`forget turn` ({ids}).",
+    )
+
+
+async def _plan_fact(owner_entity_id: int, row_id: int) -> ForgetPlan:
     field_id = f"fact:{row_id}"
     fact = await relational_v4.get_literal_fact(row_id)
     if fact is None:
         return _refused(TargetKind.POOL_LITERAL, field_id, "No hay un dato con ese número.")
     history = sorted(await _history_of(fact))
+    told = (
+        await _still_told(owner_entity_id, fact.value_text)
+        if fact.predicate in CHANGE_TASTES
+        else ()
+    )
     return ForgetPlan(
         tuple(Deletion(DeletionKind.LITERAL_FACT, fact_id) for fact_id in (row_id, *history)),
         TargetKind.POOL_LITERAL,
         field_id,
-        (f"Se borra para siempre el dato {row_id}, con su historia.", *_also_deleted(history)),
+        (
+            f"Se borra para siempre el dato {row_id}, con su historia.",
+            *_also_deleted(history),
+            *told,
+        ),
     )
 
 
@@ -248,7 +308,7 @@ async def plan_forget(
         return _refused(TargetKind.POOL_LITERAL, kind.value, "Falta el número (id).")
     match kind:
         case ForgetKind.FACT:
-            return await _plan_fact(row_id)
+            return await _plan_fact(owner_entity_id, row_id)
         case ForgetKind.RELATION:
             return await _plan_relation(row_id)
         case ForgetKind.TURN:
