@@ -287,6 +287,15 @@ def _words(text: str) -> set[str]:
     return set(content_words(normalize_spanish(text)))
 
 
+def _own_stems(hit: RecallHit, asked: set[str]) -> set[str]:
+    """The stems a memory has of its own: not the question's, not the diary's opening."""
+    body = hit.unit.body
+    if hit.unit.kind == "episode":
+        body = body.removeprefix(_DIARY_OPENING)
+    words = _words(body)
+    return {word[:_WORD_STEM] for word in words - asked}
+
+
 def _completed(
     answer: str, question: str, hits: Sequence[RecallHit], *, today: date, tz: ZoneInfo
 ) -> str:
@@ -295,8 +304,9 @@ def _completed(
     The quote carries its day, as the template's does: an old «hoy» is not today. Only the
     owner's own words (``turn`` units) holding every word the question shares with what
     was found. A memory is carried when the answer has a word of its own; one is added only when
-    the first sentence carries another, since an answer that carries none has reworded them. The
-    two sentences share one length budget: past it, *answer* stays as it is.
+    the first sentence carries another, since an answer that carries none has reworded them. A
+    memory that only a later sentence carries would be lost, so then *answer* stays as it is, and
+    also past the length budget the two sentences share.
     """
     turns = [hit for hit in hits if hit.unit.kind == "turn"]
     asked = _words(question)
@@ -306,15 +316,19 @@ def _completed(
     first = _first_sentence(answer)
     said = {word[:_WORD_STEM] for word in _words(answer)}
     opening = {word[:_WORD_STEM] for word in _words(first)}
+    if any(
+        not said.isdisjoint(own) and opening.isdisjoint(own)
+        for own in (_own_stems(hit, asked) for hit in hits)
+    ):
+        return answer
     carried = False
     left_out: list[RecallHit] = []
     for hit in turns:
-        words = _words(hit.unit.body)
-        own = {word[:_WORD_STEM] for word in words - asked}
-        if subject <= words and own:
+        own = _own_stems(hit, asked)
+        if subject <= _words(hit.unit.body) and own:
             if said.isdisjoint(own):
                 left_out.append(hit)
-            elif not opening.isdisjoint(own):
+            else:
                 carried = True
     if not (carried and left_out):
         return answer

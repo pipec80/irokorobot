@@ -473,6 +473,23 @@ async def test_an_answer_that_leaves_one_out_keeps_to_two_sentences(chat: AsyncM
     )
 
 
+@pytest.mark.parametrize(
+    "second",
+    [
+        _hit(19, "En el viaje a Puerto Lindo comimos ceviche.", datetime(2026, 11, 3, tzinfo=UTC)),
+        _hit(20, "La persona contó que comieron ceviche.", datetime(2026, 11, 3), "episode"),
+    ],
+)
+async def test_a_memory_only_the_second_sentence_carries_is_not_dropped(
+    chat: AsyncMock, second: RecallHit
+) -> None:
+    """With three memories, the third one took the place of the ceviche (Plan 0097 review)."""
+    third = _hit(21, "En el viaje a Puerto Lindo compramos un mantel.", datetime(2026, 11, 3))
+    answer = f"{_ONE_OF_TWO} También comiste ceviche."
+
+    assert await _trip(chat, answer, (_TRIP_HITS[1], second, third)) == answer
+
+
 async def test_only_the_first_sentence_of_the_left_out_memory_is_quoted(chat: AsyncMock) -> None:
     hits = (
         _hit(
