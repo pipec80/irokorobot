@@ -45,8 +45,10 @@ from scripts.harness_protocol import (
     SENSES_FILE,
     SPOKEN_FILE,
     UNUSED_ANSWERS_EXIT,
+    BackupPaths,
     HarnessPerson,
     Senses,
+    backup_refusal,
     folder_refusal,
 )
 
@@ -99,6 +101,8 @@ _READY_TIMEOUT_S: Final = 60.0
 _STOP_TIMEOUT_S: Final = 60.0
 _COMMAND_TIMEOUT_S: Final = 120.0
 _CTRL_C_TIMEOUT_S: Final = 10.0
+#: How long the system may take to say that a child has ended.
+_DEATH_WAIT_S: Final = 1.0
 _TURN_TIMEOUT_S: Final = 180.0
 _POLL_S: Final = 0.05
 #: Past the job interval: a tick has had its turn.
@@ -142,6 +146,7 @@ class TurnResult:
     spoken: tuple[str, ...]  # every text the synthesizer received: the audible output
     latency_ms: float
     completed: bool = True  # False: a stream that did not end in ``done``
+    request_id: str = ""  # its ``X-Request-ID``, which the server's log lines carry
 
 
 def _tone() -> bytes:
@@ -327,6 +332,7 @@ class HarnessServer:
         now: datetime | None = None,
         product_cadences: bool = False,
         models: Mapping[str, str] | None = None,
+        backup: BackupPaths | None = None,
     ) -> None:
         """Choose the folder.
 
@@ -339,16 +345,21 @@ class HarnessServer:
                 ``COMPRESSED_CADENCES``; ``settle`` then needs a longer timeout.
             models: Model names for the child, keyed by ``MODEL_SETTINGS``; the product's
                 defaults otherwise.
+            backup: Where ``iroko-admin backup`` and ``restore`` work, beside *folder*; without
+                it the child has no backup configured.
 
         Raises:
-            ValueError: If the folder is one the harness may not touch, or *models* names
-                something that is not a model setting.
+            ValueError: If the folder is one the harness may not touch, the backup is not beside
+                it, or *models* names something that is not a model setting.
         """
         self._folder = folder.resolve()
         if reason := folder_refusal(self._folder, self._folder / DATABASE_NAME):
             raise ValueError(f"harness folder refused: {reason}")
         if unknown := set(models or {}) - set(MODEL_SETTINGS):
             raise ValueError(f"not a model setting: {sorted(unknown)}")
+        if backup is not None and (reason := backup_refusal(self._folder, backup)):
+            raise ValueError(f"harness backup refused: {reason}")
+        self._backup = backup
         self._models = dict(models or {})
         self._exports = 0
         self._ollama_url = ollama_url
@@ -382,6 +393,23 @@ class HarnessServer:
         """Whether the server's process is alive."""
         return self._child is not None and self._child.returncode is None
 
+    @property
+    def exited(self) -> bool:
+        """Whether the child ended by itself: nobody asked it to stop or killed it."""
+        return self._child is not None and self._child.returncode is not None
+
+    @property
+    def can_back_up(self) -> bool:
+        """Whether the child was given somewhere to back up."""
+        return self._backup is not None
+
+    async def died(self) -> bool:
+        """:attr:`exited`, after giving the system a moment to say so."""
+        if self._child is not None:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._child.wait(), _DEATH_WAIT_S)
+        return self.exited
+
     def advance(self, by: timedelta) -> None:
         """Move the clock forward, from the next ``prepare``, ``start`` or ``admin`` on.
 
@@ -412,6 +440,24 @@ class HarnessServer:
         code, _ = await self._command("prepare", payload)
         if code != 0:
             raise RuntimeError(f"prepare failed (exit {code})\n{self._log_tail()}")
+
+    async def enrol(self, people: Sequence[HarnessPerson]) -> None:
+        """Enrol these people's faces and voices again, with the server stopped.
+
+        A restored backup holds no biometrics (Plan 0097 D-2): the real enrolment functions are
+        run over the people it does hold.
+
+        Args:
+            people: As given to :meth:`prepare`.
+
+        Raises:
+            RuntimeError: If the server is running or the child could not do it.
+        """
+        if self._child is not None:
+            raise RuntimeError("enrolment runs with the server stopped")
+        code, _ = await self._command("enrol", {"people": [asdict(person) for person in people]})
+        if code != 0:
+            raise RuntimeError(f"enrolment failed (exit {code})\n{self._log_tail()}")
 
     async def start(self) -> None:
         """Start the server and return when ``/ready`` answers 200.
@@ -468,7 +514,7 @@ class HarnessServer:
         await self._request_finished(request_id)
         status, words, completed = read_reply(response, stream=stream)
         spoken = tuple(self._spoken()[heard_before:])
-        return TurnResult(status, words, spoken, latency_ms, completed)
+        return TurnResult(status, words, spoken, latency_ms, completed, request_id)
 
     def interrupt(self) -> None:
         """Ask the server to stop, without waiting: CTRL_BREAK on Windows, SIGINT elsewhere."""
@@ -627,6 +673,12 @@ class HarnessServer:
     def _arguments(self, port: int) -> list[str]:
         arguments = ["--ollama-url", self._ollama_url, "--port", str(port)]
         arguments += [f"--model={name}={value}" for name, value in self._models.items()]
+        if self._backup is not None:
+            arguments += [
+                f"--restic={self._backup.restic}",
+                f"--backup-repository={self._backup.repository}",
+                f"--backup-password-file={self._backup.password_file}",
+            ]
         if self._product_cadences:
             arguments.append("--product-cadences")
         if instant := self._instant():

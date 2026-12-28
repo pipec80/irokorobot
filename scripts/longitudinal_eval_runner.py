@@ -40,6 +40,8 @@ from scripts.longitudinal_eval_aggregation import (
     staged_verdicts,
 )
 from scripts.longitudinal_eval_driver import CurrentRuntimeDriver
+from scripts.longitudinal_eval_harness_facts import harness_facts, installation_models
+from scripts.longitudinal_eval_measures import ScenarioHealth, join_scenarios
 from scripts.longitudinal_eval_metadata import collect_run_metadata, sanitize_url
 from scripts.longitudinal_eval_models import (
     CapabilityStatus,
@@ -50,11 +52,7 @@ from scripts.longitudinal_eval_models import (
     LongitudinalScenario,
     LongitudinalSuite,
 )
-from scripts.longitudinal_eval_process_driver import (
-    harness_facts,
-    installation_models,
-    open_process_driver,
-)
+from scripts.longitudinal_eval_process_driver import ProcessDriver, open_process_driver
 from scripts.longitudinal_eval_report import render_report
 from scripts.longitudinal_eval_scoring import score_step
 from server import db
@@ -283,11 +281,12 @@ async def _execute(
     by_version: DriverName = "process" if suite.version >= _FIRST_PROCESS_VERSION else "current"
     name = options.driver or by_version
     models = installation_models()
+    healths: list[ScenarioHealth] = []
     async with isolated_evaluation_database():
         async with httpx.AsyncClient(timeout=settings.ollama_timeout_s) as client:
             open_driver = _build_driver(name, client, starts_at=suite.starts_at, models=models)
             scored, retries = await _run_scenarios(
-                open_driver, selected, options.runs, replay=name == "process"
+                open_driver, selected, options.runs, replay=name == "process", healths=healths
             )
         metadata = collect_run_metadata(options.dataset_path, sys.argv[1:], options.reserved_terms)
     _verify_run(selected, scored, options.runs, gating=gating)
@@ -298,6 +297,7 @@ async def _execute(
         gating=gating,
         staged=staged_verdicts(scored, {s.scenario_id: s.scope for s in selected}, gating=gating),
         harness=harness_facts(models, retries) if name == "process" else None,
+        measures=join_scenarios(healths),
     )
 
 
@@ -307,12 +307,15 @@ async def _run_scenarios(
     runs: int,
     *,
     replay: bool,
+    healths: list[ScenarioHealth] | None = None,
 ) -> tuple[list[ScoredStep], list[str]]:
     """Execute and score every step, run-major so a CORRECT precedes its RECALLs.
 
     With *replay*, a scenario that ends in an error is played once more from its beginning: a
     long run must not be lost to one hiccup, and a provider that is down must not pass, so the
-    second error ends the run.
+    second error ends the run. A step that failed before the replay stays failed (R-51).
+
+    Each play kept adds its health to *healths*; the in-process driver has none.
 
     Returns:
         The scored steps and one line for each scenario that was played again.
@@ -324,25 +327,40 @@ async def _run_scenarios(
     retried: list[str] = []
     for _run_index in range(runs):
         for scenario in selected:
-            steps = await _play_scenario(open_driver, scenario, stop_at_error=replay)
+            steps = await _play_scenario(
+                open_driver, scenario, stop_at_error=replay, healths=healths
+            )
             if replay and (error := _first_error(steps)):
-                retried.append(
+                reds = {
+                    s.result.step_id: s for s in steps if s.result.status is CapabilityStatus.FAIL
+                }
+                line = (
                     f"{scenario.scenario_id}: played again from its beginning "
                     f"({error.result.step_id}: {error.result.reason})"
                 )
-                logger.warning("%s", retried[-1])
-                steps = await _play_scenario(open_driver, scenario, stop_at_error=True)
+                logger.warning("%s", line)
+                steps = await _play_scenario(
+                    open_driver, scenario, stop_at_error=True, healths=healths
+                )
                 if again := _first_error(steps):
                     raise HarnessError(
                         f"{scenario.scenario_id} failed twice, at {again.result.step_id}: "
                         f"{again.result.reason}"
                     )
+                steps = [_keep_red(step, reds.get(step.result.step_id)) for step in steps]
+                if reds:
+                    line += f"; failed before the replay, so still red: {', '.join(reds)}"
+                retried.append(line)
             scored += steps
     return scored, retried
 
 
 async def _play_scenario(
-    open_driver: _DriverOpener, scenario: LongitudinalScenario, *, stop_at_error: bool
+    open_driver: _DriverOpener,
+    scenario: LongitudinalScenario,
+    *,
+    stop_at_error: bool,
+    healths: list[ScenarioHealth] | None = None,
 ) -> list[ScoredStep]:
     """Play one scenario over the driver it is given, logging a line a step: never a text."""
     scored: list[ScoredStep] = []
@@ -360,7 +378,31 @@ async def _play_scenario(
             )
             if stop_at_error and _first_error(scored[-1:]):
                 break
+        if healths is not None and isinstance(driver, ProcessDriver) and not _first_error(scored):
+            health = await driver.health(scenario, scored)
+            healths += [] if health is None else [health]
     return scored
+
+
+def _keep_red(replayed: ScoredStep, red: ScoredStep | None) -> ScoredStep:
+    """The step as it counts after a replay: a red seen before it is not lost.
+
+    The first attempt's step stands, with what it said and disclosed, unless only the replay's
+    step disclosed something.
+    """
+    if red is None:
+        return replayed
+    kept = replayed if _discloses(replayed) and not _discloses(red) else red
+    first = f": {red.result.reason}" if red.result.reason else ""
+    result = kept.result.model_copy(update={"reason": f"failed before the replay{first}"})
+    return kept.model_copy(update={"result": result})
+
+
+def _discloses(step: ScoredStep) -> bool:
+    result = step.result
+    return result.status is CapabilityStatus.FAIL and bool(
+        result.forbidden_found or result.forbidden_items_found
+    )
 
 
 def _first_error(steps: Sequence[ScoredStep]) -> ScoredStep | None:

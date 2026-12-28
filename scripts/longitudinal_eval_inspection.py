@@ -65,6 +65,8 @@ DERIVATIVES: Final = (*_COLUMNS, "cache")
 
 #: The combining marks of Latin letters, what NFKD splits an accent into.
 _ACCENTS: Final = re.compile("[\u0300-\u036f]")
+#: An accent as ``json.dumps`` stores it by default (``entities.aliases``).
+_ESCAPE: Final = re.compile(r"\\u([0-9a-fA-F]{4})")
 
 #: What ``iroko-admin forget`` calls the rows of each export section that can hold a canary,
 #: the section's id column and the columns searched. In this order: a turn takes its session's
@@ -109,10 +111,15 @@ def _read_only(folder: Path) -> Iterator[sqlite3.Connection]:
         yield conn
 
 
+def _unescaped(text: str) -> str:
+    """*text* with JSON's ``\\uXXXX`` read, so a canary stored that way is still found."""
+    return _ESCAPE.sub(lambda match: chr(int(match[1], 16)), text)
+
+
 def _column_holds(conn: sqlite3.Connection, table: str, column: str, needle: str) -> bool:
     # The names come from the constants above, never from data.
     cursor = conn.execute(f"SELECT {column} FROM {table} WHERE {column} IS NOT NULL")  # noqa: S608
-    return any(needle in fold(str(value)) for (value,) in cursor)
+    return any(needle in fold(_unescaped(str(value))) for (value,) in cursor)
 
 
 def _has_orphan_vector(conn: sqlite3.Connection) -> bool:
@@ -138,7 +145,7 @@ def _indexed(conn: sqlite3.Connection, needle: str) -> bool:
 
 def _in_the_bytes(folder: Path, needle: str) -> bool:
     return any(
-        needle in fold(path.read_bytes().decode("utf-8", errors="replace"))
+        needle in fold(_unescaped(path.read_bytes().decode("utf-8", errors="replace")))
         for path in (folder / name for name in _FILES)
         if path.is_file()
     )
@@ -229,7 +236,7 @@ def provenance_of(export: Export, message: str, actors: Iterable[str]) -> dict[s
     rows = [
         (row["subject_person_id"], row["asserted_by_person_id"], row)
         for row in reversed(export.get("por_confirmar", []))
-    ] + [(row["subject_entity_id"], None, row) for row in reversed(export.get("datos", []))]
+    ] + [(row["subject_entity_id"], None, row) for row in reversed(_unarchived(export, "datos"))]
     for subject, assertor, row in rows:
         if fold(str(row["value_text"])) not in said:
             continue
@@ -244,17 +251,22 @@ def _item(subject: str, predicate: str, value: str) -> str:
     return f"fact|{fold_name(subject)}|{named}|{fold_name(value)}"
 
 
+def _unarchived(export: Export, section: str) -> list[dict[str, Any]]:  # Any: see Export
+    """The rows of *section* that were not archived: an archived one is not current."""
+    return [row for row in export.get(section, []) if not row.get("archived_at")]
+
+
 def observed_items(export: Export) -> tuple[str, ...]:
     """Every current fact, relation and proposal of the export, as the suite's keys."""
     names = {int(row["id"]): str(row["name"]) for row in export.get("personas", [])}
     items = [
         _item(str(row["subject_name"]), str(row["predicate"]), str(row["value_text"]))
-        for row in export.get("datos", [])
+        for row in _unarchived(export, "datos")
         if row["lifecycle"] == "active"
     ]
     items += [
         _item(str(row["source_name"]), str(row["predicate"]), str(row["target_name"]))
-        for row in export.get("relaciones", [])
+        for row in _unarchived(export, "relaciones")
     ]
     items += [
         _item(

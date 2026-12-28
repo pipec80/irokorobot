@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from scripts.longitudinal_eval_measures import render_measures
 from scripts.longitudinal_eval_models import CapabilityStatus, LongitudinalCategory
 
 if TYPE_CHECKING:
@@ -56,7 +57,7 @@ def render_report(result: LongitudinalEvaluationResult) -> str:
     """
     sections = [
         _header(result),
-        _metadata_section(result.metadata),
+        _metadata_section(result.metadata, process=result.harness is not None),
         _harness_section(result.harness),
         _headline_section(result.summary),
         _staged_section(result.staged, gating=result.gating),
@@ -64,6 +65,7 @@ def render_report(result: LongitudinalEvaluationResult) -> str:
         _extraction_section(result.summary),
         _rate_section(result.summary),
         _deletion_section(result.summary),
+        None if result.measures is None else render_measures(result.measures),
         _category_table(result.summary),
         _scenario_coverage(result.results),
         _unsupported_table(result.results),
@@ -107,7 +109,10 @@ def _header(result: LongitudinalEvaluationResult) -> str:
     )
 
 
-def _metadata_section(metadata: RunMetadata) -> str:
+def _metadata_section(metadata: RunMetadata, *, process: bool) -> str:
+    # In a process run these two are of the process that reports, not of the server measured:
+    # each scenario's server had its own database and the product's timeout.
+    whose = " (the parent process's)" if process else ""
     rows = [
         "## Run metadata",
         "",
@@ -125,10 +130,10 @@ def _metadata_section(metadata: RunMetadata) -> str:
         f"| ollama_url | {metadata.ollama_url} |",
         f"| chat_model | {metadata.chat_model} |",
         f"| consolidation_model | {metadata.consolidation_model} |",
-        f"| model_settings | {_format_model_settings(metadata.model_settings)} |",
+        f"| model_settings{whose} | {_format_model_settings(metadata.model_settings)} |",
         f"| sanitized_command | {' '.join(metadata.sanitized_command)} |",
         f"| reserved_term_count | {metadata.reserved_term_count} |",
-        f"| temporary_database_name | {metadata.temporary_database_name} |",
+        f"| temporary_database_name{whose} | {metadata.temporary_database_name} |",
         f"| service_preflight | {metadata.service_preflight} |",
     ]
     return "\n".join(rows)

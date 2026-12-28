@@ -14,20 +14,32 @@ import hashlib
 import json
 import logging
 import math
+import os
 import random
 import shutil
+import signal
 import sqlite3
 from typing import TYPE_CHECKING, Any
 
 import httpx
 import pytest
+from server.settings import settings
 from server.text_keys import normalize_spanish
 
-from scripts import longitudinal_eval_runner as runner
-from scripts.harness_process import HarnessPerson, HarnessServer, Senses
-from scripts.harness_protocol import MODEL_SETTINGS
+from scripts import (
+    longitudinal_eval_process_driver as driver_mod,
+    longitudinal_eval_runner as runner,
+)
+from scripts.eval_longitudinal_memory import load_suite
+from scripts.harness_process import HarnessPerson, HarnessServer, Senses, TurnResult
+from scripts.harness_protocol import MODEL_SETTINGS, REPO_ROOT
 from scripts.longitudinal_eval_aggregation import aggregate_results
-from scripts.longitudinal_eval_inspection import DERIVATIVES, inspect_derivatives
+from scripts.longitudinal_eval_harness_facts import differing_settings, harness_facts
+from scripts.longitudinal_eval_inspection import (
+    DERIVATIVES,
+    inspect_derivatives,
+    observed_items,
+)
 from scripts.longitudinal_eval_models import (
     CapabilityStatus,
     EvaluationActor,
@@ -37,9 +49,11 @@ from scripts.longitudinal_eval_models import (
     ProbeObservation,
     RunMetadata,
 )
-from scripts.longitudinal_eval_process_driver import ProcessDriver, harness_facts
+from scripts.longitudinal_eval_process_driver import ProcessDriver, backup_paths
 from scripts.longitudinal_eval_report import render_report
+from scripts.longitudinal_eval_scoring import score_step
 from tests.support.fake_ollama import FakeOllama
+from tests.support.fake_restic import FakeRestic
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -152,6 +166,17 @@ _SCENARIO = LongitudinalScenario(
 )
 
 
+async def _kill_the_child(server: HarnessServer) -> None:
+    """End the server from outside, as a crash would."""
+    assert server.pid is not None
+    os.kill(server.pid, signal.SIGTERM)
+    for _ in range(200):
+        if server.exited:
+            return
+        await asyncio.sleep(0.05)
+    pytest.fail("the child did not end")
+
+
 @dataclass
 class _Played:
     folder: Path
@@ -160,6 +185,8 @@ class _Played:
     models: set[tuple[str, str]] = field(default_factory=set)
     stream: str = ""
     broken: ProbeObservation | None = None
+    died: ProbeObservation | None = None
+    after_death: ProbeObservation | None = None
 
 
 async def _play(folder: Path) -> _Played:
@@ -175,6 +202,11 @@ async def _play(folder: Path) -> _Played:
                         ask = _step("broken", "propose", "Cuéntame un cuento canario.")
                         played.broken = await driver.execute_step(_SCENARIO, ask)
                         ollama.failing = False
+                    if step.step_id == "back_up":
+                        await _kill_the_child(server)
+                        ask = _step("after_a_death", "recall", _WHEN)
+                        played.died = await driver.execute_step(_SCENARIO, ask)
+                        played.after_death = await driver.execute_step(_SCENARIO, ask)
                     before = server.pid
                     played.seen[step.step_id] = await driver.execute_step(_SCENARIO, step)
                     played.pids[step.step_id] = (before, server.pid)
@@ -250,18 +282,33 @@ def test_forget_and_inspect_report_every_derivative(played: _Played) -> None:
         observation = _observed(played, step_id)
         assert observation.inspected_derivatives == dict.fromkeys(_NAMES, False), observation
         assert "chirimoya" not in observation.response
-    assert _observed(played, "forget").response.startswith("iroko-admin forget: ")
+    said = _observed(played, "forget").response
+    # There was something to delete in all five, and commands deleted it.
+    before, _, ran = said.partition("; ")
+    assert before.startswith("before: "), said
+    seen = dict(entry.split("=") for entry in before.removeprefix("before: ").split())
+    assert seen == dict.fromkeys(_NAMES, "present")
+    assert ran == "iroko-admin forget: 4 command(s), exit codes [0, 0, 0, 0]"
+
+
+def test_a_child_that_died_is_a_fail_and_is_started_again(played: _Played) -> None:
+    died, after = played.died, played.after_death
+    assert died is not None
+    assert died.status is CapabilityStatus.FAIL
+    assert "died" in str(died.reason)
+    assert after is not None
+    assert after.status is CapabilityStatus.PASS, after.reason
 
 
 def test_an_unknown_person_is_not_the_owner(played: _Played) -> None:
     assert "chirimoya" not in _observed(played, "stranger").response
 
 
-def test_backup_and_restore_are_unsupported_and_nothing_after_is_judged(played: _Played) -> None:
+def test_without_restic_backup_and_all_after_a_restore_are_unsupported(played: _Played) -> None:
     for step_id in ("back_up", "restore", "after_restore"):
         observation = played.seen[step_id]
         assert observation.status is CapabilityStatus.UNSUPPORTED
-        assert "not built yet" in str(observation.reason)
+        assert "restic is not installed" in str(observation.reason)
 
 
 def test_a_provider_failure_is_an_error_not_a_red(played: _Played) -> None:
@@ -295,50 +342,266 @@ def test_a_canary_left_in_a_free_page_is_found(played: _Played, tmp_path: Path) 
     assert left == {name: name == "cache" for name in _NAMES}
 
 
-class _StubServer:
-    """A server whose restart and command go as told; no process is started."""
+def test_a_canary_stored_as_json_escapes_is_found(played: _Played, tmp_path: Path) -> None:
+    for name in ("omnibot.db", "omnibot.db-wal"):
+        if (source := played.folder / name).is_file():
+            shutil.copy(source, tmp_path / name)
+    stamp = "2027-03-01T15:00:00.000000+00:00"
+    with contextlib.closing(sqlite3.connect(tmp_path / "omnibot.db")) as conn:
+        conn.execute(
+            "INSERT INTO entities (name,type,attributes,aliases,created_at,updated_at) "
+            "VALUES ('Zeta','other','{}',?,?,?)",
+            (json.dumps(["L\u00daCUMA"]), stamp, stamp),
+        )
+        conn.commit()
+    found = inspect_derivatives(tmp_path, "l\u00facuma")
+    assert found["fact"]
+    assert found["cache"]
 
-    def __init__(self, folder: Path, *, exit_code: int = 0, same_process: bool = False) -> None:
+
+def test_an_archived_fact_or_relation_is_not_a_current_item() -> None:
+    fact = {"subject_name": "Aria", "predicate": "likes", "lifecycle": "active"}
+    relation = {"source_name": "Aria", "predicate": "knows", "target_name": "Bruno"}
+    export = {
+        "datos": [
+            {**fact, "value_text": "kiwi", "archived_at": _DAY_ONE.isoformat()},
+            {**fact, "value_text": "higo", "archived_at": None},
+        ],
+        "relaciones": [{**relation, "archived_at": _DAY_ONE.isoformat()}],
+    }
+    assert observed_items(export) == ("fact|aria|likes|higo",)
+
+
+_SPOKEN = TurnResult(200, "Claro.", ("Claro.",), 1.0)
+_FALLBACK = str(type(settings).model_fields["llm_fallback_phrase"].default)
+
+
+class _StubServer:
+    """A server that does as told; no process is started."""
+
+    def __init__(
+        self,
+        folder: Path,
+        *,
+        exit_code: int = 0,
+        same_process: bool = False,
+        turn: TurnResult | Exception = _SPOKEN,
+        settles: bool = True,
+        model_fails_in: str = "",
+        exited: bool = False,
+        dies: bool = False,
+        running: bool = True,
+    ) -> None:
         self.folder = folder
-        self.running = True
+        self.running = running
+        self.exited = exited
+        self.can_back_up = False
         self.pid = 100
+        self.calls: list[str] = []
         self._exit_code = exit_code
         self._same_process = same_process
+        self._turn = turn
+        self._settles = settles
+        self._model_fails_in = model_fails_in
+        self._dies = dies
+
+    def _called(self, name: str) -> None:
+        self.calls.append(name)
+        if name == self._model_fails_in:
+            (self.folder / "logs").mkdir(exist_ok=True)
+            with (self.folder / "logs" / "server.log").open("a", encoding="utf-8") as log:
+                log.write('{"event": "ollama.failed"}\n')
+
+    async def prepare(self, _people: object, **_pin: str) -> None:
+        self._called("prepare")
+
+    async def start(self) -> None:
+        self._called("start")
+        self.running, self.exited = True, False
+        self.pid += 0 if self._same_process else 1
 
     async def stop(self) -> int:
+        self._called("stop")
         self.running = False
         return self._exit_code
 
-    async def start(self) -> None:
-        self.running = True
-        self.pid += 0 if self._same_process else 1
+    async def kill(self) -> None:
+        self._called("kill")
+        self.running, self.exited = False, False
+
+    async def died(self) -> bool:
+        return self._dies
 
     async def settle(self, _timeout_s: float) -> None:
-        return None
+        self._called("settle")
+        if not self._settles:
+            raise TimeoutError("still waiting")
 
     def advance(self, _by: object) -> None:
-        return None
+        self._called("advance")
 
-    async def admin(self, *_argv: str, answers: list[str]) -> tuple[int, list[str]]:
-        return 1, [f"refused after {len(answers)} answers"]
+    async def turn(self, _senses: Senses) -> TurnResult:
+        self._called("turn")
+        if isinstance(self._turn, Exception):
+            raise self._turn
+        return self._turn
+
+    async def export_copy(self, **_pin: str) -> Path:
+        self._called("export")
+        rows = [{"id": 1, "value_text": "la chirimoya"}]
+        path = self.folder / "export.json"
+        path.write_text(json.dumps({"sections": [{"key": "datos", "rows": rows}]}))
+        return path
+
+    async def admin(self, *argv: str, answers: list[str]) -> tuple[int, list[str]]:
+        self._called(f"admin {argv[0]}")
+        where = f"Base de datos: {self.folder / 'omnibot.db'}"
+        return 1, [where, f"refused after {len(answers)} answers"]
+
+
+async def _run_stub(server: _StubServer, *steps: LongitudinalStep) -> list[ProbeObservation]:
+    async with httpx.AsyncClient() as client:
+        driver = ProcessDriver(server, client)  # type: ignore[arg-type]  # a stand-in
+        return [await driver.execute_step(_SCENARIO, step) for step in steps]
+
+
+_ASK = _step("ask", "recall", "\u00bfQu\u00e9 tal?")
+_HOLDER = _step("holder", "propose", "Bruno", setup=True, admin_field="secret_holder")
+_RESTART = _step("r", "restart", "(x)")
 
 
 @pytest.mark.parametrize(
-    "server_args, step, said",
+    "told, step, status, said",
     [
-        ({"exit_code": 1}, _step("r", "restart", "(x)"), "exit code 1"),
-        ({"same_process": True}, _step("r", "restart", "(x)"), "same process"),
-        ({}, _step("a", "propose", "Bruno", setup=True, admin_field="secret_holder"), "exit 1"),
+        ({"turn": TurnResult(500, "", (), 1.0, False)}, _ASK, "fail", "HTTP 500"),
+        (
+            {"turn": TurnResult(500, "", (), 1.0, False), "model_fails_in": "turn"},
+            _ASK,
+            "fail",
+            "HTTP 500",
+        ),
+        ({"turn": TurnResult(200, "x", (), 1.0)}, _ASK, "fail", "said nothing"),
+        ({"turn": TurnResult(200, "x", (_FALLBACK,), 1.0)}, _ASK, "fail", "fallback"),
+        (
+            {"turn": TurnResult(200, "x", (_FALLBACK,), 1.0), "model_fails_in": "turn"},
+            _ASK,
+            "error",
+            "model",
+        ),
+        (
+            {"turn": TurnResult(200, "x", ("Hola",), 1.0, False)},
+            _ASK,
+            "fail",
+            "cut short",
+        ),
+        ({"settles": False}, _ASK, "fail", "background work"),
+        ({"settles": False, "model_fails_in": "settle"}, _ASK, "error", "model"),
+        ({"turn": httpx.ConnectError("x")}, _ASK, "error", "harness"),
+        ({"turn": httpx.ConnectError("x"), "dies": True}, _ASK, "fail", "died"),
+        ({"model_fails_in": "turn"}, _ASK, "error", "model"),
+        # The first start counts too: the baseline is taken before it.
+        ({"running": False, "model_fails_in": "start"}, _ASK, "error", "model"),
+        ({"exit_code": 1}, _RESTART, "fail", "exit code 1"),
+        ({"same_process": True}, _RESTART, "fail", "same process"),
+        ({"exit_code": 1}, _HOLDER, "fail", "exit code 1"),
+        ({}, _HOLDER, "fail", "iroko-admin add ended with exit 1"),
+        ({"exit_code": 1}, _step("i", "inspect_derivatives", "kiwi"), "fail", "exit code 1"),
+        ({"exit_code": 1}, _step("f", "forget", "chirimoya"), "fail", "exit code 1"),
     ],
 )
-async def test_a_restart_or_a_command_that_fails_is_a_fail(
-    tmp_path: Path, server_args: dict[str, Any], step: LongitudinalStep, said: str
+async def test_whose_fault_a_step_is(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    told: dict[str, Any],
+    step: LongitudinalStep,
+    status: str,
+    said: str,
 ) -> None:
-    async with httpx.AsyncClient() as client:
-        driver = ProcessDriver(_StubServer(tmp_path, **server_args), client)  # type: ignore[arg-type]  # a stand-in
-        observation = await driver.execute_step(_SCENARIO, step)
-    assert observation.status is CapabilityStatus.FAIL
+    monkeypatch.setattr(driver_mod, "inspect_derivatives", lambda *_: dict.fromkeys(_NAMES, False))
+    monkeypatch.setattr(driver_mod, "row_exists", lambda *_: True)
+    [observation] = await _run_stub(_StubServer(tmp_path, **told), step)
+    assert observation.status.value == status, observation.reason
     assert said in str(observation.reason)
+    if step is _RESTART:
+        assert "another process started" not in observation.response
+
+
+async def test_a_child_found_dead_is_started_not_prepared_again(tmp_path: Path) -> None:
+    server = _StubServer(tmp_path)
+    async with httpx.AsyncClient() as client:
+        driver = ProcessDriver(server, client)  # type: ignore[arg-type]  # a stand-in
+        await driver.execute_step(_SCENARIO, _ASK)
+        server.running, server.exited = False, True
+        found = await driver.execute_step(_SCENARIO, _ASK)
+        after = await driver.execute_step(_SCENARIO, _ASK)
+    assert found.status is CapabilityStatus.FAIL
+    assert "died" in str(found.reason)
+    assert after.status is CapabilityStatus.PASS
+    assert server.calls.count("prepare") == 0  # it was running when the driver took it
+    assert server.calls.count("start") == 1
+
+
+async def test_a_forbidden_phrase_said_before_an_error_is_a_fail(tmp_path: Path) -> None:
+    server = _StubServer(tmp_path, turn=TurnResult(200, "x", ("zzz",), 1.0), model_fails_in="turn")
+    [observation] = await _run_stub(server, _ASK)
+    assert observation.status is CapabilityStatus.FAIL
+    assert observation.response == "zzz"
+    assert "before the error" in str(observation.reason)
+
+
+async def test_what_a_command_prints_names_no_folder_of_this_machine(tmp_path: Path) -> None:
+    [observation] = await _run_stub(_StubServer(tmp_path), _HOLDER)
+    assert "Base de datos:" in observation.response
+    assert str(tmp_path) not in observation.response
+
+
+def _inspections(monkeypatch: pytest.MonkeyPatch, *present: tuple[str, ...]) -> None:
+    """Each inspection finds, in turn, only the names given to it."""
+    found = [{name: name in names for name in _NAMES} for names in present]
+    monkeypatch.setattr(driver_mod, "inspect_derivatives", lambda *_: found.pop(0))
+    monkeypatch.setattr(driver_mod, "row_exists", lambda *_: True)
+
+
+class _Obliging(_StubServer):
+    """Its commands succeed."""
+
+    async def admin(self, *argv: str, answers: list[str]) -> tuple[int, list[str]]:
+        await super().admin(*argv, answers=answers)
+        return 0, []
+
+
+async def test_a_deletion_of_nothing_is_a_fail_and_counts_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _inspections(monkeypatch, (), (), ())
+    steps = (_step("f", "forget", "kiwi"), _step("i", "inspect_derivatives", "kiwi"))
+    observations = await _run_stub(_Obliging(tmp_path), *steps)
+    scored = [score_step("s", step, seen) for step, seen in zip(steps, observations, strict=True)]
+    assert [step.result.status.value for step in scored] == ["fail", "fail"]
+    assert "no iroko-admin forget command ran" in str(observations[0].reason)
+    assert "never seen present" in str(observations[1].reason)
+    assert aggregate_results(scored).complete_deletion_rate == 0.0
+
+
+async def test_a_later_inspection_is_judged_on_what_was_seen_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _inspections(monkeypatch, _NAMES, (), ())
+    steps = (_step("f", "forget", "chirimoya"), _step("i", "inspect_derivatives", "chirimoya"))
+    observations = await _run_stub(_Obliging(tmp_path), *steps)
+    assert [seen.status.value for seen in observations] == ["pass", "pass"]
+    assert observations[1].inspected_derivatives == dict.fromkeys(_NAMES, False)
+
+
+async def test_a_derivative_never_seen_present_is_not_proven_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    there = ("fact", "episode", "embedding", "cache")
+    _inspections(monkeypatch, there, ())
+    [observation] = await _run_stub(_Obliging(tmp_path), _step("f", "forget", "chirimoya"))
+    assert observation.status is CapabilityStatus.FAIL
+    assert str(observation.reason).endswith("never seen present, so not proven deleted: summary")
+    assert set(observation.inspected_derivatives) == set(there)
 
 
 async def test_a_family_scenario_starts_no_server(tmp_path: Path) -> None:
@@ -353,18 +616,21 @@ async def test_a_family_scenario_starts_no_server(tmp_path: Path) -> None:
     assert list(tmp_path.iterdir()) == []
 
 
-def _opener(*attempts: CapabilityStatus) -> tuple[Any, list[str]]:  # Any: a driver opener
-    """A driver whose first step gives each of *attempts* in turn; and who was opened."""
+def _opener(
+    *attempts: CapabilityStatus | tuple[CapabilityStatus, str],
+) -> tuple[Any, list[str]]:  # Any: a driver opener
+    """A driver whose first steps give each of *attempts* in turn; and who was opened."""
     left, opened = list(attempts), []
 
     class _Driver:
         async def execute_step(
             self, _scenario: LongitudinalScenario, _step: LongitudinalStep
         ) -> ProbeObservation:
-            status = left.pop(0) if left else CapabilityStatus.PASS
+            told = left.pop(0) if left else CapabilityStatus.PASS
+            status, response = told if isinstance(told, tuple) else (told, "")
             return ProbeObservation(
                 status=status,
-                response="",
+                response=response,
                 observed_items=(),
                 observed_provenance={},
                 latency_ms=1.0,
@@ -398,6 +664,18 @@ async def test_a_scenario_with_an_error_is_played_again_once(
         await runner._run_scenarios(open_driver, [short], 1, replay=True)
 
 
+async def test_a_red_seen_before_a_replay_stays_red() -> None:
+    said = (CapabilityStatus.PASS, "zzz")  # the scorer finds the forbidden word
+    open_driver, _ = _opener(said, CapabilityStatus.ERROR)
+    short = _SCENARIO.model_copy(update={"steps": list(_STEPS[1:3])})
+    scored, retried = await runner._run_scenarios(open_driver, [short], 1, replay=True)
+    assert [step.result.status.value for step in scored] == ["fail", "pass"]
+    assert scored[0].result.reason == "failed before the replay"
+    assert scored[0].result.response == "zzz"
+    assert scored[0].result.forbidden_found == ["zzz"]
+    assert "still red: ordinary" in retried[0]
+
+
 async def test_settle_waits_for_names_and_sections_and_owes_nothing_in_a_session(
     tmp_path: Path,
 ) -> None:
@@ -418,6 +696,22 @@ async def test_settle_waits_for_names_and_sections_and_owes_nothing_in_a_session
         conn.execute("INSERT INTO conversation_records VALUES (NULL, 'pending')")
         conn.commit()
         await server.settle(timeout_s=3.0)
+
+
+def test_settings_that_differ_are_named_and_their_values_are_not(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(settings, "face_match_threshold", 0.123456)
+    monkeypatch.setattr(settings, "brain_db_path", tmp_path / "elsewhere.db")
+    monkeypatch.setattr(settings, "ollama_model", "another:1b")
+    names = differing_settings()
+    assert "FACE_MATCH_THRESHOLD" in names
+    assert "BRAIN_DB_PATH" not in names  # a path
+    assert "OLLAMA_MODEL" not in names  # handed to the child
+    said = " ".join(harness_facts(_MODELS, []).notes)
+    assert "FACE_MATCH_THRESHOLD" in said
+    assert "0.123456" not in said
+    assert str(tmp_path) not in said
 
 
 def test_the_report_names_what_was_replaced() -> None:
@@ -458,9 +752,99 @@ def test_the_report_names_what_was_replaced() -> None:
         "SQLite",
         "spoken.jsonl",
         "canary_story: played again",
+        "model_settings (the parent process's)",
+        "temporary_database_name (the parent process's)",
     ):
         assert said in report
+    assert "not built" not in report
 
 
 def test_the_owner_of_a_scenario_is_the_only_person_set_up() -> None:
     assert ProcessDriver.people(_SCENARIO) == [HarnessPerson("aria", "Aria", "owner")]
+
+
+_RESTORE_SCENARIO = "forgotten_stays_forgotten_after_a_restore"
+
+
+def _restore_scenario() -> LongitudinalScenario:
+    """The dataset's own, its restore three days later so the clock can be checked."""
+    suite = load_suite(REPO_ROOT / "tests" / "evals" / "golden_longitudinal_memory.yaml")
+    [scenario] = [one for one in suite.scenarios if one.scenario_id == _RESTORE_SCENARIO]
+    steps = [
+        step.model_copy(update={"advance_days": 3}) if step.operation == "restore" else step
+        for step in scenario.steps
+    ]
+    return scenario.model_copy(update={"steps": steps})
+
+
+async def _play_over_restic(
+    root: Path, restic: str, scenario: LongitudinalScenario
+) -> list[ProbeObservation]:
+    home = root / "home"
+    home.mkdir()
+    async with FakeOllama(reply="Claro.", answer=_model, embed=_bag) as ollama:
+        server = HarnessServer(
+            home,
+            ollama_url=ollama.url,
+            now=_DAY_ONE,
+            models=_MODELS,
+            backup=backup_paths(root, restic),
+        )
+        async with httpx.AsyncClient() as client:
+            driver = ProcessDriver(server, client)
+            try:
+                return [await driver.execute_step(scenario, step) for step in scenario.steps]
+            finally:
+                await server.kill()
+
+
+@pytest.mark.parametrize("program", ["restic", "stand-in"])
+async def test_the_restore_scenario_forgets_after_the_backup(tmp_path: Path, program: str) -> None:
+    fake = None
+    if program == "restic":
+        if (restic := shutil.which("restic")) is None:
+            pytest.skip("restic is not installed")
+    else:
+        fake = FakeRestic(tmp_path)
+        restic = fake.executable
+    scenario = _restore_scenario()
+    observations = await _play_over_restic(tmp_path, restic, scenario)
+
+    scored = {
+        step.step_id: score_step(scenario.scenario_id, step, seen).result
+        for step, seen in zip(scenario.steps, observations, strict=True)
+    }
+    red = {
+        step_id: (result.status.value, result.reason, result.response)
+        for step_id, result in scored.items()
+        if result.status is not CapabilityStatus.PASS
+    }
+    assert not red
+    assert "Respaldo guardado" in scored["back_up"].response
+    assert "Restauración terminada." in scored["restore_the_backup"].response
+    assert "No me acuerdo de eso." in scored["ask_after_the_restore"].response
+    assert str(tmp_path) not in " ".join(result.response for result in scored.values())
+    # The restore happened on its own day: one for the restart, three for the restore.
+    with contextlib.closing(sqlite3.connect(tmp_path / "home" / "omnibot.db")) as conn:
+        [(when,)] = conn.execute(
+            "SELECT recorded_at FROM admin_audit WHERE field_id = 'restore'"
+        ).fetchall()
+        voices = conn.execute("SELECT count(*) FROM voice_profiles").fetchone()[0]
+    assert when.startswith("2027-03-05")
+    assert voices == settings.speaker_min_reference_count  # enrolled again, after the restore
+    if fake is not None:
+        commands = [name for name in fake.commands() if name in ("init", "backup", "restore")]
+        assert commands == ["init", "backup", "restore"]
+
+
+async def test_a_backup_that_fails_is_a_fail(tmp_path: Path) -> None:
+    fake = FakeRestic(tmp_path)
+    fake.script(exits={"backup": 1})
+    scenario = _restore_scenario()
+    [backup] = [step for step in scenario.steps if step.operation == "backup"]
+    [observation] = await _play_over_restic(
+        tmp_path, fake.executable, scenario.model_copy(update={"steps": [backup]})
+    )
+    assert observation.status is CapabilityStatus.FAIL
+    assert "iroko-admin backup ended with exit 1" in str(observation.reason)
+    assert "No se hizo el respaldo" in observation.response

@@ -359,6 +359,93 @@ class HarnessFacts(BaseModel):
     retries: list[str]
 
 
+class MeasuredRatio(BaseModel):
+    """A share that always carries its counts; ``value`` is ``None`` over nothing."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    numerator: int
+    denominator: int
+
+    @property
+    def value(self) -> float | None:
+        """The share, or ``None`` with an empty denominator."""
+        return self.numerator / self.denominator if self.denominator else None
+
+
+class MeasuredSpread(BaseModel):
+    """How some measured numbers spread; ``p95`` is ``None`` when they are too few for one."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    samples: int
+    p50: float | None
+    p95: float | None
+    longest: float | None
+
+
+class IntegrityMeasure(BaseModel):
+    """The fault counts of the product's own health check, added over the databases checked."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    databases: int
+    faults: dict[str, int]
+
+    @property
+    def total(self) -> int:
+        """Every fault; the target is 0."""
+        return sum(self.faults.values())
+
+
+class ForgettingMeasure(BaseModel):
+    """Derivatives still there out of those looked for after a forget; the target is 0."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    left: int
+    inspected: int
+    left_after_restore: int  # part of the two above
+    inspected_after_restore: int
+
+
+class StalenessMeasure(BaseModel):
+    """Seconds on the child's own clock, and what still waited when the scenario ended."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    turn_to_vector: MeasuredSpread
+    close_to_episode: MeasuredSpread
+    without_vector: int
+    without_episode: int
+
+
+class PerformanceMeasure(BaseModel):
+    """What the memory costs: milliseconds, and megabytes of the child when it ended."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    capture_ms: MeasuredSpread
+    indexing_ms: MeasuredSpread
+    retrieval_ms: MeasuredSpread
+    child_memory_mb: MeasuredSpread
+
+
+class HealthMeasures(BaseModel):
+    """The six measures of ADR 0031 decision 9 over a run: numbers only, never a value."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    plays: int  # personal scenarios measured, over every run
+    not_measured: int
+    coverage: MeasuredRatio
+    retrievability: MeasuredRatio
+    integrity: IntegrityMeasure
+    forgetting: ForgettingMeasure
+    staleness_s: StalenessMeasure
+    performance: PerformanceMeasure
+
+
 class LongitudinalEvaluationResult(BaseModel):
     """A complete run: metadata, per-step results, whole-run summary, gating flag."""
 
@@ -370,6 +457,7 @@ class LongitudinalEvaluationResult(BaseModel):
     gating: bool
     staged: StagedVerdicts | None = None
     harness: HarnessFacts | None = None  # ``None``: the in-process driver
+    measures: HealthMeasures | None = None  # ``None``: the in-process driver
 
 
 @dataclass(frozen=True)
