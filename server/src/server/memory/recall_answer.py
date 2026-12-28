@@ -276,7 +276,8 @@ def _completed(answer: str, question: str, hits: Sequence[RecallHit]) -> str:
 
     Only the owner's own words (``turn`` units) holding every word the question shares with what
     was found, and only after a one-sentence answer, so two sentences stay the most. A memory is
-    left out when the answer has none of its own words.
+    carried when the answer has a word of its own; one is left out only when another is carried,
+    since an answer that carries none has reworded them.
     """
     first = split_first_sentence(answer)
     if first is not None and first[1].strip():
@@ -287,12 +288,19 @@ def _completed(answer: str, question: str, hits: Sequence[RecallHit]) -> str:
     if not subject:
         return answer
     said = {word[:_WORD_STEM] for word in _words(answer)}
+    carried = False
+    left_out: list[RecallHit] = []
     for hit in turns:
         words = _words(hit.unit.body)
-        own = words - asked
-        if subject <= words and own and said.isdisjoint(word[:_WORD_STEM] for word in own):
-            return f"{answer} {_ALSO_TOLD} {_quote(hit.unit.body)}"
-    return answer
+        own = {word[:_WORD_STEM] for word in words - asked}
+        if subject <= words and own:
+            if said.isdisjoint(own):
+                left_out.append(hit)
+            else:
+                carried = True
+    if not (carried and left_out):
+        return answer
+    return f"{answer} {_ALSO_TOLD} {_quote(left_out[0].unit.body)}"
 
 
 async def word_recall(

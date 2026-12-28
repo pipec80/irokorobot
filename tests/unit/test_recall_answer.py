@@ -421,3 +421,11 @@ async def test_a_diary_summary_or_another_subject_is_never_added(chat: AsyncMock
     )
 
     assert await _trip(chat, _ONE_OF_TWO, hits) == _ONE_OF_TWO
+
+
+async def test_one_memory_in_other_words_is_not_quoted_again(chat: AsyncMock) -> None:
+    """With nothing of the subject carried, the answer is a rewording, not an omission."""
+    answer = "Me contaste que probaron pescado crudo."
+
+    assert await _trip(chat, answer, _TRIP_HITS[:1]) == answer
+    assert await _trip(chat, answer) == answer
