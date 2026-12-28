@@ -201,6 +201,13 @@ CHANGE_TASTES: dict[str, str] = {
     "dislikes": "no te {verb} {value}",
     "prefers": "prefieres {value}",
 }
+#: A recall that quotes a taste since changed (Plan 0097); ``{plural}`` is the «n» of a plural.
+CHANGE_ENDED: dict[str, str] = {
+    "likes": "ya no te {verb} {value}",
+    "dislikes": "ya no te desagrada{plural} {value}",
+    "prefers": "ya no prefieres {value}",
+}
+CHANGE_ENDED_NOTE = "Pero eso ya cambió: {changes}."
 CHANGE_CORRECT_QUESTION = "Tenía guardado que {old}. ¿Lo cambio? Dime: sí, autorizo."
 CHANGE_REPLACE_QUESTION = (
     "Tenía guardado que {old}. Ahora guardo que {new}. ¿Lo cambio? Dime: sí, autorizo."

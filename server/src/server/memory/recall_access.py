@@ -30,6 +30,7 @@ from server.memory.profile_card_access import may_read_own_memory
 from server.memory.recall_answer import word_claim, word_recall, word_when
 from server.memory.recall_search import RecallHit, RecallSearch, household_zone, search_recall
 from server.memory.recall_store import occurred_time_on
+from server.memory.recall_truth import with_changes
 from server.memory.retrieval import GATE_ID
 
 if TYPE_CHECKING:
@@ -165,7 +166,8 @@ async def _search_and_word(
     """Search, then word what was found; a failure is the fixed phrase.
 
     A «cuándo» cue is worded by ``word_when``, a fixed table, and a claimed agreement by
-    ``word_claim``, a quote: the model is asked for neither.
+    ``word_claim``, a quote: the model is asked for neither. A quoted taste the owner has changed
+    since is followed by the change (``with_changes``), or not spoken if that cannot be read.
     """
     tz: ZoneInfo = household_zone()
     today: date = now.astimezone(tz).date()
@@ -184,5 +186,11 @@ async def _search_and_word(
         text = await answer(client, question, found.hits, today=today, tz=tz)
     else:
         text = word_when(found.hits, cue.when, today=today, tz=tz)  # a table: no model (D-9)
+    try:
+        text = await with_changes(person_id, found.hits, text)
+    except Exception as exc:  # an old taste is never said as current: fail as the search does
+        logger.warning("Recall history read failed (%s)", type(exc).__name__)
+        _logged(cue, "history_failed")
+        return RecallReply(text=NO_MEMORY)
     _logged(cue, "found", hits=found.hits, search=found)
     return RecallReply(text=text, found=True)

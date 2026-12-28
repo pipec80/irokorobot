@@ -59,6 +59,7 @@ from server.memory.preference_gate import match_preference
 from server.memory.profile_card_access import may_read_own_memory
 from server.memory.relational_v4 import (
     get_active_literal_facts,
+    get_ended_literal_facts,
     revoke_literal_fact,
     supersede_literal_fact,
     unarchive_literal_fact,
@@ -77,7 +78,9 @@ if TYPE_CHECKING:
     from server.cognition.models import AuthorizationDecision
 
 __all__ = [
+    "ChangedTaste",
     "answer_change",
+    "changed_tastes",
     "compose_taste",
     "has_any_pending_change",
     "has_pending_change",
@@ -114,6 +117,55 @@ class _Pending:
 
 
 _PENDING: dict[int, _Pending] = {}
+
+
+@dataclass(frozen=True)
+class ChangedTaste:
+    """A taste the owner no longer holds; ``repr`` shows no value."""
+
+    predicate: str
+    value: str = field(repr=False)
+    ended_at: datetime
+
+
+async def changed_tastes(person_id: int) -> list[ChangedTaste]:
+    """The owner's ordinary tastes that were corrected or revoked and are not held again.
+
+    A recall that quotes one says it changed (Plan 0097). The caller has authorized the read of
+    the owner's own ordinary memory. An archived taste is set aside, not changed: it is neither
+    returned nor counted as gone.
+
+    Args:
+        person_id: The owner.
+
+    Returns:
+        One entry per ended fact, oldest first within a predicate.
+
+    Raises:
+        aiosqlite.Error: If the database fails.
+    """
+    changed: list[ChangedTaste] = []
+    for predicate in CHANGE_TASTES:
+        definition = resolve_predicate(predicate)
+        if definition is None:
+            continue
+        held = {
+            comparison_key(fact.value_text)
+            for fact in await get_active_literal_facts(
+                subject_entity_id=person_id, definition=definition, include_archived=True
+            )
+        }
+        changed += [
+            ChangedTaste(predicate, fact.value_text, datetime.fromisoformat(fact.superseded_at))
+            for fact in await get_ended_literal_facts(
+                subject_entity_id=person_id, definition=definition
+            )
+            if fact.superseded_at is not None
+            and fact.sensitivity == _NORMAL
+            and fact.visibility == _PERSONAL
+            and comparison_key(fact.value_text) not in held
+        ]
+    return changed
 
 
 def reset_pending_changes() -> None:

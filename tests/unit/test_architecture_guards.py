@@ -19,6 +19,7 @@ _RAW_V4_READERS = frozenset(
     {
         "get_active_literal_facts",
         "get_active_entity_relations",
+        "get_ended_literal_facts",
         "get_literal_fact",
         "get_entity_relation",
         "list_card_literals",
@@ -1168,6 +1169,7 @@ _RECALL_READER_MODULES = frozenset(
         "server.memory.recall_access",
         "server.memory.recall_answer",
         "server.memory.recall_index",
+        "server.memory.recall_truth",
     }
 )
 _RECALL_MODULES = tuple(f"memory/{name.rsplit('.', 1)[1]}.py" for name in _RECALL_READER_MODULES)

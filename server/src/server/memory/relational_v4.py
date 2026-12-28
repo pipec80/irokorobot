@@ -333,6 +333,34 @@ async def get_active_literal_facts(
     return [_literal_from_row(tuple(row)) for row in rows]
 
 
+async def get_ended_literal_facts(
+    *, subject_entity_id: int, definition: PredicateDefinition
+) -> list[LiteralFactV4]:
+    """Return the history of one literal predicate: facts corrected or revoked, never archived.
+
+    This raw repository does not apply runtime authorization, as the active readers.
+
+    Args:
+        subject_entity_id: The entity the facts described.
+        definition: The closed literal predicate to retrieve.
+
+    Returns:
+        The ``superseded`` and ``revoked`` rows, by id.
+    """
+    if definition.kind is not PredicateKind.LITERAL:
+        raise ValueError(f"{definition.canonical_id} is not a literal predicate")
+    conn = get_conn()
+    cursor = await conn.execute(
+        f"SELECT {_LITERAL_COLUMNS} FROM literal_facts_v4 "  # noqa: S608
+        "WHERE subject_entity_id = ? AND predicate = ? "
+        "AND lifecycle IN ('superseded', 'revoked') AND archived_at IS NULL ORDER BY id",
+        (subject_entity_id, definition.canonical_id),
+    )
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return [_literal_from_row(tuple(row)) for row in rows]
+
+
 async def get_active_entity_relations(
     *,
     definition: PredicateDefinition,
