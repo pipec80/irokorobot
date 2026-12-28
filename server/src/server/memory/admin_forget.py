@@ -107,7 +107,9 @@ async def _history_of(fact: relational_v4.LiteralFactV4) -> list[int]:
         history += [
             row.id
             for row in await relational_v4.get_ended_literal_facts(
-                subject_entity_id=fact.subject_entity_id, definition=definition
+                subject_entity_id=fact.subject_entity_id,
+                definition=definition,
+                include_archived=True,
             )
             if row.id != fact.id
             and comparison_key(row.value_text) == comparison_key(fact.value_text)
@@ -115,19 +117,27 @@ async def _history_of(fact: relational_v4.LiteralFactV4) -> list[int]:
     return history
 
 
+def _also_deleted(history: list[int]) -> tuple[str, ...]:
+    """The line that announces the other rows of the value: a count and ids, never a value."""
+    if not history:
+        return ()
+    ids = ", ".join(str(row_id) for row_id in history)
+    if len(history) == 1:
+        return (f"También se borra 1 dato anterior con el mismo valor ({ids}).",)
+    return (f"También se borran {len(history)} datos anteriores con el mismo valor ({ids}).",)
+
+
 async def _plan_fact(row_id: int) -> ForgetPlan:
     field_id = f"fact:{row_id}"
     fact = await relational_v4.get_literal_fact(row_id)
     if fact is None:
         return _refused(TargetKind.POOL_LITERAL, field_id, "No hay un dato con ese número.")
+    history = sorted(await _history_of(fact))
     return ForgetPlan(
-        tuple(
-            Deletion(DeletionKind.LITERAL_FACT, fact_id)
-            for fact_id in (row_id, *await _history_of(fact))
-        ),
+        tuple(Deletion(DeletionKind.LITERAL_FACT, fact_id) for fact_id in (row_id, *history)),
         TargetKind.POOL_LITERAL,
         field_id,
-        (f"Se borra para siempre el dato {row_id}, con su historia.",),
+        (f"Se borra para siempre el dato {row_id}, con su historia.", *_also_deleted(history)),
     )
 
 

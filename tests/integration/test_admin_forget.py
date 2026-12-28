@@ -20,7 +20,6 @@ from server.memory.declarative import upsert_entity
 from server.memory.deletion_register import register_path
 from server.memory.forget_scope import archive_rows
 from server.memory.household_authorization import bootstrap_initial_owner
-from server.memory.memory_change_dialogue import changed_tastes
 from server.memory.owner_credentials import save_owner_pin_credential
 from server.memory.predicate_registry import resolve_predicate
 from server.memory.write_types import WriteChannel
@@ -197,38 +196,86 @@ async def test_forget_fact_deletes_it_under_the_pin_and_audits_it(ids: dict[str,
     assert any("no se puede deshacer" in line for line in lines)
 
 
-async def test_forgetting_a_taste_takes_its_history_so_it_is_never_said_again(
+async def _rows() -> set[int]:
+    await db.open_db()
+    cursor = await db.get_conn().execute("SELECT id FROM literal_facts_v4")
+    rows = {int(row[0]) for row in await cursor.fetchall()}
+    await cursor.close()
+    await db.close_db()
+    db._conn = None
+    return rows
+
+
+async def test_forgetting_a_taste_announces_and_takes_every_ended_row_of_the_value(
     ids: dict[str, int],
 ) -> None:
-    """A revoked row of the same value would say «ya no te gusta el té» after the deletion."""
-    likes = resolve_predicate("likes")
-    assert likes is not None
+    """An ended row left behind would say «ya no te gusta» of what was deleted for good."""
 
-    async def keep(value: str) -> int:
+    async def keep(predicate: str, value: str, *, subject: int, sensitivity: str) -> int:
+        definition = resolve_predicate(predicate)
+        assert definition is not None
         fact = await relational_v4.assert_literal_fact(
-            subject_entity_id=ids["owner"],
-            definition=likes,
+            subject_entity_id=subject,
+            definition=definition,
             value=value,
             visibility="personal",
-            sensitivity="normal",
+            sensitivity=sensitivity,
         )
         return fact.id
 
+    async def end(fact_id: int) -> int:
+        assert await relational_v4.revoke_literal_fact(fact_id, revoked_at=_ARCHIVED)
+        return fact_id
+
+    owner = ids["owner"]
+    await db.open_db()
+    first = await end(ids["taste"])
+    set_aside = await keep("likes", "té", subject=owner, sensitivity="normal")
+    async with db.transaction() as conn:
+        await relational_v4.archive_v4_rows(conn, facts=[set_aside], relations=[], at=_ARCHIVED)
+    await end(set_aside)
+    other_verb = await end(await keep("dislikes", "té", subject=owner, sensitivity="private"))
+    target = await keep("likes", "té", subject=owner, sensitivity="normal")
+    current = await keep("prefers", "té", subject=owner, sensitivity="normal")
+    other_value = await end(await keep("likes", "el mate", subject=owner, sensitivity="normal"))
+    other_subject = await end(
+        await keep("likes", "té", subject=ids["friend"], sensitivity="normal")
+    )
+    await db.close_db()
+    db._conn = None
+    lines, write = _sink()
+
+    assert await _run(_forget("fact", target), _Script(_PIN, "SI"), write) == 0
+
+    extra = ", ".join(str(fact) for fact in sorted((first, set_aside, other_verb)))
+    announced = f"También se borran 3 datos anteriores con el mismo valor ({extra})."
+    assert announced in lines
+    assert lines.index(announced) < lines.index("Esto no se puede deshacer.")
+    assert await _rows() == {current, other_value, other_subject}
+
+
+async def test_forgetting_a_taste_with_one_ended_row_says_it_in_the_singular(
+    ids: dict[str, int],
+) -> None:
+    likes = resolve_predicate("likes")
+    assert likes is not None
     await db.open_db()
     assert await relational_v4.revoke_literal_fact(ids["taste"], revoked_at=_ARCHIVED)
-    again = await keep("té")
-    other = await keep("el mate")
-    assert await relational_v4.revoke_literal_fact(other, revoked_at=_ARCHIVED)
+    again = await relational_v4.assert_literal_fact(
+        subject_entity_id=ids["owner"],
+        definition=likes,
+        value="té",
+        visibility="personal",
+        sensitivity="normal",
+    )
     await db.close_db()
     db._conn = None
+    lines, write = _sink()
 
-    assert await _run(_forget("fact", again), _Script(_PIN, "SI"), _sink()[1]) == 0
+    assert await _run(_forget("fact", again.id), _Script(_PIN, "SI"), write) == 0
 
-    await db.open_db()
-    said = [taste.value for taste in await changed_tastes(ids["owner"])]
-    await db.close_db()
-    db._conn = None
-    assert said == ["el mate"]
+    assert f"También se borra 1 dato anterior con el mismo valor ({ids['taste']})." in lines
+    assert await _rows() == set()
 
 
 async def test_a_wrong_pin_deletes_nothing_and_audits_the_refusal(ids: dict[str, int]) -> None:
