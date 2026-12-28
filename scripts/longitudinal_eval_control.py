@@ -31,7 +31,7 @@ _MODEL_FAILED_EVENT: Final = '"event": "ollama.failed"'
 _RECALL_EVENT: Final = '"event": "recall.read"'
 #: A recall that could not look, and answers «No me acuerdo de eso» all the same
 #: (``server.memory.recall_access``).
-_RECALL_BROKEN: Final = ("audit_failed", "search_failed")
+_RECALL_BROKEN: Final = ("audit_failed", "search_failed", "history_failed")
 
 
 class StepFailedError(Exception):
@@ -65,7 +65,7 @@ def recall_failure(folder: Path, request_id: str) -> str | None:
         request_id: The turn's ``X-Request-ID``.
 
     Returns:
-        ``audit_failed`` or ``search_failed``, or ``None``.
+        ``audit_failed``, ``search_failed`` or ``history_failed``, or ``None``.
     """
     for path in (folder / "logs").glob("*.log"):
         for line in path.read_text(encoding="utf-8", errors="replace").splitlines():

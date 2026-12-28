@@ -159,6 +159,33 @@ async def test_a_failing_search_is_no_memory() -> None:
     assert reply.text == NO_MEMORY
 
 
+async def test_a_failing_history_read_never_speaks_the_old_taste(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Plan 0097: without the history, a quoted taste could be one the owner has changed."""
+    history = AsyncMock(side_effect=RuntimeError("db"))
+    monkeypatch.setattr("server.memory.recall_truth.changed_tastes", history)
+    unit = RecallUnit(
+        id=1,
+        record_id=1,
+        kind="turn",
+        body="Me gusta el canario azul.",
+        said_at=_NOW - timedelta(days=1),
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        reply = await _reply(
+            search=_found(RecallHit(unit=unit, distance=0.1)),
+            answer=AsyncMock(return_value="Me contaste que te gusta el canario azul."),
+        )
+
+    history.assert_awaited_once()
+    assert reply.text == NO_MEMORY
+    assert not reply.found
+    [line] = [r for r in caplog.records if getattr(r, "event", "") == "recall.read"]
+    assert line.outcome == "history_failed"  # type: ignore[attr-defined]  # a log extra
+
+
 async def test_no_hits_is_nothing_found() -> None:
     answer = AsyncMock()
 

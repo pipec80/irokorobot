@@ -809,6 +809,7 @@ async def test_an_error_keeps_all_that_was_observed(
         ("r1", "audit_failed", "", "fail"),
         ("r1", "search_failed", "", "fail"),
         ("r1", "search_failed", "turn", "error"),
+        ("r1", "history_failed", "", "fail"),
         ("r1", "nothing_found", "", "pass"),
         ("r0", "search_failed", "", "pass"),  # another request's
     ],
