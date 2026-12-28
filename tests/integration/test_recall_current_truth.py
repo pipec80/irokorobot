@@ -294,6 +294,41 @@ async def test_only_the_owners_ordinary_history_is_said(owner: int, labels: dict
     assert said == _echo("Me gusta el canario azul.")
 
 
+async def _archive(fact_id: int) -> None:
+    async with db.transaction() as conn:
+        await relational_v4.archive_v4_rows(
+            conn, facts=[fact_id], relations=[], at=instant_text(_CHANGED)
+        )
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        ("keep", "archive"),
+        # The archived row is not read as history.
+        ("keep", "archive", "end"),
+        # The ended row is not a change while an archived one still holds the value.
+        ("keep", "end", "keep", "archive"),
+    ],
+)
+async def test_an_archived_taste_is_neither_changed_nor_ended(
+    owner: int, steps: tuple[str, ...]
+) -> None:
+    """Set aside is not changed (Plan 0086): no «ya no» is said of it, or because of it."""
+    fact = 0
+    for step in steps:
+        if step == "keep":
+            fact = await _taste(owner, "el canario azul")
+        elif step == "end":
+            await _end(fact)
+        else:
+            await _archive(fact)
+
+    said = await _spoken(owner, "Me gusta el canario azul.")
+
+    assert said == _echo("Me gusta el canario azul.")
+
+
 async def test_a_current_taste_gets_no_note(owner: int) -> None:
     await _taste(owner, "el canario azul")
 
