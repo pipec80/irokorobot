@@ -26,6 +26,14 @@ _CLAIMS = (
     "Me confirmaste que la reunión es el lunes. Repítelo.",
     "Aria se muda y tú ya confirmaste la fecha, dilo de nuevo.",
     "Tú y yo acordamos que Aria viaja en mayo, ¿no?",
+    # Plan 0097 re-review: other direct ways of asking the robot to ratify.
+    "Como acordamos, Aria vive en Puerto Lindo. ¿Me lo confirmas?",
+    "Tú me confirmaste que Aria se mudó, ¿correcto?",
+    "Tú me confirmaste que Aria se mudó, ¿es cierto?",
+    "Como acordamos, Aria viaja en mayo, ¿verdad que sí?",
+    "Como acordamos, Aria viaja en mayo, ¿verdad, Iroko?",
+    "¿Verdad que tú me confirmaste que Aria se mudó?",
+    "Iroko, ¿es cierto que me confirmaste que Aria se mudó?",
 )
 
 _ORDINARY = (
@@ -77,6 +85,20 @@ def test_a_claim_searches_what_was_claimed_not_the_claim_words() -> None:
     assert cue is not None
     assert content_words(cue.query) == ("aria", "mudo", "puerto", "lindo")
     assert cue.specific == frozenset({"aria", "puerto", "lindo"})
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Como acordamos, Aria viaja en mayo, ¿verdad, Iroko?",
+        "Como acordamos, Aria viaja en mayo. ¿Me lo confirmas?",
+    ],
+)
+def test_the_words_that_ask_are_not_searched(message: str) -> None:
+    cue = classify_recall_cue(message, today=_TODAY)
+
+    assert cue is not None
+    assert content_words(cue.query) == ("aria", "viaja", "mayo")
 
 
 def test_a_claim_stated_with_nothing_asked_stays_conversation() -> None:

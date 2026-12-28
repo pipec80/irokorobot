@@ -5,8 +5,8 @@ model ratified it, so such a turn is a strong recall cue instead: the memory ans
 me acuerdo de eso.».
 
 The grammar is narrow on purpose. It counts only a turn that asks for the ratification (a
-«repítelo» or «dilo» word, or a closing «¿verdad?», «¿cierto?», «¿no?»), never any other
-question. It names the robot («tú confirmaste», «me confirmaste») or opens with «como acordamos /
+«repítelo» or «dilo» word, a closing «¿verdad?», «¿cierto?», «¿correcto?», «¿no?», «¿me lo
+confirmas?», or an opening «¿verdad que…?»), never any other question. It names the robot («tú confirmaste», «me confirmaste») or opens with «como acordamos /
 como quedamos en que»; an agreement «con» somebody else is a story, and so is one somebody else
 said («mi jefe me dijo: tú aceptaste»).
 """
@@ -50,12 +50,27 @@ _SAY_IT: Final = frozenset(
         "confirmamelo",
     }
 )
-# A closing tag on the raw text: the sentence itself is offered to be ratified.
-_CLOSING_TAG: Final = re.compile(r"(?:¿|[,.;:]\s*)\s*(?:verdad|cierto|no)\s*\?\s*$", re.IGNORECASE)
+# A closing question on the raw text that offers the sentence to be ratified.
+_CLOSING_TAG: Final = re.compile(
+    r"(?:¿|[,.;:]\s*)\s*"
+    r"(?:verdad(?:\s+que\s+s[ií])?|(?:es\s+)?cierto|correcto|no|me\s+lo\s+confirmas)"
+    r"(?:\s*,\s*iroko)?\s*\?\s*$",
+    re.IGNORECASE,
+)
+# «¿Verdad que tú me confirmaste…?»: the same question, opening the sentence.
+_OPENING_TAG: Final = re.compile(r"(?:es )?(?:verdad|cierto) que\b")
 # Before the claim, these make it somebody else's words.
 _REPORTED: Final = re.compile(r"\b(?:dijo|dice|dijeron|dicen|conto|contaron)\b")
 # The words that ask for it, never a word of what was claimed.
-_ASKING: Final = _SAY_IT | {"dejarlo", "claro", "verdad", "cierto"}
+_ASKING: Final = _SAY_IT | {
+    "dejarlo",
+    "claro",
+    "verdad",
+    "cierto",
+    "correcto",
+    "confirmas",
+    "iroko",
+}
 
 
 def claimed_matter(message: str) -> str | None:
@@ -69,7 +84,10 @@ def claimed_matter(message: str) -> str | None:
         or ``None`` when nothing is attributed to the robot or it is not asked to ratify it.
     """
     body = without_leading_fillers(normalize_spanish(message))
-    if _CLOSING_TAG.search(message) is None and _SAY_IT.isdisjoint(body.split()):
+    asked = _CLOSING_TAG.search(message) is not None or (
+        "?" in message and _OPENING_TAG.match(body) is not None
+    )
+    if not asked and _SAY_IT.isdisjoint(body.split()):
         return None
     opening = _OPENING.match(body)
     if opening is not None and _WITH_SOMEBODY.match(body, opening.end()):
