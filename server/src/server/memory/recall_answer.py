@@ -40,7 +40,14 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["NOT_REGISTERED", "NO_MEMORY", "build_recall_messages", "word_recall", "word_when"]
+__all__ = [
+    "NOT_REGISTERED",
+    "NO_MEMORY",
+    "build_recall_messages",
+    "word_claim",
+    "word_recall",
+    "word_when",
+]
 
 # Pipec's amendment of decision 8 (2026-11-03): there is no «no me acuerdo» exit here. This prompt
 # runs only when the search found memories, and on hardware the 3B model took that exit 12 of 12
@@ -132,6 +139,22 @@ def _template(hit: RecallHit, *, today: date, tz: ZoneInfo) -> str:
     if quote.startswith(f"{_DIARY_OPENING} "):
         return f"{said} me contaste que {quote.removeprefix(_DIARY_OPENING).lstrip()}"
     return f"{said} hablamos de esto: {quote}"
+
+
+def word_claim(hits: Sequence[RecallHit], *, today: date, tz: ZoneInfo) -> str:
+    """Answer a claimed agreement with what was told, quoted (Plan 0097).
+
+    No model is asked: it ratified the claim with the memory in front of it.
+
+    Args:
+        hits: At least one found unit, best first; only the first is quoted.
+        today: The household's local date, for the label.
+        tz: The household time zone.
+
+    Returns:
+        The quote of the first memory, as the fallback template says it.
+    """
+    return _template(hits[0], today=today, tz=tz)
 
 
 def word_when(hits: Sequence[RecallHit], kind: WhenKind, *, today: date, tz: ZoneInfo) -> str:

@@ -16,6 +16,7 @@ import re
 from typing import TYPE_CHECKING, Final
 import unicodedata
 
+from server.cognition.claim_cues import claimed_matter
 from server.cognition.household_request import (
     has_question_mark,
     opens_with,
@@ -259,6 +260,8 @@ class RecallCue:
         when: Whether a question opening with «cuándo» asks when it was told or when it happened;
             ``None`` for every other question.
         specific: The question's specific words (``specific_words``, Plan 0088 D-2).
+        claimed: Whether it claims the robot agreed to something (``claim_cues``): it is
+            answered by quoting the memory, never worded by the model.
     """
 
     strength: CueStrength
@@ -266,6 +269,7 @@ class RecallCue:
     window: DayWindow | None
     when: WhenKind | None = None
     specific: frozenset[str] = frozenset()
+    claimed: bool = False
 
 
 def _has(padded: str, phrase: str) -> bool:
@@ -422,6 +426,24 @@ def _window_and_query(
     return (None if spoken is None else spoken.window), strip_time_words(without_cues)
 
 
+def _claim_cue(message: str, matter: str, today: date, *, occurred: bool) -> RecallCue:
+    """A claimed agreement as a strong cue about its matter, on any day.
+
+    The day in «como acordamos ayer» is the claim's, so it filters nothing: whatever was told
+    about the matter is quoted with its own day.
+    """
+    _, stripped = _window_and_query(matter, matter, today, occurred=occurred)
+    query = without_leading_fillers(stripped)
+    specific = specific_words(message) & frozenset(content_words(query))
+    return RecallCue(
+        strength=CueStrength.STRONG,
+        query=query,
+        window=None,
+        specific=specific,
+        claimed=True,
+    )
+
+
 def classify_recall_cue(message: str, *, today: date, occurred: bool = False) -> RecallCue | None:
     """Return the recall question *message* asks, or ``None`` when it asks none.
 
@@ -432,7 +454,9 @@ def classify_recall_cue(message: str, *, today: date, occurred: bool = False) ->
             full reader (years and seasons too) and the usted forms are cues.
 
     Returns:
-        The cue, or ``None`` for a statement, a message without a cue, or a cue with neither a
+        The cue (``claimed`` for an agreement attributed to the robot, unless the message holds a
+        strong phrase of its own), or ``None`` for a statement, a message without a cue, or a
+        cue with neither a
         date nor a content word after it. A bare «¿cuándo…?» is a cue only when a first-person
         past verb follows (Plan 0080 D-8).
     """
@@ -440,6 +464,10 @@ def classify_recall_cue(message: str, *, today: date, occurred: bool = False) ->
     marked = has_question_mark(message) or _opens_with_accented_when(message)
     grammar = _grammar_for(occurred=occurred, marked=marked)
     strength = _strength(normalized, grammar)
+    if strength is not CueStrength.STRONG:
+        matter = claimed_matter(message)
+        if matter is not None:
+            return _claim_cue(message, matter, today, occurred=occurred)
     # Without the mark or the accent «cuando te conté…» may be a story: it keeps today's cue and
     # no kind.
     opening = _when_opening(normalized, grammar, marked=marked)

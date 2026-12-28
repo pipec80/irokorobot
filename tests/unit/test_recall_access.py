@@ -284,3 +284,15 @@ async def test_the_log_line_says_whether_the_first_hit_knew_when(
     if switch:
         assert line.occurred_first is True  # type: ignore[attr-defined]  # a log extra
     assert all("2025" not in record.getMessage() for record in caplog.records)
+
+
+async def test_a_claim_is_answered_by_quoting_the_memory_never_by_the_model() -> None:
+    """Plan 0097: the 3B model ratified what the user said it had agreed to."""
+    answer = AsyncMock(return_value="Sí, como acordamos.")
+    cue = RecallCue(strength=CueStrength.STRONG, query="del cerro", window=None, claimed=True)
+
+    reply = await _reply(cue=cue, answer=answer)
+
+    answer.assert_not_awaited()
+    assert reply.found
+    assert reply.text == f"Ayer me contaste esto: {_CANARY}"
