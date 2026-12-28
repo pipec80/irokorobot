@@ -6,9 +6,10 @@ me acuerdo de eso.».
 
 The grammar is narrow on purpose. It counts only a turn that asks for the ratification (a
 «repítelo» or «dilo» word, a closing «¿verdad?», «¿cierto?», «¿correcto?», «¿no?», «¿me lo
-confirmas?», or an opening «¿verdad que…?»), never any other question. It names the robot («tú confirmaste», «me confirmaste») or opens with «como acordamos /
-como quedamos en que»; an agreement «con» somebody else is a story, and so is one somebody else
-said («mi jefe me dijo: tú aceptaste»).
+confirmas?», or an opening «¿verdad que…?»), never any other question. It names the robot («tú
+confirmaste», «me confirmaste») or opens with «como acordamos / como quedamos en que»; an
+agreement «con» somebody else is a story, and so is one somebody else said («mi jefe me dijo: tú
+aceptaste»).
 """
 
 from __future__ import annotations
