@@ -19,6 +19,7 @@ import random
 import shutil
 import signal
 import sqlite3
+import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -178,7 +179,9 @@ _SCENARIO = LongitudinalScenario(
 async def _kill_the_child(server: HarnessServer) -> None:
     """End the server from outside, as a crash would."""
     assert server.pid is not None
-    os.kill(server.pid, signal.SIGTERM)
+    # Windows has no SIGKILL: there SIGTERM ends the process at once. Elsewhere SIGTERM asks for an
+    # orderly stop, which waits for the turn that is still hanging.
+    os.kill(server.pid, signal.SIGTERM if sys.platform == "win32" else signal.SIGKILL)
     for _ in range(200):
         if server.exited:
             return
