@@ -169,6 +169,21 @@ PREFERENCE_TRIGGERS: dict[str, str] = {
     "prefiero": "prefers",
 }
 PREFERENCE_FAVOURITE = re.compile(r"mi (?:[a-z]+ ){0,2}favorit[oa] es")
+#: How the diary says each of the owner's taste triggers («La persona contó que le gusta …»).
+DIARY_PREFERENCE_FORMS: dict[str, str] = {
+    "no me gusta": "no le gusta",
+    "no me gustan": "no le gustan",
+    "no soporto": "no soporta",
+    "me gusta": "le gusta",
+    "me gustan": "le gustan",
+    "me encanta": "le encanta",
+    "me encantan": "le encantan",
+    "amo": "ama",
+    "adoro": "adora",
+    "odio": "odia",
+    "detesto": "detesta",
+    "prefiero": "prefiere",
+}
 
 #: The spoken offer and its results (ADR 0021 decision 9). Neutral Spanish with tuteo (Pipec
 #: lives in Santiago de Chile). ``{value}`` is the stored phrase, which already passed the gate

@@ -167,7 +167,8 @@ async def _search_and_word(
 
     A «cuándo» cue is worded by ``word_when``, a fixed table, and a claimed agreement by
     ``word_claim``, a quote: the model is asked for neither. A quoted taste the owner has changed
-    since is followed by the change (``with_changes``), or not spoken if that cannot be read.
+    since is followed by the change (``with_changes``), or not spoken if that cannot be read; a
+    claim and a «cuándo» answer speak the first memory only.
     """
     tz: ZoneInfo = household_zone()
     today: date = now.astimezone(tz).date()
@@ -187,7 +188,8 @@ async def _search_and_word(
     else:
         text = word_when(found.hits, cue.when, today=today, tz=tz)  # a table: no model (D-9)
     try:
-        text = await with_changes(person_id, found.hits, text)
+        spoken = found.hits[:1] if cue.claimed or cue.when is not None else found.hits
+        text = await with_changes(person_id, spoken, text)
     except Exception as exc:  # an old taste is never said as current: fail as the search does
         logger.warning("Recall history read failed (%s)", type(exc).__name__)
         _logged(cue, "history_failed")
