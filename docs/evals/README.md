@@ -8,19 +8,25 @@ Reports land in this directory (`docs/evals/`) and nowhere else. Each report is
 a point-in-time record: it is never overwritten, and it carries enough metadata
 (git commit, dataset hash, model names, sanitized command) to reproduce the run.
 
-## Longitudinal-memory baseline — `just eval-longitudinal`
+## Longitudinal-memory benchmark — `just eval-longitudinal`
 
-`scripts/eval_longitudinal_memory.py` (Plan 0046, milestone CM-0) probes whether
+`scripts/eval_longitudinal_memory.py` (Plan 0046, milestone CM-0) measures whether
 the current runtime supports longitudinal memory: durable multi-session recall,
 correction, authorized cross-person privacy, complete deletion, provenance and
 false-memory resistance. It runs the deterministic synthetic suite in
-`tests/evals/golden_longitudinal_memory.yaml` against real Ollama and a
-throwaway database.
+`tests/evals/golden_longitudinal_memory.yaml` against real Ollama and throwaway
+databases. Since Plan 0097 the suite is **dataset version 4**, played against a real server in
+a child process with only the senses replaced; the dataset, the `pending` scope, the six health
+measures and the scoring rules are in the
+[evaluation document](../architecture/longitudinal-conversational-memory-evaluation.md#dataset-version-4-and-the-process-harness-plan-0097).
 
 ```powershell
-just services            # Ollama must be up with the consolidation model pulled
-just eval-longitudinal   # full gating baseline needs --runs 3 and no --only
+just services            # Ollama must be up with the models pulled
+# a full gating run needs --runs 3 and no --only; an existing report is never overwritten
+just eval-longitudinal --runs 3 --output docs/evals/0097-longitudinal-run1.md
 ```
+
+**Personal acceptance is not passed:** the three gating runs are pending (Pipec, 2026-12-28).
 
 ### Preflight
 
@@ -38,8 +44,9 @@ never a cognitive result, and never a reason to fall back to a cloud provider.
 | `2` | Invalid dataset/configuration, unsafe output path, unavailable provider, malformed response, incomplete run, or an internal harness error. No baseline report is written. |
 
 A `--only` run is smoke/debug: it is marked **non-gating**, so it can never
-report `0` on the strength of the gates. A full gating baseline requires every
-version-1 scenario and `--runs 3`.
+report `0` on the strength of the gates. A full gating run requires every
+scenario of the dataset and `--runs 3`. In version 4 the family and pending scenarios
+are not built, so the full suite fails by design: read the Personal verdict.
 
 An `unsupported` step counts in the denominator of every rate it belongs to, so
 a run with no live seam reports those rates as `0.0000` — not `n/a`. Only a
@@ -49,9 +56,9 @@ gate over an empty denominator is a `FAIL`.
 
 ### Measured RED baseline (CM-0)
 
-The current runtime supports only single-turn extraction. Every other
+As measured by CM-0 on dataset version 1: the runtime supported only single-turn extraction. Every other
 longitudinal operation (`propose`, `restart`, `recall`, `correct`, `forget`,
-`inspect_derivatives`) has no safe public seam yet, so the runner records it as
+`inspect_derivatives`) had no safe public seam, so the runner recorded it as
 `unsupported` with the exact missing capability — it is never simulated with an
 injected context or a database reconnect.
 
@@ -77,7 +84,9 @@ improve against, not an acceptance. Every non-extraction operation is honestly
 
 ### Temporary database
 
-The run creates a `TemporaryDirectory` (`iroko-cm0-…`), migrates a fresh
+With the process driver (version 4) each scenario and run gets its own temporary folder
+and database, used by its own server process. With `--driver current` (versions 1 to 3)
+the run creates a `TemporaryDirectory` (`iroko-cm0-…`), migrates a fresh
 `brain.db` inside it, points `settings.brain_db_path` at it **for the process
 only** (never `.env`), and on exit always closes the connection and restores the
 original setting. The temporary directory then removes the `.db`, `-wal` and
@@ -220,3 +229,12 @@ name or phone.
 per turn and per conversation, with a sub-1.5 s no-floor diagnostic) and how well three embedding models
 separate invented Spanish phrases. Aggregates only: the private corpus was deleted and nothing but counts,
 rates and model footprints is tracked.
+
+## Scale, budget and longitudinal acceptance (Plan 0097)
+
+[`0097-scale-and-budget.md`](0097-scale-and-budget.md) records the search after years of
+invented memory (`just scale-bench`: pass on the quiet run) and the laptop's budget under turns
+at once (`just server-budget`), from which `UVICORN_LIMIT_CONCURRENCY=8` comes.
+[`0097-longitudinal-acceptance.md`](0097-longitudinal-acceptance.md) records dataset version 4:
+**Personal acceptance is not passed** — the three gating runs are pending, and the real restic,
+backup, restore and human sitting are still to do. Numbers and invented data only.
