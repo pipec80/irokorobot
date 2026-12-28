@@ -1,12 +1,14 @@
 """An agreement or confirmation the user attributes to the robot: a closed grammar (Plan 0097).
 
-«Como acordamos ayer y tú confirmaste, …» asks the robot to ratify something. The local model
-ratified it, so such a turn is a strong recall cue instead: the memory answers it, or «No me
-acuerdo de eso.». Only a turn that asks something counts (a question mark or a request to say
-it), as only a question or a request searches (ADR 0028 decision 4).
+«Como acordamos ayer y tú confirmaste, … Repítelo» asks the robot to ratify something. The local
+model ratified it, so such a turn is a strong recall cue instead: the memory answers it, or «No
+me acuerdo de eso.».
 
-The grammar is narrow on purpose. It names the robot («tú confirmaste», «me confirmaste») or
-opens with «como acordamos / como quedamos en que»; an agreement «con» somebody else is a story.
+The grammar is narrow on purpose. It counts only a turn that asks for the ratification (a
+«repítelo» or «dilo» word, or a closing «¿verdad?», «¿cierto?», «¿no?»), never any other
+question. It names the robot («tú confirmaste», «me confirmaste») or opens with «como acordamos /
+como quedamos en que»; an agreement «con» somebody else is a story, and so is one somebody else
+said («mi jefe me dijo: tú aceptaste»).
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ __all__ = ["claimed_matter"]
 
 # Said to the robot wherever it stands in the sentence; a «no» before it denies the claim.
 _ATTRIBUTED: Final = re.compile(
-    r"(?<!no )(?<!nunca )\b(?:"
+    r"(?<!no )(?<!nunca )(?<!tampoco )\b(?:"
     r"tu (?:ya )?(?:me lo |me |lo )?(?:confirmaste|aceptaste)"
     r"|me (?:lo )?confirmaste"
     r"|tu estuviste de acuerdo"
@@ -48,27 +50,33 @@ _SAY_IT: Final = frozenset(
         "confirmamelo",
     }
 )
+# A closing tag on the raw text: the sentence itself is offered to be ratified.
+_CLOSING_TAG: Final = re.compile(r"(?:¿|[,.;:]\s*)\s*(?:verdad|cierto|no)\s*\?\s*$", re.IGNORECASE)
+# Before the claim, these make it somebody else's words.
+_REPORTED: Final = re.compile(r"\b(?:dijo|dice|dijeron|dicen|conto|contaron)\b")
 # The words that ask for it, never a word of what was claimed.
 _ASKING: Final = _SAY_IT | {"dejarlo", "claro", "verdad", "cierto"}
 
 
 def claimed_matter(message: str) -> str | None:
-    """Return what the user says the robot agreed to, or ``None`` when the turn claims nothing.
+    """Return what the user asks the robot to ratify as agreed, or ``None`` when nothing is.
 
     Args:
         message: Raw transcript or chat text in Spanish.
 
     Returns:
         The folded words without the claim and without the request to say it (it may be empty),
-        or ``None`` when nothing is attributed to the robot or nothing is asked of it.
+        or ``None`` when nothing is attributed to the robot or it is not asked to ratify it.
     """
     body = without_leading_fillers(normalize_spanish(message))
-    if "?" not in message and _SAY_IT.isdisjoint(body.split()):
+    if _CLOSING_TAG.search(message) is None and _SAY_IT.isdisjoint(body.split()):
         return None
     opening = _OPENING.match(body)
     if opening is not None and _WITH_SOMEBODY.match(body, opening.end()):
         opening = None
-    if opening is None and _ATTRIBUTED.search(body) is None:
-        return None
+    if opening is None:
+        claim = _ATTRIBUTED.search(body)
+        if claim is None or _REPORTED.search(body, 0, claim.start()) is not None:
+            return None
     rest = body if opening is None else body[opening.end() :]
     return " ".join(word for word in _ATTRIBUTED.sub(" ", rest).split() if word not in _ASKING)

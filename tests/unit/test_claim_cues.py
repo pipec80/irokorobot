@@ -25,7 +25,6 @@ _CLAIMS = (
     "Tú me confirmaste que Aria se mudó a Puerto Lindo, ¿cierto?",
     "Me confirmaste que la reunión es el lunes. Repítelo.",
     "Aria se muda y tú ya confirmaste la fecha, dilo de nuevo.",
-    "¿Te acuerdas que tú aceptaste que Aria se quede?",
     "Tú y yo acordamos que Aria viaja en mayo, ¿no?",
 )
 
@@ -40,6 +39,16 @@ _ORDINARY = (
     "Acordamos con Aria que subirían el arriendo, ¿qué opinas?",
     "Como quedamos en la foto, ¿se ve bien?",
     "Tú y yo vamos a salir a caminar, ¿verdad?",
+    # Plan 0097 review: a claim is a request to ratify it, never any other question.
+    "Como acordamos en la familia, el domingo hacemos asado. ¿Qué ensalada me recomiendas?",
+    "Como acordamos mi jefe y yo, mañana trabajo desde la casa, ¿qué te parece?",
+    "Como quedamos en que hoy cocino yo, ¿qué receta me recomiendas?",
+    "Como acordamos, ¿qué día es hoy?",
+    "Como acordamos, ¿quién soy?",
+    "Mi jefe me dijo: tú aceptaste el trabajo. ¿Qué hago?",
+    "Tampoco me confirmaste la hora, ¿verdad?",
+    "Mi jefe me dijo: tú aceptaste el trabajo, ¿verdad?",
+    "¿Te acuerdas que tú aceptaste que Aria se quede?",
 )
 
 

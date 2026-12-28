@@ -454,11 +454,10 @@ def classify_recall_cue(message: str, *, today: date, occurred: bool = False) ->
             full reader (years and seasons too) and the usted forms are cues.
 
     Returns:
-        The cue (``claimed`` for an agreement attributed to the robot, unless the message holds a
-        strong phrase of its own), or ``None`` for a statement, a message without a cue, or a
-        cue with neither a
-        date nor a content word after it. A bare «¿cuándo…?» is a cue only when a first-person
-        past verb follows (Plan 0080 D-8).
+        The cue (``claimed`` for an agreement the robot is asked to ratify, unless the message
+        holds a strong phrase of its own), or ``None`` for a statement, a message without a cue,
+        or a cue with neither a date nor a content word after it. A bare «¿cuándo…?» is a cue
+        only when a first-person past verb follows (Plan 0080 D-8).
     """
     normalized = normalize_spanish(message)
     marked = has_question_mark(message) or _opens_with_accented_when(message)
