@@ -188,9 +188,10 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
                 # nobody is talking (Plan 0076).
                 conversation_jobs.start_background_job(http_client)
                 stack.push_async_callback(conversation_jobs.stop_background_job)
-            if cfg.document_queue_enabled:
+            if cfg.document_queue_enabled and cfg.documents_enabled:
                 # Takes the files of the inbox and reads the queued documents in batches while
                 # nobody is talking; a turn cuts a batch short (Plan 0093). Off: byte-identical.
+                # With documents off no file is taken either.
                 # The queue never imports the speech module: the server's own Whisper is injected
                 # (ADR 0031 decision 11), so a recording's windows are heard by it, and only idle; so is the
                 # shared HTTP client the store fits sections through.

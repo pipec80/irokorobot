@@ -70,7 +70,8 @@ _OFF = (
     "backup_enabled",
     "log_conversation_text",
 )
-_HEARD = "Me gusta el mate."
+# A taste (a candidate) and a plan for one day (a pending topic) in one turn.
+_HEARD = "Me gusta el mate. Mañana voy al parque."
 _FACE = np.eye(512, dtype=np.float32)[0]
 _VOICE = np.eye(192, dtype=np.float32)[0]
 _FRAME = cv2.imencode(".jpg", np.zeros((10, 10, 3), dtype=np.uint8))[1].tobytes()
@@ -78,6 +79,7 @@ _TABLES = {
     "record": "conversation_records",
     "episode": "conversation_episodes",
     "unit": "recall_units",
+    "topic": "pending_topics",
     "candidate": "memory_candidates",
 }
 
@@ -137,7 +139,8 @@ async def owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterato
     """A new installation whose owner has an enrolled face; yields the owner's id.
 
     Face and voice authentication are the two switches the commissioning adds: without them no
-    spoken turn identifies anybody, and nothing could be recorded whatever was consented.
+    spoken turn identifies anybody. The conversation record does not ask for an identity (ADR
+    0027): under the owner's consent it keeps a turn of anybody nearby.
     """
     built = _new_installation(monkeypatch)
     for name in Settings.model_fields:
@@ -164,10 +167,20 @@ async def owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterato
     db._conn = None
 
 
-async def _consent_to_the_voice(owner_id: int) -> None:
-    await grant_voice_consent(owner_id)
+async def _enrol_the_voice(owner_id: int) -> None:
     for _ in range(settings.speaker_min_reference_count):
         await enroll_voiceprint(owner_id, _VOICE, "owner", model_id())
+
+
+async def _consent_to_the_voice(owner_id: int) -> None:
+    await grant_voice_consent(owner_id)
+    await _enrol_the_voice(owner_id)
+
+
+async def _consent_to_the_conversation(owner_id: int) -> None:
+    await grant_conversation_consent(
+        owner_id, notice_version=CONVERSATION_NOTICE_VERSION, now=utc_now()
+    )
 
 
 async def _one_turn(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -208,11 +221,14 @@ async def test_nothing_is_recorded_without_consent(
     owner: int, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.INFO)
+    # The voiceprints are there, so what holds the voice back is the missing consent.
+    await _enrol_the_voice(owner)
 
     await _one_turn(monkeypatch)
 
     assert await _rows() == dict.fromkeys(_TABLES, 0)
     # The turn knew who spoke and reached both writers, and each one refused.
+    assert _logged(caplog, "speaker.verdict", "gate") == ["consent"]
     assert _logged(caplog, "conversation.capture", "outcome") == ["no_consent"]
     assert _logged(caplog, "memory.proposal", "reasons") == [["strong_unreachable"]]
 
@@ -222,9 +238,7 @@ async def test_with_every_consent_the_same_turn_leaves_rows(
     owner: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await _consent_to_the_voice(owner)
-    await grant_conversation_consent(
-        owner, notice_version=CONVERSATION_NOTICE_VERSION, now=utc_now()
-    )
+    await _consent_to_the_conversation(owner)
 
     await _one_turn(monkeypatch)
 
@@ -232,6 +246,7 @@ async def test_with_every_consent_the_same_turn_leaves_rows(
     assert rows["record"] == 1
     assert rows["episode"] == 1
     assert rows["unit"] >= 1
+    assert rows["topic"] == 1
     assert rows["candidate"] == 1
 
 
@@ -244,4 +259,22 @@ async def test_a_taste_candidate_needs_face_and_voice_consent_not_the_conversati
 
     await _one_turn(monkeypatch)
 
-    assert await _rows() == {"record": 0, "episode": 0, "unit": 0, "candidate": 1}
+    assert await _rows() == dict.fromkeys(_TABLES, 0) | {"candidate": 1}
+
+
+@pytest.mark.integration
+async def test_with_authentication_off_only_the_conversation_record_is_kept(
+    owner: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR 0027 (decisions 2 and 7): words of nobody identified are kept, and nothing is made of them."""
+    await _consent_to_the_voice(owner)
+    await _consent_to_the_conversation(owner)
+    monkeypatch.setattr(settings, "face_authentication_enabled", False)
+    monkeypatch.setattr(settings, "speaker_authentication_enabled", False)
+
+    await _one_turn(monkeypatch)
+
+    assert await _rows() == dict.fromkeys(_TABLES, 0) | {"record": 1}
+    cursor = await db.get_conn().execute("SELECT verdict FROM conversation_turns")
+    assert [row[0] for row in await cursor.fetchall()] == ["not_owner"]
+    await cursor.close()

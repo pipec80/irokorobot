@@ -199,8 +199,11 @@ class Settings(BaseSettings):
 
     memory_enabled: bool = True
     # The switches of the memory are on in a new installation (Plan 0097): what guards a
-    # household's data is the consent and the identity each one asks for, never the switch. Each
-    # stays a kill-switch of its own.
+    # household's data is consent and identity, not the switch. Each stays a kill-switch of its
+    # own. Identity does not gate everything: under the owner's conversation consent the record
+    # keeps what anybody nearby says, verified or not, for a limited time (ADR 0027 decisions 2
+    # and 7; the notice says it). Only the verified owner's words become an episode, a recall
+    # unit, a pending topic or a candidate.
     #
     # Memory candidates (ADR 0021, CM-3a): what the identified owner says about their own
     # tastes is kept as a short-lived candidate and promoted only by the one writer. It needs
@@ -318,8 +321,9 @@ class Settings(BaseSettings):
     documents_dir: Path = Path("data/documents")
     # ADR 0043 decision 8 (Plan 0093 Task 5): the worker that takes the inbox's files and reads the
     # queued jobs in batches inside the running server. Kill-switch: with it off the worker is never
-    # started and the intake never runs. It also needs MEMORY_ENABLED. Every number below is a
-    # starting value, measured in Task 14 on Pipec's laptop.
+    # started and the intake never runs. It also needs MEMORY_ENABLED and DOCUMENTS_ENABLED (with
+    # either off, the same). Every number below is a starting value, measured in Task 14 on
+    # Pipec's laptop.
     document_queue_enabled: bool = True
     # Seconds between two ticks of the worker when it had no batch to run; the inbox's stability
     # rule (the same size and time on two ticks) means a dropped file is taken two ticks later.
