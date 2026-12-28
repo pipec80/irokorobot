@@ -7,8 +7,8 @@ them: a failing model, an empty answer or a model that still writes «No me acue
 template that quotes the first memory (Pipec's amendment, 2026-11-03), and so does an answer that
 speaks as the owner or says «hoy» when no memory is from today (hardware, 2026-11-04); a sentence
 that claims a save is neutralized. The model may answer with one of two memories told about the
-same subject (Plan 0097), so a one-sentence answer is completed with a quote of the one it left
-out. Nothing here logs a text.
+same subject (Plan 0097), so the one it left out is quoted after its first sentence, within a
+spoken answer's length. Nothing here logs a text.
 """
 
 from __future__ import annotations
@@ -89,6 +89,8 @@ _MAX_QUOTE_CHARS: Final = 200
 _ELLIPSIS: Final = "…"
 _TEMPERATURE: Final = 0.1
 _QUOTES: Final = "«»\"' "
+#: Characters of an answer completed with a second memory, at most (ADR 0028 decision 8).
+_MAX_SPOKEN_CHARS: Final = 240
 _ALSO_TOLD: Final = "también me contaste esto:"
 _SENTENCE_ENDINGS: Final = (".", "!", "?", _ELLIPSIS)
 #: Letters two forms of a word share: «nadamos» is carried by «nadaste».
@@ -248,6 +250,12 @@ def _first_sentences(text: str) -> str:
     return " ".join(kept)
 
 
+def _first_sentence(text: str) -> str:
+    """The first sentence of *text*, or all of it when none is closed."""
+    split = split_first_sentence(text)
+    return text if split is None else split[0]
+
+
 def _quote(body: str) -> str:
     """The first two sentences of *body*, cut at a word boundary under 200 characters."""
     text = _first_sentences(body)
@@ -282,23 +290,22 @@ def _words(text: str) -> set[str]:
 def _completed(
     answer: str, question: str, hits: Sequence[RecallHit], *, today: date, tz: ZoneInfo
 ) -> str:
-    """Quote after *answer* the first memory on the question's subject that it leaves out.
+    """Keep one sentence of *answer* and quote a memory on the question's subject it leaves out.
 
     The quote carries its day, as the template's does: an old «hoy» is not today. Only the
     owner's own words (``turn`` units) holding every word the question shares with what
-    was found, and only after a one-sentence answer, so two sentences stay the most. A memory is
-    carried when the answer has a word of its own; one is left out only when another is carried,
-    since an answer that carries none has reworded them.
+    was found. A memory is carried when the answer has a word of its own; one is added only when
+    the first sentence carries another, since an answer that carries none has reworded them. The
+    two sentences share one length budget: past it, *answer* stays as it is.
     """
-    first = split_first_sentence(answer)
-    if first is not None and first[1].strip():
-        return answer
     turns = [hit for hit in hits if hit.unit.kind == "turn"]
     asked = _words(question)
     subject = asked & set().union(*(_words(hit.unit.body) for hit in turns))
     if not subject:
         return answer
+    first = _first_sentence(answer)
     said = {word[:_WORD_STEM] for word in _words(answer)}
+    opening = {word[:_WORD_STEM] for word in _words(first)}
     carried = False
     left_out: list[RecallHit] = []
     for hit in turns:
@@ -307,13 +314,15 @@ def _completed(
         if subject <= words and own:
             if said.isdisjoint(own):
                 left_out.append(hit)
-            else:
+            elif not opening.isdisjoint(own):
                 carried = True
     if not (carried and left_out):
         return answer
     said_on = _capitalised(date_label(left_out[0].unit.said_at, today=today, tz=tz))
-    closed = answer if answer.endswith(_SENTENCE_ENDINGS) else f"{answer}."
-    return f"{closed} {said_on} {_ALSO_TOLD} {_quote(left_out[0].unit.body)}"
+    closed = first if first.endswith(_SENTENCE_ENDINGS) else f"{first}."
+    quote = _quote(_first_sentence(left_out[0].unit.body))
+    spoken = f"{closed} {said_on} {_ALSO_TOLD} {quote}"
+    return spoken if len(spoken) <= _MAX_SPOKEN_CHARS else answer
 
 
 async def word_recall(
@@ -337,8 +346,9 @@ async def word_recall(
         At most two sentences; the template with the first memory when the model fails, says
         nothing, still writes «No me acuerdo de eso.» (memories were found, so the robot
         answers from them), speaks as the owner, says «hoy» of an older memory, or the claim
-        guard refuses it as a document source or an action. A one-sentence answer that leaves
-        out a memory on the same subject is followed by a quote of it.
+        guard refuses it as a document source or an action. An answer that leaves out a memory on
+        the same subject keeps its first sentence and quotes that memory, if both fit a spoken
+        answer.
     """
     try:
         raw = await ollama_chat(

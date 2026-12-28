@@ -463,6 +463,46 @@ async def test_a_complete_or_two_sentence_answer_is_left_as_it_is(
     assert await _trip(chat, answer) == answer
 
 
+async def test_an_answer_that_leaves_one_out_keeps_to_two_sentences(chat: AsyncMock) -> None:
+    """ADR 0028 decision 8: the second sentence gives way to the memory left out."""
+    answer = await _trip(chat, f"{_ONE_OF_TWO} Fue un lindo paseo.")
+
+    assert answer == (
+        f"{_ONE_OF_TWO} Anteayer también me contaste esto: "
+        "En el viaje a Puerto Lindo comimos ceviche."
+    )
+
+
+async def test_only_the_first_sentence_of_the_left_out_memory_is_quoted(chat: AsyncMock) -> None:
+    hits = (
+        _hit(
+            16,
+            "En el viaje a Puerto Lindo comimos ceviche. Después llovió toda la tarde.",
+            datetime(2026, 11, 3, tzinfo=UTC),
+        ),
+        _TRIP_HITS[1],
+    )
+
+    answer = await _trip(chat, _ONE_OF_TWO, hits)
+
+    assert answer.endswith("En el viaje a Puerto Lindo comimos ceviche.")
+
+
+async def test_nothing_is_added_past_the_length_of_a_spoken_answer(chat: AsyncMock) -> None:
+    """443 characters were heard with the model down (Plan 0097 review)."""
+    walked = "En el viaje a Puerto Lindo " + "caminamos por la orilla del mar " * 4 + "y cenamos."
+    slept = "En el viaje a Puerto Lindo " + "dormimos en una cabaña de madera " * 4 + "y leímos."
+    hits = (
+        _hit(17, walked, datetime(2026, 11, 3, tzinfo=UTC)),
+        _hit(18, slept, datetime(2026, 11, 2, 15, tzinfo=UTC)),
+    )
+    chat.side_effect = LLMError("down")
+
+    answer = await word_recall(httpx.AsyncClient(), _TRIP_QUESTION, hits, today=_TODAY, tz=_TZ)
+
+    assert answer == f"Anteayer me contaste esto: {walked}"
+
+
 async def test_a_reworded_verb_still_carries_its_memory(chat: AsyncMock) -> None:
     hits = (
         _hit(12, "En Puerto Lindo nadamos.", datetime(2026, 11, 3, tzinfo=UTC)),
