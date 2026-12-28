@@ -9,6 +9,7 @@ that never ended) is kept here or raised, and makes the step a ``FAIL``.
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 from typing import TYPE_CHECKING, Final
 
@@ -27,6 +28,10 @@ logger = logging.getLogger(__name__)
 _SETTLE_TIMEOUT_S: Final = 300.0
 #: The event the server logs for every call to the model that failed (``llm_transport``).
 _MODEL_FAILED_EVENT: Final = '"event": "ollama.failed"'
+_RECALL_EVENT: Final = '"event": "recall.read"'
+#: A recall that could not look, and answers «No me acuerdo de eso» all the same
+#: (``server.memory.recall_access``).
+_RECALL_BROKEN: Final = ("audit_failed", "search_failed")
 
 
 class StepFailedError(Exception):
@@ -50,6 +55,33 @@ def model_failures(folder: Path) -> int:
         path.read_text(encoding="utf-8", errors="replace").count(_MODEL_FAILED_EVENT)
         for path in (folder / "logs").glob("*.log")
     )
+
+
+def recall_failure(folder: Path, request_id: str) -> str | None:
+    """How the recall of one request broke, by the server's own log, if it did.
+
+    Args:
+        folder: The harness folder.
+        request_id: The turn's ``X-Request-ID``.
+
+    Returns:
+        ``audit_failed`` or ``search_failed``, or ``None``.
+    """
+    for path in (folder / "logs").glob("*.log"):
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            # Both in the text first: another request's line may still be half written.
+            if _RECALL_EVENT not in line or request_id not in line:
+                continue
+            record = json.loads(line)
+            outcome = record.get("outcome")
+            if record.get("request_id") == request_id and outcome in _RECALL_BROKEN:
+                return str(outcome)
+    return None
+
+
+def _unfinished(command: str) -> StepFailedError:
+    """A command that never ended: a stuck product, unless the model failed."""
+    return StepFailedError(f"{command} did not finish", model_may_explain=True)
 
 
 class ServerControl:
@@ -121,9 +153,14 @@ class ServerControl:
         Returns:
             The exit code, ``None`` when the command did not ask what a person would answer,
             and the lines it printed.
+
+        Raises:
+            StepFailedError: It did not finish.
         """
         try:
             code, lines = await self.server.admin(*argv, answers=answers)
+        except TimeoutError as exc:
+            raise _unfinished(f"iroko-admin {argv[0]}") from exc
         except RuntimeError:
             logger.warning("iroko-admin and its script disagree", exc_info=True)
             self.faults.append(f"iroko-admin {argv[0]} did not ask what a person would answer")
@@ -146,6 +183,8 @@ class ServerControl:
         """
         try:
             return read_export(await self.server.export_copy(pin=pin))
+        except TimeoutError as exc:
+            raise _unfinished("iroko-admin export") from exc
         except RuntimeError as exc:
             logger.warning("The export failed", exc_info=True)
             raise StepFailedError("iroko-admin export did not succeed") from exc

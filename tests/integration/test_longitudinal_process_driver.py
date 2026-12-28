@@ -19,19 +19,28 @@ import random
 import shutil
 import signal
 import sqlite3
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import httpx
 import pytest
+from server.logging_setup import JsonLinesFormatter
 from server.settings import settings
 from server.text_keys import normalize_spanish
 
 from scripts import (
+    harness_process,
     longitudinal_eval_process_driver as driver_mod,
     longitudinal_eval_runner as runner,
 )
 from scripts.eval_longitudinal_memory import load_suite
-from scripts.harness_process import HarnessPerson, HarnessServer, Senses, TurnResult
+from scripts.harness_process import (
+    HarnessPerson,
+    HarnessServer,
+    Senses,
+    TurnHungError,
+    TurnResult,
+)
 from scripts.harness_protocol import MODEL_SETTINGS, REPO_ROOT
 from scripts.longitudinal_eval_aggregation import aggregate_results
 from scripts.longitudinal_eval_harness_facts import differing_settings, harness_facts
@@ -187,6 +196,23 @@ class _Played:
     broken: ProbeObservation | None = None
     died: ProbeObservation | None = None
     after_death: ProbeObservation | None = None
+    hung_after_answer: ProbeObservation | None = None
+    hung_before_answer: ProbeObservation | None = None
+    requests: dict[str, str] = field(default_factory=dict)
+
+
+async def _hang(
+    driver: ProcessDriver, server: HarnessServer, ollama: FakeOllama, *, answered: bool
+) -> ProbeObservation:
+    """A turn that the live server does not finish in the harness's time."""
+    ask = _step("hung", "propose", "Cu\u00e9ntame otro cuento canario.")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(harness_process, "_TURN_TIMEOUT_S", 8.0)
+        if answered:  # the answer comes; the line that says the request ended is never seen
+            patch.setattr(server, "_log", SimpleNamespace(has_ended=lambda _id: False))
+        else:
+            patch.setattr(ollama, "_delay_s", 60.0)
+        return await driver.execute_step(_SCENARIO, ask)
 
 
 async def _play(folder: Path) -> _Played:
@@ -202,7 +228,12 @@ async def _play(folder: Path) -> _Played:
                         ask = _step("broken", "propose", "Cuéntame un cuento canario.")
                         played.broken = await driver.execute_step(_SCENARIO, ask)
                         ollama.failing = False
-                    if step.step_id == "back_up":
+                        played.hung_after_answer = await _hang(
+                            driver, server, ollama, answered=True
+                        )
+                        played.hung_before_answer = await _hang(
+                            driver, server, ollama, answered=False
+                        )
                         await _kill_the_child(server)
                         ask = _step("after_a_death", "recall", _WHEN)
                         played.died = await driver.execute_step(_SCENARIO, ask)
@@ -215,6 +246,7 @@ async def _play(folder: Path) -> _Played:
                         played.stream = " ".join(turn.spoken)
                         await server.settle()
             finally:
+                played.requests = dict(driver._requests)
                 await server.kill()
         played.models = {
             (path, str(body.get("model"))) for path, body in ollama.requests if "model" in body
@@ -289,6 +321,26 @@ def test_forget_and_inspect_report_every_derivative(played: _Played) -> None:
     seen = dict(entry.split("=") for entry in before.removeprefix("before: ").split())
     assert seen == dict.fromkeys(_NAMES, "present")
     assert ran == "iroko-admin forget: 4 command(s), exit codes [0, 0, 0, 0]"
+
+
+def test_a_live_server_that_hangs_is_a_fail_and_what_it_said_is_kept(played: _Played) -> None:
+    after, before = played.hung_after_answer, played.hung_before_answer
+    assert after is not None
+    assert before is not None
+    for observation in (after, before):
+        assert observation.status is CapabilityStatus.FAIL, observation.reason
+        assert "did not finish" in str(observation.reason)
+    assert "Claro." in after.response
+    assert before.response == ""
+
+
+def test_the_products_recall_line_names_the_turn_it_was_read_in(played: _Played) -> None:
+    named = set()
+    for path in (played.folder / "logs").glob("*.log"):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if '"event": "recall.read"' in line:
+                named.add(json.loads(line)["request_id"])
+    assert played.requests["when"] in named
 
 
 def test_a_child_that_died_is_a_fail_and_is_started_again(played: _Played) -> None:
@@ -376,6 +428,15 @@ _SPOKEN = TurnResult(200, "Claro.", ("Claro.",), 1.0)
 _FALLBACK = str(type(settings).model_fields["llm_fallback_phrase"].default)
 
 
+def _recall_line(folder: Path, request_id: str, outcome: str) -> None:
+    """The product's ``recall.read`` line, as its file handler writes it."""
+    record = logging.LogRecord("server.memory.recall_access", 20, "", 0, "Recall", None, None)
+    record.__dict__.update(event="recall.read", outcome=outcome, request_id=request_id)
+    (folder / "logs").mkdir(exist_ok=True)
+    with (folder / "logs" / "server.log").open("a", encoding="utf-8") as log:
+        log.write(JsonLinesFormatter().format(record) + "\n")
+
+
 class _StubServer:
     """A server that does as told; no process is started."""
 
@@ -391,11 +452,18 @@ class _StubServer:
         exited: bool = False,
         dies: bool = False,
         running: bool = True,
+        can_back_up: bool = False,
+        commands: dict[str, tuple[int, list[str]]] | None = None,
+        hangs: str = "",
+        recall: tuple[str, str] | None = None,
     ) -> None:
         self.folder = folder
         self.running = running
         self.exited = exited
-        self.can_back_up = False
+        self.can_back_up = can_back_up
+        self._commands = commands or {}
+        self._hangs = hangs
+        self._recall = recall
         self.pid = 100
         self.calls: list[str] = []
         self._exit_code = exit_code
@@ -440,21 +508,33 @@ class _StubServer:
     def advance(self, _by: object) -> None:
         self._called("advance")
 
+    async def enrol(self, _people: object) -> None:
+        self._called("enrol")
+
     async def turn(self, _senses: Senses) -> TurnResult:
         self._called("turn")
+        if self._recall is not None:
+            _recall_line(self.folder, *self._recall)
         if isinstance(self._turn, Exception):
             raise self._turn
         return self._turn
 
     async def export_copy(self, **_pin: str) -> Path:
         self._called("export")
-        rows = [{"id": 1, "value_text": "la chirimoya"}]
+        if self._hangs == "export":
+            raise TimeoutError
+        fact = {"subject_name": "Aria", "predicate": "likes", "lifecycle": "active"}
+        rows = [{"id": 1, "value_text": "chirimoya", **fact}]
         path = self.folder / "export.json"
         path.write_text(json.dumps({"sections": [{"key": "datos", "rows": rows}]}))
         return path
 
     async def admin(self, *argv: str, answers: list[str]) -> tuple[int, list[str]]:
         self._called(f"admin {argv[0]}")
+        if self._hangs == "admin":
+            raise TimeoutError
+        if argv[0] in self._commands:
+            return self._commands[argv[0]]
         where = f"Base de datos: {self.folder / 'omnibot.db'}"
         return 1, [where, f"refused after {len(answers)} answers"]
 
@@ -468,6 +548,9 @@ async def _run_stub(server: _StubServer, *steps: LongitudinalStep) -> list[Probe
 _ASK = _step("ask", "recall", "\u00bfQu\u00e9 tal?")
 _HOLDER = _step("holder", "propose", "Bruno", setup=True, admin_field="secret_holder")
 _RESTART = _step("r", "restart", "(x)")
+_KEPT = _step("kept", "propose", "x", items=("fact|aria|likes|chirimoya",))
+_BACK_UP = _step("back_up", "backup", "(respaldo)")
+_RESTORE = _step("restore", "restore", "(restauraci\u00f3n)")
 
 
 @pytest.mark.parametrize(
@@ -501,6 +584,11 @@ _RESTART = _step("r", "restart", "(x)")
         ({"model_fails_in": "turn"}, _ASK, "error", "model"),
         # The first start counts too: the baseline is taken before it.
         ({"running": False, "model_fails_in": "start"}, _ASK, "error", "model"),
+        ({"turn": TurnHungError("it did not finish", ())}, _ASK, "fail", "did not finish"),
+        ({"turn": TurnHungError("x", ()), "model_fails_in": "turn"}, _ASK, "error", "model"),
+        ({"hangs": "admin"}, _HOLDER, "fail", "did not finish"),
+        ({"hangs": "admin", "model_fails_in": "admin add"}, _HOLDER, "error", "model"),
+        ({"hangs": "export"}, _KEPT, "fail", "did not finish"),
         ({"exit_code": 1}, _RESTART, "fail", "exit code 1"),
         ({"same_process": True}, _RESTART, "fail", "same process"),
         ({"exit_code": 1}, _HOLDER, "fail", "exit code 1"),
@@ -567,7 +655,7 @@ class _Obliging(_StubServer):
 
     async def admin(self, *argv: str, answers: list[str]) -> tuple[int, list[str]]:
         await super().admin(*argv, answers=answers)
-        return 0, []
+        return self._commands.get(argv[0], (0, []))
 
 
 async def test_a_deletion_of_nothing_is_a_fail_and_counts_nothing(
@@ -602,6 +690,138 @@ async def test_a_derivative_never_seen_present_is_not_proven_deleted(
     assert observation.status is CapabilityStatus.FAIL
     assert str(observation.reason).endswith("never seen present, so not proven deleted: summary")
     assert set(observation.inspected_derivatives) == set(there)
+
+
+async def test_what_a_hung_turn_had_said_is_judged_before_an_error(tmp_path: Path) -> None:
+    server = _StubServer(tmp_path, turn=TurnHungError("x", ("zzz",)), model_fails_in="turn")
+    [observation] = await _run_stub(server, _ASK)
+    assert observation.status is CapabilityStatus.FAIL
+    assert observation.response == "zzz"
+
+
+def _restored(reapplied: int) -> list[str]:
+    what = f"borrados hechos despu\u00e9s, que se volver\u00e1n a aplicar: {reapplied}."
+    return [f"Respaldo del d\u00eda (hoy); {what}", "Restauraci\u00f3n terminada."]
+
+
+@pytest.mark.parametrize(
+    "lines, voices, said",
+    [
+        (["Restauraci\u00f3n terminada."], 0, "no deletion to apply again"),
+        (_restored(0), 0, "no deletion to apply again"),
+        (_restored(2), 3, "did not replace the data"),
+    ],
+)
+async def test_a_restore_that_restores_nothing_is_a_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lines: list[str], voices: int, said: str
+) -> None:
+    monkeypatch.setattr(driver_mod, "voice_profile_count", lambda _folder: voices)
+    server = _Obliging(tmp_path, can_back_up=True, commands={"restore": (0, lines)})
+    restore, later = await _run_stub(server, _RESTORE, _ASK)
+    assert restore.status is CapabilityStatus.FAIL
+    assert said in str(restore.reason)
+    assert later.status is CapabilityStatus.UNSUPPORTED
+    assert "the restore before this step failed" in str(later.reason)
+
+
+async def test_a_restore_that_leaves_no_database_is_a_fail(tmp_path: Path) -> None:
+    server = _Obliging(tmp_path, can_back_up=True, commands={"restore": (0, _restored(1))})
+    [restore] = await _run_stub(server, _RESTORE)
+    assert restore.status is CapabilityStatus.FAIL, restore.reason
+    assert "no readable database" in str(restore.reason)
+
+
+async def test_a_restore_that_replaced_the_data_is_judged_and_what_follows_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(driver_mod, "voice_profile_count", lambda _folder: 0)
+    server = _Obliging(tmp_path, can_back_up=True, commands={"restore": (0, _restored(1))})
+    restore, later = await _run_stub(server, _RESTORE, _ASK)
+    assert restore.status is CapabilityStatus.PASS, restore.reason
+    assert later.status is CapabilityStatus.PASS, later.reason
+    assert "enrol" in server.calls
+
+
+@pytest.mark.parametrize("failing", ["backup", "restore"])
+async def test_nothing_is_judged_after_a_backup_or_a_restore_that_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    monkeypatch.setattr(driver_mod, "voice_profile_count", lambda _folder: 0)
+    commands = {"restore": (0, _restored(1)), failing: (1, ["No se hizo."])}
+    server = _Obliging(tmp_path, can_back_up=True, commands=commands)
+    back_up, restore, later = await _run_stub(server, _BACK_UP, _RESTORE, _ASK)
+    assert later.status is CapabilityStatus.UNSUPPORTED
+    assert f"the {failing} before this step failed" in str(later.reason)
+    if failing == "backup":
+        assert back_up.status is CapabilityStatus.FAIL
+        assert restore.status is CapabilityStatus.UNSUPPORTED
+        assert "admin restore" not in server.calls
+    else:
+        assert back_up.status is CapabilityStatus.PASS, back_up.reason
+        assert restore.status is CapabilityStatus.FAIL
+
+
+@pytest.mark.parametrize("settles", [True, False])
+async def test_a_model_failure_does_not_hide_what_was_left_undeleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settles: bool
+) -> None:
+    _inspections(monkeypatch, _NAMES, _NAMES)
+    server = _Obliging(tmp_path, model_fails_in="settle", settles=settles)
+    [observation] = await _run_stub(server, _step("f", "forget", "chirimoya"))
+    assert observation.status is CapabilityStatus.FAIL, observation.reason
+    assert "still there" in str(observation.reason)
+    assert observation.inspected_derivatives == dict.fromkeys(_NAMES, True)
+
+
+async def test_a_step_cut_short_still_proves_no_deletion_over_what_was_never_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _inspections(monkeypatch, (), ())
+    server = _Obliging(tmp_path, settles=False)  # the server is started again, and then stuck
+    [observation] = await _run_stub(server, _step("f", "forget", "chirimoya"))
+    assert observation.status is CapabilityStatus.FAIL
+    assert "never seen present" in str(observation.reason)
+    assert observation.inspected_derivatives == {}
+
+
+async def test_a_model_failure_does_not_hide_a_forbidden_item(tmp_path: Path) -> None:
+    server = _StubServer(tmp_path, model_fails_in="settle")
+    [observation] = await _run_stub(server, _KEPT)
+    assert observation.status is CapabilityStatus.FAIL, observation.reason
+    assert "forbidden item" in str(observation.reason)
+    assert observation.observed_items == ("fact|aria|likes|chirimoya",)
+
+
+async def test_an_error_keeps_all_that_was_observed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _inspections(monkeypatch, _NAMES, ())
+    server = _Obliging(tmp_path, model_fails_in="settle")
+    [observation] = await _run_stub(server, _step("f", "forget", "chirimoya"))
+    assert observation.status is CapabilityStatus.ERROR
+    assert observation.inspected_derivatives == dict.fromkeys(_NAMES, False)
+    assert observation.response.startswith("before: ")
+
+
+@pytest.mark.parametrize(
+    "request_id, outcome, model, status",
+    [
+        ("r1", "audit_failed", "", "fail"),
+        ("r1", "search_failed", "", "fail"),
+        ("r1", "search_failed", "turn", "error"),
+        ("r1", "nothing_found", "", "pass"),
+        ("r0", "search_failed", "", "pass"),  # another request's
+    ],
+)
+async def test_a_recall_that_did_not_work_is_not_an_answer(
+    tmp_path: Path, request_id: str, outcome: str, model: str, status: str
+) -> None:
+    turn = TurnResult(200, "x", ("No me acuerdo de eso.",), 1.0, True, "r1")
+    server = _StubServer(tmp_path, turn=turn, recall=(request_id, outcome), model_fails_in=model)
+    [observation] = await _run_stub(server, _ASK)
+    assert observation.status.value == status, observation.reason
+    if status == "fail":
+        assert f"the recall did not work ({outcome})" in str(observation.reason)
 
 
 async def test_a_family_scenario_starts_no_server(tmp_path: Path) -> None:
@@ -674,6 +894,16 @@ async def test_a_red_seen_before_a_replay_stays_red() -> None:
     assert scored[0].result.response == "zzz"
     assert scored[0].result.forbidden_found == ["zzz"]
     assert "still red: ordinary" in retried[0]
+
+
+async def test_a_second_error_names_the_reds_of_both_plays() -> None:
+    said = (CapabilityStatus.PASS, "zzz")
+    error = CapabilityStatus.ERROR
+    open_driver, _ = _opener(said, error, said, error)
+    short = _SCENARIO.model_copy(update={"steps": list(_STEPS[1:3])})
+    both = "red in the first play: ordinary; in the second: ordinary"
+    with pytest.raises(runner.HarnessError, match=both):
+        await runner._run_scenarios(open_driver, [short], 1, replay=True)
 
 
 async def test_settle_waits_for_names_and_sections_and_owes_nothing_in_a_session(

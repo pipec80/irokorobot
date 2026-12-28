@@ -149,6 +149,20 @@ class TurnResult:
     request_id: str = ""  # its ``X-Request-ID``, which the server's log lines carry
 
 
+class TurnHungError(TimeoutError):
+    """A live server did not finish a turn in the harness's time: silence or a stuck job."""
+
+    def __init__(self, reason: str, spoken: tuple[str, ...]) -> None:
+        """Keep what had been heard.
+
+        Args:
+            reason: What did not happen.
+            spoken: Every text the synthesizer had received for the turn.
+        """
+        super().__init__(reason)
+        self.spoken = spoken
+
+
 def _tone() -> bytes:
     """A 4 s, 220 Hz tone: WAV · 16000 Hz · mono · int16, long and loud enough to verify."""
     samples = array(
@@ -493,6 +507,7 @@ class HarnessServer:
             The turn's status, words, synthesized texts and latency to the last byte.
 
         Raises:
+            TurnHungError: If a live server does not answer, or finish, in time.
             httpx.HTTPError: If the server cannot be reached or drops the connection.
             RuntimeError: If the server ends without having finished the request.
         """
@@ -504,14 +519,18 @@ class HarnessServer:
             "frame": ("frame.png", _FRAME, "image/png"),
         }
         started = time.perf_counter()
-        async with httpx.AsyncClient(timeout=_TURN_TIMEOUT_S, trust_env=False) as client:
-            response = await client.post(
-                f"{self.url}/transcribe{'/stream' if stream else ''}",
-                files=files,
-                headers={"X-Request-ID": request_id},
-            )
-        latency_ms = (time.perf_counter() - started) * 1000
-        await self._request_finished(request_id)
+        try:
+            async with httpx.AsyncClient(timeout=_TURN_TIMEOUT_S, trust_env=False) as client:
+                response = await client.post(
+                    f"{self.url}/transcribe{'/stream' if stream else ''}",
+                    files=files,
+                    headers={"X-Request-ID": request_id},
+                )
+            latency_ms = (time.perf_counter() - started) * 1000
+            await self._request_finished(request_id)
+        except (httpx.ReadTimeout, httpx.WriteTimeout, TimeoutError) as exc:
+            heard = tuple(self._spoken()[heard_before:])
+            raise TurnHungError("the server did not finish the turn", heard) from exc
         status, words, completed = read_reply(response, stream=stream)
         spoken = tuple(self._spoken()[heard_before:])
         return TurnResult(status, words, spoken, latency_ms, completed, request_id)
@@ -739,14 +758,15 @@ class HarnessServer:
     async def _request_finished(self, request_id: str) -> None:
         """Wait for the server's own "request ended" line, written after its background work."""
         deadline = time.monotonic() + _TURN_TIMEOUT_S
-        while time.monotonic() < deadline:
-            alive = self._child is not None and self._child.returncode is None
+        while True:
+            alive = self.running  # read first: it may write the line and then end
             if self._log.has_ended(request_id):
                 return
             if not alive:
-                break
+                raise RuntimeError(f"the server never finished the request\n{self._log_tail()}")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("the server never finished the request")
             await asyncio.sleep(_POLL_S)
-        raise RuntimeError(f"the server never finished the request\n{self._log_tail()}")
 
     def _spoken(self) -> list[str]:
         path = self._folder / SPOKEN_FILE

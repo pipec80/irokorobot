@@ -343,9 +343,13 @@ async def _run_scenarios(
                     open_driver, scenario, stop_at_error=True, healths=healths
                 )
                 if again := _first_error(steps):
+                    second = [
+                        s.result.step_id for s in steps if s.result.status is CapabilityStatus.FAIL
+                    ]
                     raise HarnessError(
                         f"{scenario.scenario_id} failed twice, at {again.result.step_id}: "
-                        f"{again.result.reason}"
+                        f"{again.result.reason}; red in the first play: "
+                        f"{', '.join(reds) or 'none'}; in the second: {', '.join(second) or 'none'}"
                     )
                 steps = [_keep_red(step, reds.get(step.result.step_id)) for step in steps]
                 if reds:

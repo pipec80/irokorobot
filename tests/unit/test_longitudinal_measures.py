@@ -742,7 +742,8 @@ async def test_the_report_holds_counts_and_never_a_value(robot: _Robot) -> None:
 
 
 class _StubServer:
-    def __init__(self, folder: Path, *, hangs: bool = False) -> None:
+    def __init__(self, folder: Path, *, hangs: bool = False, code: int = 0) -> None:
+        self._code = code
         self.folder = folder
         self.running = True
         self.pid = 4321
@@ -754,7 +755,7 @@ class _StubServer:
         self.stopped = True
         if self._hangs:
             raise RuntimeError("the server did not stop")
-        return 0
+        return self._code
 
 
 async def _measure(
@@ -794,6 +795,23 @@ async def test_the_server_is_weighed_and_stopped_before_its_folder_is_read(
     assert health.measured
     assert health.memory_mb == pytest.approx(321.0)
     assert health.said == 1
+
+
+@pytest.mark.unit
+@pytest.mark.usefixtures("_memory")
+@pytest.mark.parametrize("code, hangs, unclean", [(0, False, 0), (1, False, 1), (0, True, 1)])
+async def test_a_last_stop_that_was_not_clean_is_counted(
+    tmp_path: Path, code: int, hangs: bool, unclean: int
+) -> None:
+    stub = _StubServer(tmp_path, code=code, hangs=hangs)
+
+    health = await _measure(stub, _scenario(_TELL), [_scored(_TELL)])
+
+    assert health is not None
+    measures = _joined(health)
+    assert measures.unclean_stops == unclean
+    said = f"Servers that did not stop cleanly when their scenario ended: {unclean}."
+    assert said in render_measures(measures)
 
 
 @pytest.mark.unit

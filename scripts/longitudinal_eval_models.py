@@ -438,6 +438,7 @@ class HealthMeasures(BaseModel):
 
     plays: int  # personal scenarios measured, over every run
     not_measured: int
+    unclean_stops: int = 0  # plays whose server did not stop cleanly at the end
     coverage: MeasuredRatio
     retrievability: MeasuredRatio
     integrity: IntegrityMeasure

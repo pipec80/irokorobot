@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 import json
 import logging
@@ -106,6 +106,7 @@ class ScenarioHealth:
     """The raw numbers of one scenario played once; ``measured`` false when none could be read."""
 
     measured: bool = True
+    unclean_stop: bool = False  # the server, asked to stop at the end, did not do it cleanly
     said: int = 0
     stored: int = 0
     asked: int = 0
@@ -568,22 +569,25 @@ async def measure_scenario(
     if scenario.scope != "personal":
         return None
     memory_mb: float | None = None
+    unclean = False
     if server.running and server.pid is not None:
         memory_mb = await _child_memory_mb(server.pid)
         try:
-            await server.stop()
+            unclean = await server.stop() != 0
         except RuntimeError:  # it had to be killed: what it left is still to be read
             logger.warning("The server had to be killed before it was measured")
+            unclean = True
     try:
-        return await collect_scenario(
+        health = await collect_scenario(
             server.folder, scenario, scored, requests, memory_mb=memory_mb
         )
+        return replace(health, unclean_stop=unclean)
     except (sqlite3.Error, BrainMemoryError, OSError, ValueError) as exc:
         # Only the class: a message could carry a path.
         logger.warning(
             "The health of %s was not measured (%s)", scenario.scenario_id, type(exc).__name__
         )
-        return ScenarioHealth(measured=False)
+        return ScenarioHealth(measured=False, unclean_stop=unclean)
 
 
 # ---------------------------------------------------------------------------
@@ -622,6 +626,7 @@ def join_scenarios(scenarios: Sequence[ScenarioHealth]) -> HealthMeasures | None
     return HealthMeasures(
         plays=len(read),
         not_measured=len(scenarios) - len(read),
+        unclean_stops=sum(s.unclean_stop for s in scenarios),
         coverage=MeasuredRatio(
             numerator=sum(s.stored for s in read), denominator=sum(s.said for s in read)
         ),
@@ -705,6 +710,8 @@ def render_measures(measures: HealthMeasures) -> str:
             if measures.not_measured
             else []
         ),
+        "",
+        f"Servers that did not stop cleanly when their scenario ended: {measures.unclean_stops}.",
         "",
         "| Measure | Value | Over | What it says |",
         "|---|---|---|---|",

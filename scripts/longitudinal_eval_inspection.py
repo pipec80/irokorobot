@@ -203,6 +203,12 @@ def forget_targets(export: Export, canary: str) -> list[tuple[str, int]]:
     return targets
 
 
+def voice_profile_count(folder: Path) -> int:
+    """How many voice references the database holds; a restored backup holds none."""
+    with _read_only(folder) as conn:
+        return int(conn.execute("SELECT count(*) FROM voice_profiles").fetchone()[0])
+
+
 def row_exists(folder: Path, kind: str, row_id: int) -> bool:
     """Whether the row is still there: an earlier ``forget`` may have taken it along."""
     table, column = _FORGET_ROWS[kind]
