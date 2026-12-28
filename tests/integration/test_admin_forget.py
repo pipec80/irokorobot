@@ -20,6 +20,7 @@ from server.memory.declarative import upsert_entity
 from server.memory.deletion_register import register_path
 from server.memory.forget_scope import archive_rows
 from server.memory.household_authorization import bootstrap_initial_owner
+from server.memory.memory_change_dialogue import changed_tastes
 from server.memory.owner_credentials import save_owner_pin_credential
 from server.memory.predicate_registry import resolve_predicate
 from server.memory.write_types import WriteChannel
@@ -194,6 +195,40 @@ async def test_forget_fact_deletes_it_under_the_pin_and_audits_it(ids: dict[str,
     )
     assert "literal_fact" in register_path().read_text(encoding="utf-8")
     assert any("no se puede deshacer" in line for line in lines)
+
+
+async def test_forgetting_a_taste_takes_its_history_so_it_is_never_said_again(
+    ids: dict[str, int],
+) -> None:
+    """A revoked row of the same value would say «ya no te gusta el té» after the deletion."""
+    likes = resolve_predicate("likes")
+    assert likes is not None
+
+    async def keep(value: str) -> int:
+        fact = await relational_v4.assert_literal_fact(
+            subject_entity_id=ids["owner"],
+            definition=likes,
+            value=value,
+            visibility="personal",
+            sensitivity="normal",
+        )
+        return fact.id
+
+    await db.open_db()
+    assert await relational_v4.revoke_literal_fact(ids["taste"], revoked_at=_ARCHIVED)
+    again = await keep("té")
+    other = await keep("el mate")
+    assert await relational_v4.revoke_literal_fact(other, revoked_at=_ARCHIVED)
+    await db.close_db()
+    db._conn = None
+
+    assert await _run(_forget("fact", again), _Script(_PIN, "SI"), _sink()[1]) == 0
+
+    await db.open_db()
+    said = [taste.value for taste in await changed_tastes(ids["owner"])]
+    await db.close_db()
+    db._conn = None
+    assert said == ["el mate"]
 
 
 async def test_a_wrong_pin_deletes_nothing_and_audits_the_refusal(ids: dict[str, int]) -> None:

@@ -32,6 +32,9 @@ from server.memory.admin_audit import (
 from server.memory.candidates import facts_confirmed_from_turn
 from server.memory.deletion_register import Deletion, DeletionKind, ForgetResult, forget
 from server.memory.forget_scope import person_deletions, person_scope, restore_archived
+from server.memory.lexicon import CHANGE_TASTES
+from server.memory.predicate_registry import resolve_predicate
+from server.text_keys import comparison_key
 
 if TYPE_CHECKING:
     from server.memory.admin_ops import AdminActor
@@ -89,12 +92,39 @@ def _refused(target: TargetKind, field_id: str, reason: str) -> ForgetPlan:
     return ForgetPlan((), target, field_id, (), refusal=reason)
 
 
+async def _history_of(fact: relational_v4.LiteralFactV4) -> list[int]:
+    """The corrected or revoked rows that held the same value, a taste under any taste verb.
+
+    Left behind, one of them would have recall say «ya no te gusta» of a value deleted for good
+    (ADR 0032 decision 2: nothing of it reappears).
+    """
+    taste = fact.predicate in CHANGE_TASTES
+    history: list[int] = []
+    for predicate in CHANGE_TASTES if taste else (fact.predicate,):
+        definition = resolve_predicate(predicate)
+        if definition is None:
+            continue
+        history += [
+            row.id
+            for row in await relational_v4.get_ended_literal_facts(
+                subject_entity_id=fact.subject_entity_id, definition=definition
+            )
+            if row.id != fact.id
+            and comparison_key(row.value_text) == comparison_key(fact.value_text)
+        ]
+    return history
+
+
 async def _plan_fact(row_id: int) -> ForgetPlan:
     field_id = f"fact:{row_id}"
-    if await relational_v4.get_literal_fact(row_id) is None:
+    fact = await relational_v4.get_literal_fact(row_id)
+    if fact is None:
         return _refused(TargetKind.POOL_LITERAL, field_id, "No hay un dato con ese número.")
     return ForgetPlan(
-        (Deletion(DeletionKind.LITERAL_FACT, row_id),),
+        tuple(
+            Deletion(DeletionKind.LITERAL_FACT, fact_id)
+            for fact_id in (row_id, *await _history_of(fact))
+        ),
         TargetKind.POOL_LITERAL,
         field_id,
         (f"Se borra para siempre el dato {row_id}, con su historia.",),
