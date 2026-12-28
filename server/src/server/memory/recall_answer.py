@@ -6,7 +6,9 @@ prompt, the card or continuity. It runs only when memories were found, so it alw
 them: a failing model, an empty answer or a model that still writes «No me acuerdo de eso.» gets a
 template that quotes the first memory (Pipec's amendment, 2026-11-03), and so does an answer that
 speaks as the owner or says «hoy» when no memory is from today (hardware, 2026-11-04); a sentence
-that claims a save is neutralized. Nothing here logs a text.
+that claims a save is neutralized. The model may answer with one of two memories told about the
+same subject (Plan 0097), so a one-sentence answer is completed with a quote of the one it left
+out. Nothing here logs a text.
 """
 
 from __future__ import annotations
@@ -19,9 +21,10 @@ import httpx
 from server.claim_guard import (
     ACTION_REPLACEMENT,
     DOCUMENT_REPLACEMENT,
+    REPLACEMENT,
     neutralize_memory_claims,
 )
-from server.cognition.recall_cues import WhenKind
+from server.cognition.recall_cues import WhenKind, content_words
 from server.cognition.response_plan import NO_MEMORY, NOT_REGISTERED
 from server.cognition.spoken_dates import date_label, occurred_label
 from server.exceptions import LLMError
@@ -80,6 +83,9 @@ _MAX_QUOTE_CHARS: Final = 200
 _ELLIPSIS: Final = "…"
 _TEMPERATURE: Final = 0.1
 _QUOTES: Final = "«»\"' "
+_ALSO_TOLD: Final = "También me contaste esto:"
+#: Letters two forms of a word share: «nadamos» is carried by «nadaste».
+_WORD_STEM: Final = 4
 #: The third-person opening the diary prompt asks for (`memory/conversation_summary.py`), spoken
 #: as «me contaste que». Not imported: recall reads units, never the record's modules (the
 #: architecture guards); a unit test pins that the two texts agree.
@@ -260,6 +266,35 @@ def _misplaces_speaker_or_day(
     return _TODAY in words and _TODAY not in labels
 
 
+def _words(text: str) -> set[str]:
+    """The folded content words of *text*."""
+    return set(content_words(normalize_spanish(text)))
+
+
+def _completed(answer: str, question: str, hits: Sequence[RecallHit]) -> str:
+    """Quote after *answer* the first memory on the question's subject that it leaves out.
+
+    Only the owner's own words (``turn`` units) holding every word the question shares with what
+    was found, and only after a one-sentence answer, so two sentences stay the most. A memory is
+    left out when the answer has none of its own words.
+    """
+    first = split_first_sentence(answer)
+    if first is not None and first[1].strip():
+        return answer
+    turns = [hit for hit in hits if hit.unit.kind == "turn"]
+    asked = _words(question)
+    subject = asked & set().union(*(_words(hit.unit.body) for hit in turns))
+    if not subject:
+        return answer
+    said = {word[:_WORD_STEM] for word in _words(answer)}
+    for hit in turns:
+        words = _words(hit.unit.body)
+        own = words - asked
+        if subject <= words and own and said.isdisjoint(word[:_WORD_STEM] for word in own):
+            return f"{answer} {_ALSO_TOLD} {_quote(hit.unit.body)}"
+    return answer
+
+
 async def word_recall(
     client: httpx.AsyncClient,
     question: str,
@@ -281,7 +316,8 @@ async def word_recall(
         At most two sentences; the template with the first memory when the model fails, says
         nothing, still writes «No me acuerdo de eso.» (memories were found, so the robot
         answers from them), speaks as the owner, says «hoy» of an older memory, or the claim
-        guard refuses it as a document source or an action.
+        guard refuses it as a document source or an action. A one-sentence answer that leaves
+        out a memory on the same subject is followed by a quote of it.
     """
     try:
         raw = await ollama_chat(
@@ -293,7 +329,7 @@ async def word_recall(
         )
     except (LLMError, httpx.HTTPError, TimeoutError) as exc:
         logger.warning("Recall answer from the template (%s)", type(exc).__name__)
-        return _template(hits[0], today=today, tz=tz)
+        return _completed(_template(hits[0], today=today, tz=tz), question, hits)
     # The claim guard runs first: «lo guardé en mi memoria» is Iroko's «mi», and its fixed
     # replacement is the right answer there, not the template. Its other two are not.
     answer = neutralize_memory_claims(_first_sentences(raw.strip()))
@@ -303,5 +339,7 @@ async def word_recall(
         or any(refusal in answer for refusal in _TEMPLATE_INSTEAD)
         or _misplaces_speaker_or_day(answer, hits, today=today, tz=tz)
     ):
-        return _template(hits[0], today=today, tz=tz)
-    return answer
+        answer = _template(hits[0], today=today, tz=tz)
+    elif REPLACEMENT in answer:
+        return answer
+    return _completed(answer, question, hits)
