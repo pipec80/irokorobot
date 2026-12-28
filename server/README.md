@@ -158,10 +158,12 @@ them across processes instead of sharing them.
 
 Two runtime knobs bound load, and **neither one creates capacity**:
 
-- `UVICORN_LIMIT_CONCURRENCY` (default `8`, measured on the laptop) — once this many
-  connections are open at once, Uvicorn returns `503 Service Unavailable` to
-  any new one. It does not queue them, and it does not make the process
-  handle more work; it only decides where the line is drawn.
+- `UVICORN_LIMIT_CONCURRENCY` (default `8`, measured on the laptop) — Uvicorn
+  returns `503 Service Unavailable` once the open connections reach this number,
+  and it counts the current one, so `8` serves seven. Idle keep-alive connections
+  count, and `/health` and `/ready` get the `503` too. It does not queue them, and
+  it does not make the process handle more work; it only decides where the line
+  is drawn.
 - `UVICORN_MAX_REQUESTS` (default unset) — if set, Uvicorn exits the worker
   process after handling that many requests. **This requires a supervisor
   that restarts the process** (systemd, a container orchestrator, a process

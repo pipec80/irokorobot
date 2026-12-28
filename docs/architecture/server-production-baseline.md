@@ -5,8 +5,9 @@
   No child plan remains. A second independent audit on 2026-09-07 confirmed
   the baseline and closed four bounded follow-up edges via
   [Plan 0048](../plans/completed/0048-fastapi-baseline-final-hardening.md)
-  — see "Second audit and Plan 0048" below. Only Uvicorn concurrency
-  calibration is still open; since 2026-09-30 it is measured on the home server inside PC-5 (portfolio row 12), not in a separate `perf(...)` plan.
+  — see "Second audit and Plan 0048" below. Uvicorn concurrency was measured on
+  the laptop by Plan 0097 (`UVICORN_LIMIT_CONCURRENCY=8`, 2026-12-28); it is to be
+  measured again on the home server, not in a separate `perf(...)` plan.
 - **Audited commit:** `7d68641` (original audit); see "Verified baseline" for
   the current state after the closed children
 - **Audit date:** 2026-08-31; closed 2026-09-03
@@ -193,10 +194,15 @@ closed them:
   `lifespan` reads it — contained to `main.py`; a full settings-injection
   refactor stays out of scope.
 
-Uvicorn concurrency (`UVICORN_LIMIT_CONCURRENCY=100`) remains uncalibrated
-by deliberate choice — it needs p50/p95/RAM/queueing measurement on the
-real homelab hardware; since 2026-09-30 it is measured on the home server inside PC-5 (portfolio row 12), not in a separate `perf(...)` plan. With
-that one exception, the server baseline is closed: the standing convention
+Uvicorn concurrency was left at `100`, uncalibrated, until Plan 0097 measured
+it on the laptop ([record](../evals/0097-scale-and-budget.md), 2026-12-28): the
+default is now `UVICORN_LIMIT_CONCURRENCY=8`. The model answered every turn only
+up to two at once, and the limit is twice that, never under 8. Uvicorn counts
+the current connection and answers `503` once the count reaches the limit, so
+seven are served; idle keep-alive connections count, and `/health` and `/ready`
+get the `503` too. An existing `.env` that sets `100` keeps it until edited. The
+measure is to be repeated on the home server. The server baseline is closed:
+the standing convention
 for any new endpoint is Pydantic contract → thin router → typed `Depends`
 → domain/service → typed response → known errors → OpenAPI → API tests →
 CI.
