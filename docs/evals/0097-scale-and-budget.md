@@ -19,7 +19,8 @@ Two measurements on the laptop (Windows, i7-11390H, 15.7 GB, MX450 2 GB), with i
   first one). With Whisper `medium` on the 2 GB GPU, Ollama put 5 of the model's 37 layers on the
   GPU and generated 1.5 to 3 tokens per second; the prompt was 915 tokens. The server's own logs of
   earlier days show a median of 9 to 20 s for the model. Why this day was slower was not
-  investigated, and nothing here was changed to repair it.
+  investigated, and nothing here was changed to repair it. The times per stage and the earlier days come from the server's
+  log; the layers, the speed and the prompt size from Ollama's log. Neither is in the tables below.
 
 ## Search after years, run 2 (quiet laptop, gives the verdict)
 
