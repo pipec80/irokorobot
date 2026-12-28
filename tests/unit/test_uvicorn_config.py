@@ -68,6 +68,7 @@ def test_build_uvicorn_kwargs_uses_declared_host_and_port() -> None:
 
 @pytest.mark.unit
 def test_build_uvicorn_kwargs_carries_declared_concurrency_limit() -> None:
-    """Preserves the current, uncalibrated default rather than silently changing it."""
+    """The default is the measured one (Plan 0097 Task 14), never changed by guess."""
     kwargs = build_uvicorn_kwargs(_settings())
-    assert kwargs["limit_concurrency"] == 100
+    # Record: docs/evals/0097-scale-and-budget.md (two at a time passed; 2 x 2 is under the floor of 8).
+    assert kwargs["limit_concurrency"] == 8

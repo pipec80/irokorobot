@@ -159,10 +159,10 @@ class Settings(BaseSettings):
     # model_construct() and skips validation).
     uvicorn_workers: Literal[1] = 1
     uvicorn_proxy_headers: bool = False
-    # Uncalibrated (Plan 0038): preserves the pre-existing value rather than
-    # guessing a new one. Measure on real target hardware before changing it —
-    # see server/README.md's capacity policy.
-    uvicorn_limit_concurrency: int = 100
+    # Measured on the laptop (Plan 0097 Task 14): two turns at a time all got an
+    # answer, four did not; the rule is twice that, never under 8. Measure again on
+    # another server before changing it — docs/evals/0097-scale-and-budget.md.
+    uvicorn_limit_concurrency: int = 8
     # Unset by default: recycling the process on a fixed request count only
     # helps with a supervisor that restarts it — none exists yet, so the old
     # default of 1000 made the server self-terminate with nothing to bring it
