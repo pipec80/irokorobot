@@ -89,7 +89,8 @@ _MAX_QUOTE_CHARS: Final = 200
 _ELLIPSIS: Final = "…"
 _TEMPERATURE: Final = 0.1
 _QUOTES: Final = "«»\"' "
-_ALSO_TOLD: Final = "También me contaste esto:"
+_ALSO_TOLD: Final = "también me contaste esto:"
+_SENTENCE_ENDINGS: Final = (".", "!", "?", _ELLIPSIS)
 #: Letters two forms of a word share: «nadamos» is carried by «nadaste».
 _WORD_STEM: Final = 4
 #: The third-person opening the diary prompt asks for (`memory/conversation_summary.py`), spoken
@@ -278,10 +279,13 @@ def _words(text: str) -> set[str]:
     return set(content_words(normalize_spanish(text)))
 
 
-def _completed(answer: str, question: str, hits: Sequence[RecallHit]) -> str:
+def _completed(
+    answer: str, question: str, hits: Sequence[RecallHit], *, today: date, tz: ZoneInfo
+) -> str:
     """Quote after *answer* the first memory on the question's subject that it leaves out.
 
-    Only the owner's own words (``turn`` units) holding every word the question shares with what
+    The quote carries its day, as the template's does: an old «hoy» is not today. Only the
+    owner's own words (``turn`` units) holding every word the question shares with what
     was found, and only after a one-sentence answer, so two sentences stay the most. A memory is
     carried when the answer has a word of its own; one is left out only when another is carried,
     since an answer that carries none has reworded them.
@@ -307,7 +311,9 @@ def _completed(answer: str, question: str, hits: Sequence[RecallHit]) -> str:
                 carried = True
     if not (carried and left_out):
         return answer
-    return f"{answer} {_ALSO_TOLD} {_quote(left_out[0].unit.body)}"
+    said_on = _capitalised(date_label(left_out[0].unit.said_at, today=today, tz=tz))
+    closed = answer if answer.endswith(_SENTENCE_ENDINGS) else f"{answer}."
+    return f"{closed} {said_on} {_ALSO_TOLD} {_quote(left_out[0].unit.body)}"
 
 
 async def word_recall(
@@ -344,7 +350,9 @@ async def word_recall(
         )
     except (LLMError, httpx.HTTPError, TimeoutError) as exc:
         logger.warning("Recall answer from the template (%s)", type(exc).__name__)
-        return _completed(_template(hits[0], today=today, tz=tz), question, hits)
+        return _completed(
+            _template(hits[0], today=today, tz=tz), question, hits, today=today, tz=tz
+        )
     # The claim guard runs first: «lo guardé en mi memoria» is Iroko's «mi», and its fixed
     # replacement is the right answer there, not the template. Its other two are not.
     answer = neutralize_memory_claims(_first_sentences(raw.strip()))
@@ -357,4 +365,4 @@ async def word_recall(
         answer = _template(hits[0], today=today, tz=tz)
     elif REPLACEMENT in answer:
         return answer
-    return _completed(answer, question, hits)
+    return _completed(answer, question, hits, today=today, tz=tz)

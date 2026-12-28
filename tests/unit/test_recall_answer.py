@@ -419,8 +419,34 @@ async def _trip(chat: AsyncMock, answer: str, hits: tuple[RecallHit, ...] = _TRI
 async def test_a_memory_the_model_left_out_is_quoted_after_its_answer(chat: AsyncMock) -> None:
     """Plan 0097: two things told of one trip, and the 3B model answered with one."""
     assert await _trip(chat, _ONE_OF_TWO) == (
-        f"{_ONE_OF_TWO} También me contaste esto: En el viaje a Puerto Lindo comimos ceviche."
+        f"{_ONE_OF_TWO} Anteayer también me contaste esto: "
+        "En el viaje a Puerto Lindo comimos ceviche."
     )
+
+
+async def test_the_added_quote_says_the_day_it_was_told(chat: AsyncMock) -> None:
+    """An old «hoy» quoted bare sounds like today (Plan 0097 review)."""
+    hits = (
+        _hit(
+            15,
+            "Hoy en el viaje a Puerto Lindo comimos ceviche.",
+            datetime(2026, 10, 30, 15, tzinfo=UTC),
+        ),
+        _TRIP_HITS[1],
+    )
+
+    answer = await _trip(chat, _ONE_OF_TWO, hits)
+
+    assert answer == (
+        f"{_ONE_OF_TWO} El viernes también me contaste esto: "
+        "Hoy en el viaje a Puerto Lindo comimos ceviche."
+    )
+
+
+async def test_an_unfinished_answer_is_closed_before_the_added_quote(chat: AsyncMock) -> None:
+    answer = await _trip(chat, _ONE_OF_TWO.removesuffix("."))
+
+    assert answer.startswith(f"{_ONE_OF_TWO} Anteayer también me contaste esto: ")
 
 
 @pytest.mark.parametrize(
