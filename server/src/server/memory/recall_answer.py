@@ -14,6 +14,7 @@ out. Nothing here logs a text.
 from __future__ import annotations
 
 import logging
+import re
 from typing import TYPE_CHECKING, Final
 
 import httpx
@@ -70,7 +71,12 @@ _SYSTEM: Final = (
 # perrita»). In this answer Iroko only reports what the owner said, so these words are the
 # owner's speaking as Iroko; the answer then falls back to the template, which quotes them.
 _DATE_NOT_RECORDED: Final = "No tengo registrado cuándo fue."
-_OWNER_FIRST_PERSON: Final = frozenset({"fui", "yo", "mi", "mis"})
+_OWNER_FIRST_PERSON: Final = frozenset({"fui", "yo", "mi", "mis", "me"})
+# «me» is Iroko's own before what the owner did towards the robot («me contaste», «me lo habías
+# dicho») and in «me acuerdo»; anywhere else it is the owner's («me gusta», Plan 0097).
+_IROKOS_ME: Final = re.compile(
+    r"\bme(?: (?:lo|la|los|las))? (?:\w+[ai]ste|habias|has|contabas|decias|cuentas|dices|acuerdo)\b"
+)
 _TODAY: Final = "hoy"
 #: Guard replacements that answer nothing in a recall: the model is retelling a memory, so the
 #: template quotes it instead (Plan 0094). The saving claim keeps its own replacement.
@@ -259,8 +265,9 @@ def _misplaces_speaker_or_day(
     answer: str, hits: Sequence[RecallHit], *, today: date, tz: ZoneInfo
 ) -> bool:
     """Whether *answer* speaks as the owner, or says «hoy» when no found memory is from today."""
-    words = set(normalize_spanish(answer).split())
-    if words & _OWNER_FIRST_PERSON:
+    folded = normalize_spanish(answer)
+    words = set(folded.split())
+    if set(_IROKOS_ME.sub(" ", folded).split()) & _OWNER_FIRST_PERSON:
         return True
     labels = {date_label(hit.unit.said_at, today=today, tz=tz) for hit in hits}
     return _TODAY in words and _TODAY not in labels

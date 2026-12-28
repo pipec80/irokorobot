@@ -225,6 +225,40 @@ async def test_an_answer_that_speaks_as_the_owner_gets_the_template(
     assert await _word(chat) == "Ayer me contaste esto: Fuimos al cerro con Zeta y llevamos mate."
 
 
+@pytest.mark.parametrize(
+    "said",
+    [
+        "Tú me dijiste que me gusta el cerro.",
+        "Me contaste que me encanta subir con Zeta.",
+        "Ayer me contaste que me fui al cerro con Zeta.",
+    ],
+)
+async def test_an_answer_with_the_owners_me_gets_the_template(chat: AsyncMock, said: str) -> None:
+    """«me gusta» copied from the memory is the owner's «me», not Iroko's (Plan 0097)."""
+    chat.return_value = said
+
+    assert await _word(chat) == "Ayer me contaste esto: Fuimos al cerro con Zeta y llevamos mate."
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "Me contaste que fuiste al cerro con Zeta.",
+        "Ayer me dijiste que te gusta el cerro.",
+        "Me comentaste que subiste el cerro.",
+        "Me lo contaste ayer: fuiste al cerro con Zeta.",
+        "Me habías contado que fuiste al cerro.",
+        "Me has contado que subes el cerro.",
+        "Me contabas que fuiste al cerro con Zeta.",
+        "Me acuerdo de que fuiste al cerro con Zeta.",
+    ],
+)
+async def test_irokos_own_me_is_kept(chat: AsyncMock, said: str) -> None:
+    chat.return_value = said
+
+    assert await _word(chat, _HITS[:1]) == said
+
+
 async def test_a_today_that_no_memory_is_from_gets_the_template(chat: AsyncMock) -> None:
     """The bodies say «hoy» on the day they were said; the answer must use the label instead."""
     chat.return_value = "Me contaste que hoy fuiste al cerro con Zeta."
