@@ -527,3 +527,11 @@ found kept without a secret word.
   [`identity-and-access.md`](../architecture/identity-and-access.md#levels-and-audiences). ADR 0030
   (decision 15: a household secret kept with authorization, answering in company) is written
   **after CM-7 + PC-5**, not after Plan 0079 as the lines above say.
+
+## Note added by Plan 0097 (2026-12-28)
+
+`SENSITIVE_READ_ENABLED` (decision 7) is now on by default in the code, with the other memory
+switches ([Plan 0097](../plans/open/0097-the-final-delivery.md) Task 16). An `.env` that keeps it
+`false` stays off; an `.env` without the line turns it on at the next start. The read still needs
+the face (and the voice at the security level), both behind their own switches, which stay off by
+default, and a closed alta.

@@ -305,3 +305,12 @@ accepted on real hardware ([record](../evals/0081-what-the-robot-says-acceptance
 - [Plan 0074](../plans/completed/0074-cm5a-profile-card.md) — the card and the explicit summary
   (closed 2026-10-28).
 - The next free ADR number is 0027.
+
+## Note added by Plan 0097 (2026-12-28)
+
+`PROFILE_CARD_ENABLED` is now on by default in the code, with the other memory switches
+([Plan 0097](../plans/open/0097-the-final-delivery.md) Task 16). The «off by default» statements
+above, and the step where the commissioner turns it on, describe how it was delivered. An `.env`
+that keeps `PROFILE_CARD_ENABLED=false` stays off; an `.env` without the line turns it on at the
+next start. Who hears the card does not change: it still needs the face, which stays behind
+`FACE_AUTHENTICATION_ENABLED` (off by default).

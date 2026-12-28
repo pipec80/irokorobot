@@ -301,3 +301,12 @@ builder, confirmed by Pipec on 2026-11-12, and what the review and the first har
   topic for three tries; a health topic without the closed alta never blocks a normal one; the
   recall classifier gained health words and a `private` category, which yields no topic; the
   routes' «today» is the household's day.
+
+## Note added by Plan 0097 (2026-12-28)
+
+`OCCURRED_TIME_ENABLED`, `PENDING_TOPICS_ENABLED` and `ALTA_READ_ENABLED` are now on by default in
+the code, with the other memory switches ([Plan 0097](../plans/open/0097-the-final-delivery.md)
+Task 16). The «default-off» statements above describe how each part was delivered. An `.env` that
+keeps one `false` stays off; an `.env` without the line turns it on at the next start. What each
+part needs does not change: `MEMORY_ENABLED`, the parts it rests on, and the same identity
+evidence and consents.
