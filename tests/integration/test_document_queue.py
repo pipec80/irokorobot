@@ -584,9 +584,10 @@ def _canary_wav(seconds: int, pitch: float = 441.37) -> bytes:
 async def _queue_recording(world: _World, seconds: int, pitch: float | None = None) -> int:
     """A queued voice note of *seconds* seconds, in the heavy lane as the intake leaves it.
 
-    Each call without a *pitch* is a file of its own (a pitch from the test serial).
+    Each call without a *pitch* is a file of its own (a pitch from the test serial, whose step
+    never reaches a whole number of cycles per minute).
     """
-    data = _canary_wav(seconds, 441.37 + 0.11 * next(_serial) if pitch is None else pitch)
+    data = _canary_wav(seconds, 441.375 + 0.11 * next(_serial) if pitch is None else pitch)
     return await _queue_job(world, suffix=".wav", stored="audio", lane=Lane.HEAVY, data=data)
 
 

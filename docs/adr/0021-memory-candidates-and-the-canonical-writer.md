@@ -759,3 +759,13 @@ gate's economics.
   2026-10-26): a seed import writes through the same canonical writer, and a spoken taste and the
   same imported taste are one row; a replacement is refused once a candidate is live.
 - CM-3b, CM-4, CM-5, CM-6.
+
+## Note added by Plan 0097 (2026-12-28)
+
+`MEMORY_CANDIDATES_ENABLED` is now on by default (`settings.py` and `.env.example`), with the other
+memory switches ([Plan 0097](../plans/open/0097-the-final-delivery.md) Task 16). The «default off»
+statements above describe how it was delivered. An `.env` that keeps
+`MEMORY_CANDIDATES_ENABLED=false` stays off; an `.env` without the line turns it on at the next
+start. Nothing else changes: a candidate still needs the face, the voice and the consents of the
+same person, and `FACE_AUTHENTICATION_ENABLED` and `SPEAKER_AUTHENTICATION_ENABLED` stay off by
+default, so with them off nothing is stored.

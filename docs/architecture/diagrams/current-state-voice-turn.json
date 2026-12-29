@@ -39,7 +39,7 @@
           "continuity",
           "ollama"
         ],
-        "note": "A generic turn names its speaker by face or a token, never voice; their last turns and a small profile card (off by default) reach the next."
+        "note": "A generic turn names its speaker by face or a token, never voice; their last turns and a small profile card (on by default) reach the next."
       },
       {
         "id": "reading",
@@ -99,7 +99,7 @@
         160,
         64
       ],
-      "tag": "reader off by default"
+      "tag": "reader on by default"
     },
     {
       "id": "robot",

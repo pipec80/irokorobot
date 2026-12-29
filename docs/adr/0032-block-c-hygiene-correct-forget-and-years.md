@@ -258,3 +258,19 @@ The ADR index; the roadmap (row 8, *Memories for years*, *Database hygiene*); th
 (new); `current-state.md` and the architecture diagrams when each plan closes; the operator manual
 (durability, `iroko-admin` delete and export, keeping an export safe); ADR 0019, 0026 and 0027 (a *Superseded/Amended by ADR 0032*
 note each, when this ADR is accepted).
+
+## Note added by Plan 0097 (2026-12-28)
+
+[Plan 0097](../plans/open/0097-the-final-delivery.md) (Part B) extends what `iroko-admin forget
+fact <id>` of decision 2 does, after a measurement showed an ended taste coming back after a
+restore:
+
+- it also removes the ended rows (superseded or revoked, archived ones included) of the same value
+  (for a taste, under any of «likes», «dislikes» and «prefers»), and its confirmation says how many
+  and which;
+- for a taste, it lists the diary turns of the owner's conversations that still say the value
+  (whole words, accents ignored) and deletes none of them: each goes with `forget turn`.
+
+Its limits: a diary summary whose turns were already purged is not listed (recall can still quote
+it; `forget episode` removes it), another form of the word (singular for plural) is missed, and a
+listed turn may only mention the word.

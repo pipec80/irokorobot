@@ -134,6 +134,14 @@ recall-bench *ARGS:
 document-bench *ARGS:
     uv run --env-file .env python scripts/document_bench.py {{ARGS}}
 
+# Anos de memoria (Plan 0097): recall, archivo y respaldo con 15000, 45000 y 75000 unidades inventadas en una base temporal; --sizes --sentences --out (con Ollama arriba; nunca mientras Pipec ensaya)
+scale-bench *ARGS:
+    uv run --env-file .env python scripts/scale_bench.py {{ARGS}}
+
+# Lo que le queda al laptop (Plan 0097): --pid del servidor ya levantado y --scratch-db con su BRAIN_DB_PATH de prueba, fuera del repositorio; no lo arranca ni lo detiene
+server-budget *ARGS:
+    uv run --env-file .env python scripts/server_budget.py {{ARGS}}
+
 # Banco determinista del STT (Plan 0069): run | segment | report | calibrate | probe | external-template; con el servidor detenido
 stt-bench *ARGS:
     uv run --env-file .env python scripts/stt_bench.py {{ARGS}}

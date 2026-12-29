@@ -30,9 +30,9 @@ The current runtime still has limits that later plans must handle explicitly:
   literal fact, with entity-ID subjects, cardinality and lifecycle. Since Plan
   0063 (closed 2026-10-16) it is reached by a spoken offer and an explicit spoken
   answer, so the one conversational write path exists end to end, but only
-  behind the default-off kill-switch `MEMORY_CANDIDATES_ENABLED`; with it off no
+  behind the kill-switch `MEMORY_CANDIDATES_ENABLED` (on by default since Plan 0097); with it off no
   conversation writes durable memory. A stored taste is read back by the profile card
-  (Plan 0074) and the recall search (Plan 0078), and correcting or forgetting one is CM-6
+  (Plan 0074) and the recall search (Plan 0078), and correcting or forgetting one came with CM-6, Plan 0086
   ([ADR 0021](../adr/0021-memory-candidates-and-the-canonical-writer.md)).
   Since Plan 0065 (CM-3b tranche A, [ADR 0022](../adr/0022-household-rules-and-third-party-memory.md))
   the store itself is one channel-neutral writer, `memory/canonical_writer.py`

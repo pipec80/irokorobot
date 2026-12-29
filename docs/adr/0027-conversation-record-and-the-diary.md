@@ -290,3 +290,12 @@ decision 5, [ADR 0039](0039-c2-the-cheapest-forms-of-correct-archive-and-delete.
 the purge deletes an expired or over-cap record's turns and keeps the record row while its episode
 is written; withdrawing the consent still deletes both. Deleting a record or withdrawing the
 consent goes through the deletion register, so a restore never brings them back.
+
+## Note added by Plan 0097 (2026-12-28)
+
+`CONVERSATION_RECORD_ENABLED` and `CONVERSATION_EPISODES_ENABLED` are now on by default in the
+code, with the other memory switches ([Plan 0097](../plans/open/0097-the-final-delivery.md) Task
+16). The «off in code» statement above describes how it was delivered. An `.env` that keeps them
+`false` stays off; an `.env` without the lines turns them on at the next start. The switch records
+nothing by itself: without the owner's `conversation_storage` consent no record, summary or recall
+unit is written.

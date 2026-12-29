@@ -15,7 +15,7 @@
           "consolidation",
           "memory"
         ],
-        "note": "Off by default: needs the same person's face and voice on that clip. One canonical writer stores it, setting class, asserter and channel."
+        "note": "On by default: needs the same person's face and voice on that clip. One canonical writer stores it, setting class, asserter and channel."
       },
       {
         "id": "commissioning",
@@ -37,7 +37,7 @@
           "ollama",
           "controller"
         ],
-        "note": "Off by default: a verified plan for one day is named by the local model and asked once by a later day's first greeting."
+        "note": "On by default: a verified plan for one day is named by the local model and asked once by a later day's first greeting."
       },
       {
         "id": "documents",
@@ -48,7 +48,7 @@
           "admin",
           "ollama"
         ],
-        "note": "Off by default: loaded by iroko-admin docs, the alta or the inbox; a cue, or a plain question by its own switch, is quoted, no model."
+        "note": "On by default: loaded by iroko-admin docs, the alta or the inbox; a cue, or a plain question by its own switch, is quoted, no model."
       }
     ]
   },
@@ -95,7 +95,7 @@
         160,
         64
       ],
-      "tag": "off by default"
+      "tag": "on by default"
     },
     {
       "id": "memory",
@@ -124,7 +124,7 @@
         160,
         64
       ],
-      "tag": "off by default"
+      "tag": "on by default"
     },
     {
       "id": "record",
@@ -139,7 +139,7 @@
         190,
         64
       ],
-      "tag": "consent + switch, off by default"
+      "tag": "consent + switch, on by default"
     },
     {
       "id": "admin",
@@ -261,7 +261,7 @@
       "items": [
         "One canonical writer for every channel; a secret is kept by reference, never its value; the alta loads it and iroko-admin amends it, audited",
         "Profile card: the name always, the tastes only on taste talk, the form through the language rule (Plans 0074, 0081)",
-        "Recall, relatives, sensitive reads and the alta's contacts answer by template or found text only; recall knows when a told event happened, and a greeting asks about a plan once (Plans 0077 to 0084)",
+        "Recall, relatives, sensitive reads and the alta's contacts answer by template or found text only; a claim to ratify is answered from memory; a greeting asks about a plan once (Plans 0077 to 0097)",
         "Correct a taste or set a person aside by voice (the face and «sí, autorizo»); delete for good only with the PIN, through a deletion register a restore re-applies; the diary outlives the raw record (Plan 0086)",
         "Sealed backup (restic, off by default) and restore: the copy holds no face or voice; the deletion register is applied again, ids never repeat"
       ]
@@ -270,7 +270,8 @@
       "dot": "rose",
       "title": "Known gaps",
       "items": [
-        "No spoken third-party capture, no answering in company; name variants of speech-to-text and recall precision for a named person are open (Plan 0086)"
+        "No spoken third-party capture, no answering in company; name variants of speech-to-text and recall precision for a named person are open (Plan 0086)",
+        "Personal acceptance is not passed yet: the gating runs are pending (Plan 0097)"
       ]
     }
   ]

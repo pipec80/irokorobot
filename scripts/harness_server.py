@@ -1,8 +1,10 @@
 """The harness child: the product's own server with only the senses replaced (Plan 0097 D-8).
 
 Started by ``scripts/harness_process.py``, never by hand against real data. ``prepare`` sets up
-invented people with the real alta functions, ``serve`` is ``server.main.main`` (the start of
-``just run-server``) and ``admin`` is ``iroko-admin``. Everything the server writes goes to the
+invented people with the real alta functions and closes a commissioning (the alta's record, so
+the owner is asked as in a delivered robot), ``serve`` is ``server.main.main`` (the start of
+``just run-server``), ``admin`` is ``iroko-admin`` and ``enrol`` enrols the people's faces and
+voices again, which a restored backup does not hold. Everything the server writes goes to the
 harness folder. Before ``server`` is imported, a folder or database that could be the
 household's is refused (exit 2), and so is ``prepare`` over a database that already exists.
 
@@ -45,14 +47,17 @@ from scripts.harness_protocol import (
     COMPRESSED_CADENCES,
     CTRL_C_FILE,
     DATABASE_NAME,
+    MODEL_SETTINGS,
     REPO_ROOT,
     SAMPLE_RATE,
     SENSES_FILE,
     SPOKEN_FILE,
     SWITCHES_ON,
     UNUSED_ANSWERS_EXIT,
+    BackupPaths,
     HarnessPerson,
     Senses,
+    backup_refusal,
     folder_refusal,
 )
 
@@ -64,7 +69,7 @@ _SILENCE_SAMPLES: Final = SAMPLE_RATE // 10
 
 def _arguments(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="The process harness's child (Plan 0097).")
-    parser.add_argument("mode", choices=("prepare", "serve", "admin"))
+    parser.add_argument("mode", choices=("prepare", "serve", "admin", "enrol"))
     parser.add_argument("--folder", type=Path, required=True)
     # Required: a default would point at the real server's Ollama or port.
     parser.add_argument("--ollama-url", required=True)
@@ -72,7 +77,19 @@ def _arguments(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--database", default=DATABASE_NAME, help="resolved against the folder")
     parser.add_argument("--now", type=datetime.fromisoformat)
     parser.add_argument("--product-cadences", action="store_true")
-    return parser.parse_args(argv)
+    parser.add_argument("--model", action="append", default=[], help="SETTING=name")
+    parser.add_argument("--restic")
+    parser.add_argument("--backup-repository", type=Path)
+    parser.add_argument("--backup-password-file", type=Path)
+    args = parser.parse_args(argv)
+    args.model = dict(entry.split("=", 1) for entry in args.model)
+    if unknown := set(args.model) - set(MODEL_SETTINGS):
+        parser.error(f"--model is only for {', '.join(MODEL_SETTINGS)}: {sorted(unknown)}")
+    given = (args.restic, args.backup_repository, args.backup_password_file)
+    if any(given) and not all(given):
+        parser.error("a backup needs --restic, --backup-repository and --backup-password-file")
+    args.backup = BackupPaths(*given) if all(given) else None
+    return args
 
 
 def _configure(args: argparse.Namespace, folder: Path) -> None:
@@ -89,6 +106,15 @@ def _configure(args: argparse.Namespace, folder: Path) -> None:
         }
     )
     os.environ.update(dict.fromkeys(SWITCHES_ON, "true"))
+    os.environ.update(args.model)
+    if args.backup is not None:  # the keys are BACKUP_SETTINGS
+        os.environ.update(
+            {
+                "RESTIC_EXECUTABLE": args.backup.restic,
+                "BACKUP_REPOSITORY": str(args.backup.repository),
+                "BACKUP_PASSWORD_FILE": str(args.backup.password_file),
+            }
+        )
     if not args.product_cadences:
         os.environ.update({c.setting: str(c.used) for c in COMPRESSED_CADENCES})
     # `Settings` reads `.env` from the working directory: the harness folder holds none.
@@ -99,6 +125,8 @@ def _refusal(args: argparse.Namespace, folder: Path) -> str | None:
     """Why this run may not go on; asked before anything of ``server`` is imported."""
     database = folder / args.database
     if reason := folder_refusal(folder, database):
+        return reason
+    if args.backup is not None and (reason := backup_refusal(folder, args.backup)):
         return reason
     if args.mode == "prepare" and database.exists():
         return "prepare makes a new database, and there is one already"
@@ -200,6 +228,14 @@ async def _prepare(people: list[HarnessPerson], pin: str) -> None:
     from pydantic import SecretStr
     from server.cognition.clock import utc_now
     from server.cognition.identity import HouseholdRole
+    from server.memory.commissioning import (
+        CommissioningInput,
+        ConfirmationMode,
+        DiskEncryption,
+        InterviewerRole,
+        close_commissioning,
+        open_commissioning,
+    )
     from server.memory.conversation_consent import (
         CONVERSATION_NOTICE_VERSION,
         grant_conversation_consent,
@@ -207,6 +243,7 @@ async def _prepare(people: list[HarnessPerson], pin: str) -> None:
     from server.memory.declarative import upsert_entity
     from server.memory.household_authorization import assign_household_role
     from server.personal_setup import PersonalSetupInput, apply_personal_setup
+    from server.timestamps import instant_text
 
     from server import db
 
@@ -228,6 +265,16 @@ async def _prepare(people: list[HarnessPerson], pin: str) -> None:
                 person_entity_id=guest_id, role=HouseholdRole.GUEST, grantor_entity_id=owner_id
             )
             await _enrol(guest, guest_id)
+        alta = await open_commissioning(
+            CommissioningInput(
+                interviewer_label="Canary Builder",
+                interviewer_role=InterviewerRole.BUILDER,
+                confirmation_mode=ConfirmationMode.BUILDER_IS_OWNER,
+                disk_encryption=DiskEncryption.UNKNOWN,
+            ),
+            started_at=instant_text(utc_now()),
+        )
+        await close_commissioning(alta.id, instant_text(utc_now()))
     finally:
         await db.close_db()
 
@@ -247,6 +294,20 @@ async def _enrol(person: HarnessPerson, entity_id: int) -> None:
     voice = _vector(person.actor_id, VOICEPRINT_DIM)
     for _ in range(settings.speaker_min_reference_count):
         await enroll_voiceprint(entity_id, voice, person.name, model_id())
+
+
+async def _enrol_again(people: list[HarnessPerson]) -> None:
+    """Enrol the faces and voices of people a restored database already holds."""
+    from server.memory.declarative import upsert_entity
+
+    from server import db
+
+    await db.open_db()
+    try:
+        for person in people:
+            await _enrol(person, await upsert_entity(name=person.name, type="person"))
+    finally:
+        await db.close_db()
 
 
 def _admin(argv: list[str], answers: list[str]) -> int:
@@ -308,6 +369,9 @@ def main(argv: list[str]) -> int:
             payload = json.load(sys.stdin)
             people = [HarnessPerson(**person) for person in payload["people"]]
             asyncio.run(_prepare(people, payload["pin"]))
+        case "enrol":
+            people = [HarnessPerson(**person) for person in json.load(sys.stdin)["people"]]
+            asyncio.run(_enrol_again(people))
         case "serve":
             _replace_senses(folder)
             if sys.platform == "win32":

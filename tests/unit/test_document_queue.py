@@ -170,7 +170,7 @@ def test_the_worker_counts_the_sections_of_the_same_text_the_owner_reviews() -> 
 def test_the_queue_settings_start_where_the_plan_says() -> None:
     fields = Settings.model_fields
 
-    assert fields["document_queue_enabled"].default is False
+    assert fields["document_queue_enabled"].default is True
     assert fields["document_queue_poll_s"].default == 10.0
     assert fields["document_queue_window"].default == "01:00-06:00"
     assert fields["document_queue_batch_pages"].default == 10
@@ -185,7 +185,7 @@ def test_the_env_example_names_every_queue_setting_with_its_starting_value() -> 
     text = _ENV_EXAMPLE.read_text(encoding="utf-8")
 
     for line in (
-        "DOCUMENT_QUEUE_ENABLED=false",
+        "DOCUMENT_QUEUE_ENABLED=true",
         "DOCUMENT_QUEUE_POLL_S=10.0",
         "DOCUMENT_QUEUE_WINDOW=01:00-06:00",
         "DOCUMENT_QUEUE_BATCH_PAGES=10",

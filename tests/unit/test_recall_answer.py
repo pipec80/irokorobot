@@ -225,6 +225,40 @@ async def test_an_answer_that_speaks_as_the_owner_gets_the_template(
     assert await _word(chat) == "Ayer me contaste esto: Fuimos al cerro con Zeta y llevamos mate."
 
 
+@pytest.mark.parametrize(
+    "said",
+    [
+        "Tú me dijiste que me gusta el cerro.",
+        "Me contaste que me encanta subir con Zeta.",
+        "Ayer me contaste que me fui al cerro con Zeta.",
+    ],
+)
+async def test_an_answer_with_the_owners_me_gets_the_template(chat: AsyncMock, said: str) -> None:
+    """«me gusta» copied from the memory is the owner's «me», not Iroko's (Plan 0097)."""
+    chat.return_value = said
+
+    assert await _word(chat) == "Ayer me contaste esto: Fuimos al cerro con Zeta y llevamos mate."
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "Me contaste que fuiste al cerro con Zeta.",
+        "Ayer me dijiste que te gusta el cerro.",
+        "Me comentaste que subiste el cerro.",
+        "Me lo contaste ayer: fuiste al cerro con Zeta.",
+        "Me habías contado que fuiste al cerro.",
+        "Me has contado que subes el cerro.",
+        "Me contabas que fuiste al cerro con Zeta.",
+        "Me acuerdo de que fuiste al cerro con Zeta.",
+    ],
+)
+async def test_irokos_own_me_is_kept(chat: AsyncMock, said: str) -> None:
+    chat.return_value = said
+
+    assert await _word(chat, _HITS[:1]) == said
+
+
 async def test_a_today_that_no_memory_is_from_gets_the_template(chat: AsyncMock) -> None:
     """The bodies say «hoy» on the day they were said; the answer must use the label instead."""
     chat.return_value = "Me contaste que hoy fuiste al cerro con Zeta."
@@ -367,3 +401,148 @@ async def test_the_fallback_template_quotes_the_story_like_the_when_answer(
     answer = await _word(chat, hits)
 
     assert answer == f"Ayer me contaste esto: {_FIRST_TWO}"
+
+
+_TRIP_QUESTION = "¿Qué te conté del viaje a Puerto Lindo?"
+_TRIP_HITS = (
+    _hit(10, "En el viaje a Puerto Lindo comimos ceviche.", datetime(2026, 11, 3, tzinfo=UTC)),
+    _hit(11, "En el viaje a Puerto Lindo subimos al faro.", datetime(2026, 11, 2, 15, tzinfo=UTC)),
+)
+_ONE_OF_TWO = "Me contaste que en el viaje a Puerto Lindo subiste al faro."
+
+
+async def _trip(chat: AsyncMock, answer: str, hits: tuple[RecallHit, ...] = _TRIP_HITS) -> str:
+    chat.return_value = answer
+    return await word_recall(httpx.AsyncClient(), _TRIP_QUESTION, hits, today=_TODAY, tz=_TZ)
+
+
+async def test_a_memory_the_model_left_out_is_quoted_after_its_answer(chat: AsyncMock) -> None:
+    """Plan 0097: two things told of one trip, and the 3B model answered with one."""
+    assert await _trip(chat, _ONE_OF_TWO) == (
+        f"{_ONE_OF_TWO} Anteayer también me contaste esto: "
+        "En el viaje a Puerto Lindo comimos ceviche."
+    )
+
+
+async def test_the_added_quote_says_the_day_it_was_told(chat: AsyncMock) -> None:
+    """An old «hoy» quoted bare sounds like today (Plan 0097 review)."""
+    hits = (
+        _hit(
+            15,
+            "Hoy en el viaje a Puerto Lindo comimos ceviche.",
+            datetime(2026, 10, 30, 15, tzinfo=UTC),
+        ),
+        _TRIP_HITS[1],
+    )
+
+    answer = await _trip(chat, _ONE_OF_TWO, hits)
+
+    assert answer == (
+        f"{_ONE_OF_TWO} El viernes también me contaste esto: "
+        "Hoy en el viaje a Puerto Lindo comimos ceviche."
+    )
+
+
+async def test_an_unfinished_answer_is_closed_before_the_added_quote(chat: AsyncMock) -> None:
+    answer = await _trip(chat, _ONE_OF_TWO.removesuffix("."))
+
+    assert answer.startswith(f"{_ONE_OF_TWO} Anteayer también me contaste esto: ")
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Me contaste que en Puerto Lindo subiste al faro y comiste ceviche.",
+        "Me contaste que subiste al faro. Y que comiste ceviche.",
+        "Me contaste dos cosas. Una fue lo del faro.",
+    ],
+)
+async def test_a_complete_or_two_sentence_answer_is_left_as_it_is(
+    chat: AsyncMock, answer: str
+) -> None:
+    assert await _trip(chat, answer) == answer
+
+
+async def test_an_answer_that_leaves_one_out_keeps_to_two_sentences(chat: AsyncMock) -> None:
+    """ADR 0028 decision 8: the second sentence gives way to the memory left out."""
+    answer = await _trip(chat, f"{_ONE_OF_TWO} Fue un lindo paseo.")
+
+    assert answer == (
+        f"{_ONE_OF_TWO} Anteayer también me contaste esto: "
+        "En el viaje a Puerto Lindo comimos ceviche."
+    )
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        _hit(19, "En el viaje a Puerto Lindo comimos ceviche.", datetime(2026, 11, 3, tzinfo=UTC)),
+        _hit(20, "La persona contó que comieron ceviche.", datetime(2026, 11, 3), "episode"),
+    ],
+)
+async def test_a_memory_only_the_second_sentence_carries_is_not_dropped(
+    chat: AsyncMock, second: RecallHit
+) -> None:
+    """With three memories, the third one took the place of the ceviche (Plan 0097 review)."""
+    third = _hit(21, "En el viaje a Puerto Lindo compramos un mantel.", datetime(2026, 11, 3))
+    answer = f"{_ONE_OF_TWO} También comiste ceviche."
+
+    assert await _trip(chat, answer, (_TRIP_HITS[1], second, third)) == answer
+
+
+async def test_only_the_first_sentence_of_the_left_out_memory_is_quoted(chat: AsyncMock) -> None:
+    hits = (
+        _hit(
+            16,
+            "En el viaje a Puerto Lindo comimos ceviche. Después llovió toda la tarde.",
+            datetime(2026, 11, 3, tzinfo=UTC),
+        ),
+        _TRIP_HITS[1],
+    )
+
+    answer = await _trip(chat, _ONE_OF_TWO, hits)
+
+    assert answer.endswith("En el viaje a Puerto Lindo comimos ceviche.")
+
+
+async def test_nothing_is_added_past_the_length_of_a_spoken_answer(chat: AsyncMock) -> None:
+    """443 characters were heard with the model down (Plan 0097 review)."""
+    walked = "En el viaje a Puerto Lindo " + "caminamos por la orilla del mar " * 4 + "y cenamos."
+    slept = "En el viaje a Puerto Lindo " + "dormimos en una cabaña de madera " * 4 + "y leímos."
+    hits = (
+        _hit(17, walked, datetime(2026, 11, 3, tzinfo=UTC)),
+        _hit(18, slept, datetime(2026, 11, 2, 15, tzinfo=UTC)),
+    )
+    chat.side_effect = LLMError("down")
+
+    answer = await word_recall(httpx.AsyncClient(), _TRIP_QUESTION, hits, today=_TODAY, tz=_TZ)
+
+    assert answer == f"Anteayer me contaste esto: {walked}"
+
+
+async def test_a_reworded_verb_still_carries_its_memory(chat: AsyncMock) -> None:
+    hits = (
+        _hit(12, "En Puerto Lindo nadamos.", datetime(2026, 11, 3, tzinfo=UTC)),
+        _TRIP_HITS[1],
+    )
+    answer = "Me contaste que en Puerto Lindo nadaste y subiste al faro."
+
+    assert await _trip(chat, answer, hits) == answer
+
+
+async def test_a_diary_summary_or_another_subject_is_never_added(chat: AsyncMock) -> None:
+    hits = (
+        _TRIP_HITS[1],
+        _hit(13, "La persona contó que comieron ceviche.", datetime(2026, 11, 3), "episode"),
+        _hit(14, "Ayer pinté la reja.", datetime(2026, 11, 3, tzinfo=UTC)),
+    )
+
+    assert await _trip(chat, _ONE_OF_TWO, hits) == _ONE_OF_TWO
+
+
+async def test_one_memory_in_other_words_is_not_quoted_again(chat: AsyncMock) -> None:
+    """With nothing of the subject carried, the answer is a rewording, not an omission."""
+    answer = "Me contaste que probaron pescado crudo."
+
+    assert await _trip(chat, answer, _TRIP_HITS[:1]) == answer
+    assert await _trip(chat, answer) == answer

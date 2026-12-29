@@ -80,7 +80,7 @@ Selected settings that shape runtime behavior — the full list lives in
 | `MEMORY_ENABLED` | see `.env.example` | Gates whether the SQLite-backed memory subsystem opens at all |
 | `WHISPER_MODEL` / `PIPER_VOICE` / `OLLAMA_MODEL` | see `.env.example` | STT/TTS/LLM model selection |
 | `MAX_AUDIO_UPLOAD_BYTES` / `MAX_IMAGE_UPLOAD_BYTES` | `10 MB` / `5 MB` | Per-file upload ceilings, checked after the raw ASGI body limit (Plan 0034) |
-| `UVICORN_LIMIT_CONCURRENCY` | `100` | See "Capacity policy" below — uncalibrated, not a capacity guarantee |
+| `UVICORN_LIMIT_CONCURRENCY` | `8` | See "Capacity policy" below — measured on the laptop, not a capacity guarantee |
 | `UVICORN_MAX_REQUESTS` | unset | See "Capacity policy" below — requires a supervisor that does not exist yet |
 
 ## API documentation
@@ -158,10 +158,12 @@ them across processes instead of sharing them.
 
 Two runtime knobs bound load, and **neither one creates capacity**:
 
-- `UVICORN_LIMIT_CONCURRENCY` (default `100`, uncalibrated) — once this many
-  connections are open at once, Uvicorn returns `503 Service Unavailable` to
-  any new one. It does not queue them, and it does not make the process
-  handle more work; it only decides where the line is drawn.
+- `UVICORN_LIMIT_CONCURRENCY` (default `8`, measured on the laptop) — Uvicorn
+  returns `503 Service Unavailable` once the open connections reach this number,
+  and it counts the current one, so `8` serves seven. Idle keep-alive connections
+  count, and `/health` and `/ready` get the `503` too. It does not queue them, and
+  it does not make the process handle more work; it only decides where the line
+  is drawn.
 - `UVICORN_MAX_REQUESTS` (default unset) — if set, Uvicorn exits the worker
   process after handling that many requests. **This requires a supervisor
   that restarts the process** (systemd, a container orchestrator, a process
@@ -172,25 +174,17 @@ Two runtime knobs bound load, and **neither one creates capacity**:
 
 ### Measuring real capacity
 
-`100` is the value this project already ran with before Plan 0038 — carried
-forward, not newly chosen. No specific number in this document is a measured
-production target; measure on the actual target hardware before trusting one.
+`8` was measured on the laptop (Plan 0097,
+`docs/evals/0097-scale-and-budget.md`): the model answered every turn with two
+at a time, not with four; the rule is twice that number, never under `8`.
+It is a limit for this hardware, not a promise that eight turns get an answer.
 
-To measure, run a real load tool (e.g. `hey`, `wrk`, or `locust`) against a
-running `just run-server` instance, and record — for **your real target
-hardware**, not this laptop — latency and error rate at each of:
-
-| Concurrency | p50 latency | p99 latency | Error rate | Notes |
-|---:|---|---|---|---|
-| 2 | | | | |
-| 4 | | | | |
-| 8 | | | | |
-| 100 (current default) | | | | |
+On another server, measure again before changing it: start the server with an
+empty scratch `BRAIN_DB_PATH` and run
+`just server-budget --pid <server> --scratch-db <that file>`.
 
 A turn touches Whisper, Ollama, and Piper in sequence — CPU- and
-memory-bound, not I/O-bound — so the useful concurrency ceiling on a home
-server is likely far below `100`. Lower `UVICORN_LIMIT_CONCURRENCY` only
-after a real measurement says so; raising it without measurement risks
+memory-bound, not I/O-bound. Raising the limit without a measurement risks
 paging the machine into swap under real load instead of returning a fast
 `503`.
 

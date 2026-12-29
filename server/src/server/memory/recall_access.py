@@ -27,9 +27,10 @@ from server.cognition.models import AuthorizationAction, AuthorizationStatus
 from server.cognition.response_plan import NO_MEMORY, RecallReply
 from server.memory.household_authorization import record_authorization_decision
 from server.memory.profile_card_access import may_read_own_memory
-from server.memory.recall_answer import word_recall, word_when
+from server.memory.recall_answer import word_claim, word_recall, word_when
 from server.memory.recall_search import RecallHit, RecallSearch, household_zone, search_recall
 from server.memory.recall_store import occurred_time_on
+from server.memory.recall_truth import with_changes
 from server.memory.retrieval import GATE_ID
 
 if TYPE_CHECKING:
@@ -164,7 +165,10 @@ async def _search_and_word(
 ) -> RecallReply:
     """Search, then word what was found; a failure is the fixed phrase.
 
-    A «cuándo» cue is worded by ``word_when``, a fixed table, and the model is not asked.
+    A «cuándo» cue is worded by ``word_when``, a fixed table, and a claimed agreement by
+    ``word_claim``, a quote: the model is asked for neither. A quoted taste the owner has changed
+    since is followed by the change (``with_changes``), or not spoken if that cannot be read; a
+    claim and a «cuándo» answer speak the first memory only.
     """
     tz: ZoneInfo = household_zone()
     today: date = now.astimezone(tz).date()
@@ -177,9 +181,18 @@ async def _search_and_word(
     if not found.hits:
         _logged(cue, "nothing_found", search=found)
         return RecallReply(text=None)
-    if cue.when is None:
+    if cue.claimed:
+        text = word_claim(found.hits, today=today, tz=tz)
+    elif cue.when is None:
         text = await answer(client, question, found.hits, today=today, tz=tz)
     else:
         text = word_when(found.hits, cue.when, today=today, tz=tz)  # a table: no model (D-9)
+    try:
+        spoken = found.hits[:1] if cue.claimed or cue.when is not None else found.hits
+        text = await with_changes(person_id, spoken, text)
+    except Exception as exc:  # an old taste is never said as current: fail as the search does
+        logger.warning("Recall history read failed (%s)", type(exc).__name__)
+        _logged(cue, "history_failed")
+        return RecallReply(text=NO_MEMORY)
     _logged(cue, "found", hits=found.hits, search=found)
     return RecallReply(text=text, found=True)

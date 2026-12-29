@@ -49,6 +49,11 @@ REDIRECTED_SETTINGS: Final = (
     "SERVER_HOST",
     "SERVER_PORT",
 )
+#: The model names the parent may hand to the child, so what is measured is this installation's
+#: models; the child takes every other setting from the product's defaults.
+MODEL_SETTINGS: Final = ("OLLAMA_MODEL", "CONSOLIDATION_MODEL", "EMBEDDING_MODEL")
+#: Changed only when the parent gives the child somewhere to back up (``BackupPaths``).
+BACKUP_SETTINGS: Final = ("RESTIC_EXECUTABLE", "BACKUP_REPOSITORY", "BACKUP_PASSWORD_FILE")
 #: The memory of a delivered robot (Plan 0097 Task 16), with face and voice.
 SWITCHES_ON: Final = (
     "MEMORY_ENABLED",
@@ -95,6 +100,15 @@ COMPRESSED_CADENCES: Final = (
 
 
 @dataclass(frozen=True)
+class BackupPaths:
+    """Where one harness server backs up: a restic, a repository and an invented password."""
+
+    restic: str
+    repository: Path
+    password_file: Path
+
+
+@dataclass(frozen=True)
 class Senses:
     """What the replaced senses report for the next turn."""
 
@@ -132,4 +146,22 @@ def folder_refusal(folder: Path, database: Path) -> str | None:
         return "the database is outside the harness folder"
     if (resolved / ".env").exists():
         return "the folder holds a .env, which the server would read"
+    return None
+
+
+def backup_refusal(folder: Path, backup: BackupPaths) -> str | None:
+    """Say why the harness may not back up there, if it may not.
+
+    Args:
+        folder: The harness folder, which holds the database.
+        backup: The repository and the password file.
+
+    Returns:
+        The reason, or ``None`` when both are beside the harness folder: outside the data the
+        backup takes, and inside the folder that is deleted with the scenario.
+    """
+    home, beside = folder.resolve(), folder.resolve().parent
+    for path in (backup.repository.resolve(), backup.password_file.resolve()):
+        if not path.is_relative_to(beside) or path.is_relative_to(home):
+            return "the backup is not beside the harness folder"
     return None

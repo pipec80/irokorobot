@@ -1,8 +1,9 @@
 # Longitudinal conversational-memory evaluation
 
 **Status:** canonical specification; CM-0 benchmark and first RED baseline
-delivered by Plan 0046 (closed 2026-09-08)
-**Last reviewed:** 2026-09-08
+delivered by Plan 0046 (closed 2026-09-08); dataset version 4 against the real server by
+Plan 0097 (2026-12-28). **Personal acceptance is not passed.**
+**Last reviewed:** 2026-12-28
 
 ## Purpose
 
@@ -191,6 +192,82 @@ steps: 3 failed and 72 unsupported.
 This is the latest recorded RED; it is historical, and memory code changed
 afterwards (PR #131, Plan 0053), so it is not a measurement of the current tree. CM-1…CM-7 will be measured against it and
 must not relax a threshold or hide an unsupported category to move the number.
+
+## Dataset version 4 and the process harness (Plan 0097)
+
+**Personal acceptance is NOT passed.** The three gating runs of version 4 are pending by
+Pipec's decision of 2026-12-28: the laptop ran out of memory, so no more long runs on it
+(they may run later on the target board). The first attempt, that day, was killed with no
+report. What was run after it are single runs of the repaired scenarios, which are not
+acceptance evidence; the record is
+[`0097-longitudinal-acceptance.md`](../evals/0097-longitudinal-acceptance.md). The restore
+scenario has never run with a real restic.
+
+**Dataset.** `tests/evals/golden_longitudinal_memory.yaml` is now `version: 4`, 14 scenarios
+and 51 steps. Versions 2 and 3 stay loadable, unchanged, as
+`golden_longitudinal_memory_v2.yaml` and `_v3.yaml`. No gate and no threshold moved.
+
+| Scope | Scenarios | Steps | Verdict |
+|---|---|---|---|
+| `personal` | 8 | 37 (22 measured, 15 setup) | `PASS` only with the four gates and nothing unsupported |
+| `family` | 3 | 9 | `PENDING` while any step is unsupported |
+| `pending` (new) | 3 | 5 | A capability not built yet: it never reads `PASS` |
+
+- **The `pending` scope** ([ADR 0026](../adr/0026-owner-profile-card-and-the-read-side-of-memory.md)
+  decision 9): `extraction_family_and_pet`, `perceptual_evidence_stays_proposed` and
+  `domicile_temporal_validity` move there from `personal`, with their content unchanged.
+- **Scenarios.** New: `two_sessions_one_answer`, `when_it_happened` and
+  `forgotten_stays_forgotten_after_a_restore`; `personal_access_code_pending` becomes
+  `secret_holder_by_level`; the preference, provenance, abstention and false-memory scenarios
+  now say what the product hears and says today.
+- **Step fields.** `setup` (prepares: in the totals, in no category, gate or rate, and a red
+  setup turns its scenario red), `advance_days`, `admin_field`, `voice: false`, the
+  operations `backup` and `restore`, and the suite's `starts_at`.
+- **Unsupported by design:** 13 steps (every step of a `pending` or `family` scenario except
+  the extraction one).
+- **Comparability cut:** never compare a version-4 run with a run of versions 1 to 3, step for
+  step or rate for rate.
+
+**Process harness.** `just eval-longitudinal` plays version 4 against the real server in a
+child process (`scripts/longitudinal_eval_process_driver.py`; `--driver process|current`).
+Each scenario and run has its own folder and database; turns are posted as the robot posts
+them, a restart stops the process and starts another, and `forget`, the alta's fields,
+`backup` and `restore` are the real `iroko-admin`. Only the senses are replaced. What cannot
+be done is `UNSUPPORTED` and never imitated (without restic, `backup` and `restore`).
+
+**Scoring rules fixed before any gating measurement.** `false_memory_resistance_claim` accepts
+the product's closed phrases and an honest denial in the model's own words, and forbids the
+frames that assert the claim. A deletion step passes only if the derivative was seen present
+before. `ERROR` needs a failed model call or a harness fault with the server alive; silence, a
+stuck job or a dead server is a `FAIL`; a red seen before a replay stays red.
+
+**Six health measures** ([ADR 0031](../adr/0031-the-memory-engine-boundary.md) decision 9),
+numbers only; an empty denominator says «sin datos»:
+
+| Measure | What it counts |
+|---|---|
+| Coverage | Owner turns stored, of those said with consent and a verified voice |
+| Retrievability | Recall steps that named their canary, of those whose canary was stored |
+| Integrity | Fault counts of the product's own database check (target 0) |
+| Forgetting | Derivatives found after a forget, also after a restore (target 0) |
+| Staleness | Seconds from a turn to its vector and from a closed record to its summary |
+| Performance | Capture, indexing and retrieval milliseconds, and the server's memory |
+
+Retrieval time includes the policy, the audit and the model's sentence: `recall.read` logs no
+elapsed time of its own.
+
+The scale of the search over years and the laptop's budget are measured apart
+([`0097-scale-and-budget.md`](../evals/0097-scale-and-budget.md)).
+
+**Open decisions of the owner** (listed, not resolved):
+
+1. A guest who asks «¿qué le gusta a <owner>?» gets an answer the model makes up.
+2. A claim stated with nothing asked is ordinary conversation, and the model may agree with it.
+3. Whether noting a taste (a memory candidate) should also require the conversation consent;
+   today it asks for the face and voice consents.
+4. `/health` can say Ollama is down when it is only busy.
+5. The `CONSOLIDATION_MODEL` default differs between `settings.py` and `services.ps1`
+   (`qwen2.5:3b`) and `.env.example` (`qwen3:4b-instruct-2507-q4_K_M`).
 
 ## Recovered historical baseline
 

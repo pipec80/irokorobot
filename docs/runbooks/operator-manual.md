@@ -121,7 +121,7 @@ only what `just test-pipeline` exercises as a smoke test of the three model seam
 | `diagnose_stream_protocol.py` | `just diagnose-stream` | Why a streamed reply drops to the fallback phrase (Plan 0057): runs the golden and public turns under variants that each remove or move one factor, in a seeded shuffled order, and reports failure shapes, an ablation read against a noise control, timings and whether a schema-constrained reply arrives spread over time. Counts only, never model output; `--runs`, `--seed`, `--variants`, `--structured-runs`, `--output`. The default 500 streams take on the order of an hour on a non-dedicated laptop (an estimate; the duration of the recorded run was not noted); exit `0`, `1` (a provider error, the report is still written) or `2` (Ollama not answering, nothing written) | Run it with the server stopped | Yes |
 | `stt_probes.py` | `just probe-stt noise` / `just probe-stt first-turn` | Whisper on synthetic noise (empty, prompt echo or other text, read before the echo guard) and first-utterance accuracy over fresh processes (Plan 0056); loads the real models, so run it with the server stopped | No | Yes |
 | `speaker_calibration.py` | `just speaker-calibration <action>` | Speaker-embedding calibration corpus and analysis (Plan 0047, PC-3A) — capture, embed, analyze, discard, cleanup; local only, never in the runtime | No (mic only for `capture`) | Yes for the recipe |
-| `eval_longitudinal_memory.py` | `just eval-longitudinal` | Longitudinal-memory capability probe (multi-session recall, correction, cross-person privacy, deletion, provenance) against real Ollama + a temp DB — not `pytest` | Needs `just services` | Yes |
+| `eval_longitudinal_memory.py` | `just eval-longitudinal` | Longitudinal-memory capability probe (multi-session recall, correction, cross-person privacy, deletion, provenance) against real Ollama, a real server in a child process and temp DBs — not `pytest` | Needs `just services` | Yes |
 | `mvp_session_report.py` | `uv run python scripts/mvp_session_report.py --since 2026-11-09T10:00:00` | What a sitting did, one row per turn, read from `logs/server.log` (Plan 0080): time, request, characters heard, `need`, `status`, `source`, recall `route`, `when` (`told`, `happened` or `-`), recall outcome, hits and best distance. Closed values only: the log's message text is never read, so the table holds nothing anybody said. `--log` points at another log file; `--since` (ISO time, local time without an offset) is required and an invalid one exits 1. Use it after a hardware sitting to see which turns resolved to which route without opening the log | No (reads the log) | No |
 
 Rule of thumb: audio sounds wrong → `mic_test.py`/`piper_test.py` first (they
@@ -306,12 +306,19 @@ Scope: this only measures. Building CM-4 — the conversation record, the episod
 migration 013 — is the **next** plan; [ADR 0027](../adr/0027-conversation-record-and-the-diary.md) stays
 `Proposed` until it closes.
 
-### Longitudinal-memory baseline — `just eval-longitudinal` (Plan 0046, CM-0)
+### Longitudinal-memory benchmark — `just eval-longitudinal` (Plan 0046; version 4 since Plan 0097)
 
-An offline capability probe, not a `pytest` test. It runs the synthetic suite in
-`tests/evals/golden_longitudinal_memory.yaml` against real Ollama and a
-throwaway database, and never touches the configured production database. Full
-rules: [`docs/evals/README.md`](../evals/README.md).
+An offline measure, not a `pytest` test. It runs the synthetic suite in
+`tests/evals/golden_longitudinal_memory.yaml` (dataset version 4) against real Ollama and
+throwaway databases, and never touches the configured production database. Each scenario is
+played against a real server started in a child process; only the camera, the microphone's
+recognizers and the speaker are replaced. Full rules:
+[`docs/evals/README.md`](../evals/README.md) and the
+[evaluation document](../architecture/longitudinal-conversational-memory-evaluation.md).
+
+**Personal acceptance is not passed.** The three gating runs of version 4 are pending (Plan 0097,
+2026-12-28: the laptop ran out of memory). The record of what was run is
+[`0097-longitudinal-acceptance.md`](../evals/0097-longitudinal-acceptance.md).
 
 The recorded CM-0 baseline (2026-09-08, `ac43c58`, exit `1`) is
 [`docs/evals/0046-longitudinal-memory-baseline.md`](../evals/0046-longitudinal-memory-baseline.md):
@@ -319,26 +326,32 @@ extraction is the only live seam (p/r `0.25`, `FAIL` — no CM-0 gate), every
 other operation is `unsupported`, all four frozen gates `FAIL`.
 
 ```powershell
-just services            # Ollama up, consolidation model pulled
-just eval-longitudinal   # full gating baseline = no --only, --runs 3
-# report -> docs/evals/longitudinal-memory-cm0.md  (never overwritten)
+just services            # Ollama up, the models pulled
+# a gating run = no --only, --runs 3; the report is never overwritten
+just eval-longitudinal --runs 3 --output docs/evals/0097-longitudinal-run1.md
 ```
 
 1. **Preflight.** The runner pings `GET {OLLAMA_URL}/api/version`. No answer →
    it writes no report, closes resources, exits `2`.
-2. **Isolated run.** A `TemporaryDirectory` (`iroko-cm0-…`) holds a freshly
-   migrated `brain.db`; `settings.brain_db_path` is repointed for the process
-   only and always restored; the `.db`/`-wal`/`-shm` files are removed on exit.
+2. **Isolated run.** Each scenario and run gets its own temporary folder and a freshly
+   migrated database, used by its own server process; the folder is removed on exit.
+   (`--driver current` plays versions 1 to 3 through the in-process seams.)
 3. **Report.** Markdown under `docs/evals/`. Refuses to overwrite an existing
    file — rename (add a date) instead of deleting.
 
 Exit codes: `0` full suite with every frozen gate passing; `1` valid full suite
-with at least one failed or unsupported case (**the expected CM-0 RED outcome** —
-the runtime supports only single-turn extraction, so `propose` / `restart` /
-`recall` / `correct` / `forget` / `inspect_derivatives` are honestly reported
-`unsupported`); `2` bad dataset/config, unsafe path, unavailable provider,
-incomplete run or internal harness error. A `--only` run is non-gating and can
-never be `0` on the strength of the gates.
+with at least one failed or unsupported case; `2` bad dataset/config, unsafe path,
+unavailable provider, incomplete run or internal harness error. A `--only` run is
+non-gating and can never be `0` on the strength of the gates. In version 4 the family
+and pending scenarios are not built yet, so the **full suite fails by design** and a full
+run exits `1`: read the report's **Personal** verdict. Without restic the backup and
+restore steps are `unsupported` («restic is not installed»).
+
+**Scale and budget (Plan 0097).** `just scale-bench` times the recall search over years of
+invented memory on a temporary database. `just server-budget --pid <server> --scratch-db <db>`
+measures memory, latency and `/health` under turns at once, against a test server you started
+yourself, with its database outside the repository; it starts and stops nothing. Results:
+[`0097-scale-and-budget.md`](../evals/0097-scale-and-budget.md).
 
 ## 3. Security ladder — what Iroko can do at each tier
 
@@ -553,7 +566,7 @@ passed the owner, muffled-voice, voice-recording-only, two-faces, covered-camera
 missing-voice-model cases; a phone-screen photo (3 attempts) and video (2 attempts) did not
 identify, which says nothing about a better spoof; the optional PIN case was not run.
 
-### Memory candidates and the memory dialogue (Plans 0062 and 0063, CM-3a, ADR 0021): off by default
+### Memory candidates and the memory dialogue (Plans 0062 and 0063, CM-3a, ADR 0021): on by default
 
 A successful generic **voice** turn (classic or streaming `/transcribe`) can leave a
 short-lived *memory candidate*: something the owner said about their own taste
@@ -593,8 +606,8 @@ cheap steps before the expensive ones:
    **both** face and voice (`just setup-personal status` and Tier 2 and Tier 3 above; at least
    `SPEAKER_MIN_REFERENCE_COUNT` voice references). With a face only, every matching turn ends
    as `dropped (strong_unreachable)` and nothing is stored.
-2. Set `MEMORY_CANDIDATES_ENABLED=true` in `.env` and start the server yourself. The settings
-   are read at start-up. The log must show `Candidates reconciled at start-up: 0 expired`
+2. `MEMORY_CANDIDATES_ENABLED` is on by default (Plan 0097): check that `.env` does not set it
+   to `false`, and start the server yourself. The settings are read at start-up. The log must show `Candidates reconciled at start-up: 0 expired`
    (switch on; the migration that creates the table is number 9).
 3. Say one matching sentence with the owner's face in frame. The log should show
    `Candidate proposal: stored=1 dropped=0` and `Candidate insert: inserted`. To count without
@@ -803,7 +816,7 @@ The connection runs with `PRAGMA secure_delete = ON`, so a resolved candidate's 
 overwritten, and a checkpoint that cannot finish is retried at the next store entry and
 hourly; a start-up always truncates the log.
 
-### The profile card and «¿qué sabes de mí?» (Plan 0074, CM-5a, ADR 0026): off by default
+### The profile card and «¿qué sabes de mí?» (Plan 0074, CM-5a, ADR 0026): on by default
 
 With `PROFILE_CARD_ENABLED=true` (and `MEMORY_ENABLED=true`) the robot reads back what it holds
 about the person it is talking to, in two ways, on the classic and the streaming voice routes only
@@ -841,9 +854,9 @@ line; the spoken offer's own read step writes rows under the same action and tur
 
 **Turning it on.** The card shows what the import (Step 0) or the spoken dialogue stored, so load
 the owner's `preferred_name`, `address_form` and tastes first (the alta, below, or `just admin add
-likes`). Then set `PROFILE_CARD_ENABLED=true` in `.env`, start the server yourself, and ask «¿qué
-sabes de mí?» with the owner's face in frame. A delivered robot has it on: the person who
-commissions the robot turns it on and verifies it by asking (the readiness capability
+likes`). The switch is on by default (Plan 0097): check that `.env` does not set
+`PROFILE_CARD_ENABLED=false`, start the server yourself, and ask «¿qué sabes de mí?» with the
+owner's face in frame. The person who commissions the robot verifies it by asking (the readiness capability
 `answer_profile`, below).
 
 **Known limit: `usted`.** With `address_form = usted` the card says «Trato: usted.» while the language rule of the
@@ -858,7 +871,7 @@ every reply with «Tú, …» and never use the name.
 **Rolling back.** `PROFILE_CARD_ENABLED=false` and a restart: every prompt, response and wire field
 is byte-identical to a build without the card, and the question is ordinary conversation again.
 
-### The conversation record and the diary (Plan 0076, CM-4, ADR 0027): off by default
+### The conversation record and the diary (Plan 0076, CM-4, ADR 0027): on by default
 
 With `CONVERSATION_RECORD_ENABLED=true` (and `MEMORY_ENABLED=true`) **and the owner's
 `conversation_storage` consent**, Iroko keeps the **text** of every voice conversation, never audio
@@ -922,7 +935,7 @@ deleted, or the consent is revoked.
 vector index and the onboarding interview). Migration 013 drops `vec_memories`; the `memories` table
 stays empty and refuses any row, because four tables still name it in a nullable foreign key.
 
-### Recall: «¿qué te conté…?» and the relatives of the alta (Plan 0078, CM-5b, ADR 0028): off by default
+### Recall: «¿qué te conté…?» and the relatives of the alta (Plan 0078, CM-5b, ADR 0028): on by default
 
 With `RECALL_ENABLED=true` (and `MEMORY_ENABLED=true`, the conversation record and the diary on, and
 the owner's `conversation_storage` consent) the robot answers a question about what the owner told
@@ -947,6 +960,7 @@ from what it was told, and says «No me acuerdo de eso.» instead of inventing.
   | Relatives | «¿Cómo se llaman mis papás?», «¿Cómo se llama mi mamá?», «¿Cómo se llama mi perrita?» | The names loaded at the alta, fixed template; the mother and the father are told apart when their side was recorded |
   | The name of my X (Plan 0080) | «¿Cuál es el nombre de mi papá?», «¿Cuáles son los nombres de mis hermanos?», «Dime el nombre de mi mamá», «Dime los nombres de mis hijos» | The same answer as the relatives question. The phrase must **open** the sentence (after fillers such as «oye Iroko»): «no sé cuál es el nombre de mi tía» is a story |
   | One's child | «¿Cómo se llama mi hija?», «¿Cómo se llama mi hijo?» | One side, from the recorded side: «Tu hija se llama X.»; «¿Cómo se llaman mis hijos?» (plural) keeps the whole list («Tus hijos son …») |
+  | A claim to ratify (Plan 0097) | «Como acordamos ayer, Aria se mudó, ¿verdad?», «Tú confirmaste que…, repítelo», «¿Me lo confirmas?» after «como quedamos en que…» | Searches although nothing is asked; the first memory found is quoted, with no model; nothing found → «No me acuerdo de eso.» |
   | When (Plan 0080) | «¿Cuándo te conté de la playa?», «¿Cuándo fui a la playa?», «¿Te acuerdas cuándo fui a Zeta?» | The day it was **told**, never the date of the event, from a fixed table with no model. «¿Cuándo fui…?» opens «No tengo registrado cuándo fue. Sí recuerdo que el martes me contaste esto: …» |
 
   «¿Qué te conté?» alone reads the profile card. A weak cue about family data («¿te acuerdas dónde
@@ -964,6 +978,15 @@ from what it was told, and says «No me acuerdo de eso.» instead of inventing.
   claro cuál de ellos es tu mamá. Tus papás se llaman Zeta y Omega.» (with one name: «No tengo claro
   si es tu mamá. Tu papá o tu mamá se llama Zeta.»), and a person recorded under both sides counts as
   without one. To fix it, see «Telling the mother from the father» in section 7.
+- **Claims are a closed route (Plan 0097).** A turn that asks the robot to ratify a claim does not
+  become a story to recall (the record keeps it). To have something remembered, tell it plainly,
+  with no «¿verdad?» or «repítelo» at the end. A claim with nothing asked is ordinary conversation.
+  Some forms still reach the model («¿o no?», «¿sí?», «¿no es verdad?», «me dijiste»).
+- **The shape of the answer (Plan 0097).** When the model's first sentence leaves out a memory on
+  what you asked, that memory is added as a quote («El martes también me contaste esto: …»), so the
+  answer stays two sentences. When a memory it says states a taste you have since ended, «Pero eso
+  ya cambió: ya no te gusta X.» follows it, which can be a third sentence. It is said for closed
+  taste forms only, and it can be wrong when you told what somebody else said («me dijo: me gusta X»).
 - **The answer.** With memories found, a short call to the local model words them («me contaste
   que…»), only from those memories. The robot reads the first memory as a template instead («Ayer me
   contaste esto: …», the owner's own words quoted) when the model fails or is off, says nothing,
@@ -994,7 +1017,8 @@ conversation.
   question is farther from a statement than a paraphrase is. Two real points make it provisional.
 - **How to tune it.** Every recall question logs one `recall.read` line in `logs/server*.log`:
   `route` (`strong`/`weak`), `outcome` (`found`, `nothing_found`, `not_asked`, `denied`,
-  `audit_failed`, `search_failed`), `hits`, `best_distance` (the nearest unit, **even when it did not
+  `audit_failed`, `search_failed`, `history_failed`: the history of ended tastes could not be read
+  and the answer is «No me acuerdo de eso.»), `hits`, `best_distance` (the nearest unit, **even when it did not
   pass the threshold**), `lexical_only` and `windowed`; never a text. Ask your questions, note for each
   what you expected and what happened, and compare with `best_distance`: a memory you did tell that was
   missed with a distance just above the threshold means **raise it**; an answer from an unrelated
@@ -1014,7 +1038,7 @@ midnight of `HOUSEHOLD_TIMEZONE` (`America/Santiago`).
 **Rolling back.** `RECALL_ENABLED=false` and a restart: every turn is byte-identical to a build without
 it and nothing is written to the recall tables.
 
-### Sensitive questions by voice and spoken secrets (Plan 0079, block B, ADR 0029): off by default
+### Sensitive questions by voice and spoken secrets (Plan 0079, block B, ADR 0029): on by default
 
 With `SENSITIVE_READ_ENABLED=true` (needs `MEMORY_ENABLED=true`, the voice routes with
 `FACE_AUTHENTICATION_ENABLED`, and a **closed alta**, which is the consent for these reads) the owner
@@ -1100,7 +1124,7 @@ and never by the model. The secret rule below does **not** need the switch.
 to a build without the reader. The secret rule follows `MEMORY_ENABLED` only; with it off, every turn
 is as before.
 
-### The rest of the alta by voice: contacts and profile (Plan 0082, ADR 0037): off by default
+### The rest of the alta by voice: contacts and profile (Plan 0082, ADR 0037): on by default
 
 With `ALTA_READ_ENABLED=true` (needs `MEMORY_ENABLED=true` **and** `SENSITIVE_READ_ENABLED=true`: it
 extends the sensitive read above, with the same audience, levels, camera check, closed alta and
@@ -1133,7 +1157,7 @@ record marker) the owner also hears what the alta loaded and nothing read before
 **Rolling back.** `ALTA_READ_ENABLED=false` and a restart: every route is byte-identical to a build
 without Plan 0082; the Plan 0079 questions keep working with `SENSITIVE_READ_ENABLED` alone.
 
-### When a told event happened (Plan 0083, ADR 0037): off by default
+### When a told event happened (Plan 0083, ADR 0037): on by default
 
 With `OCCURRED_TIME_ENABLED=true` (needs `MEMORY_ENABLED=true` **and** `RECALL_ENABLED=true`, with
 the record and the diary on) a story the owner tells with a time keeps when it happened, beside
@@ -1157,7 +1181,7 @@ the day it was told:
 **Rolling back.** `OCCURRED_TIME_ENABLED=false` and a restart: every route is byte-identical to a
 build without Plan 0083; the stored days stay and are not read.
 
-### Pending topics and the greeting (Plan 0084, ADR 0037): off by default
+### Pending topics and the greeting (Plan 0084, ADR 0037): on by default
 
 With `PENDING_TOPICS_ENABLED=true` (needs `MEMORY_ENABLED=true` **and**
 `CONVERSATION_RECORD_ENABLED=true`, with the diary job on so the local model names the topics)
@@ -1206,6 +1230,14 @@ a deletion for good needs the PIN in `iroko-admin`** (ADR 0032 decision 3).
   it are named and kept), `forget episode <record id>`, `forget person <entity id>` or
   `forget person --name <nombre>` (a person only talked about). A person with a role, a credential,
   a consent or a profile, even revoked, is refused: revoke those first.
+- **`forget fact` takes the ended rows too** (Plan 0097). It also removes the older rows of the same
+  value that were corrected or superseded, archived ones included (for a taste, under «likes»,
+  «dislikes» and «prefers»), and says so: «También se borra 1 dato anterior con el mismo valor (ids).».
+  For a taste it also names the diary turns that still say it, and **deletes none of them**: «El
+  diario todavía lo dice en N turnos. Siguen guardados; bórralos con `forget turn` (ids).». Limits:
+  a diary summary whose turns were already purged is not listed (recall can still quote it; remove
+  it with `forget episode <record id>`), another form of the word (a plural, a singular) is missed,
+  and a listed turn may only mention the word.
 - **The deletion register** `data/deletions.jsonl` lives beside the database and holds no value
   (number, kind, id, instant). **Back it up with the database, and never edit it.** Every start of
   the server and of `iroko-admin` replays it, so restoring an older database never brings a deleted
@@ -1246,12 +1278,12 @@ without the PIN; a dry run (`--dry-run`) stops after the counts and writes nothi
 - `just admin` no longer adds «recipe failed» after a dry run or an expected refusal; the
   command's own line says what happened.
 
-### Your documents, and «Iroko, lee esto» (Plan 0088, ADR 0034): off by default
+### Your documents, and «Iroko, lee esto» (Plan 0088, ADR 0034): on by default
 
-**Switches.** Turn the features on in the server's `.env`:
+**Switches**, in the server's `.env`:
 
-- `DOCUMENTS_ENABLED=true`, which needs `MEMORY_ENABLED=true`. With it the robot answers from
-  your documents.
+- `DOCUMENTS_ENABLED` is on by default (Plan 0097) and needs `MEMORY_ENABLED=true`. With it the
+  robot answers from your documents.
 - The reading also needs `VISION_ENABLED=true` and `FACE_AUTHENTICATION_ENABLED=true` on the
   server, and `ROBOT_FACE_AUTH_ENABLED=true` on the robot, which sends the turn's frame. Without
   both face switches no frame arrives, and the robot says it has nothing to read.
@@ -1538,6 +1570,13 @@ The first shows the date and the id of each backup, newest first. The second res
    update and then updates it. `just setup-personal`, `just commission` and the enrolment scripts
    also update the database, without that backup.
 
+**The update to Plan 0097 turns the memory on.** Your `.env` wins over the new defaults: a switch
+it sets to `false` stays off, and `UVICORN_LIMIT_CONCURRENCY=100` stays `100` until you edit it. A
+line it does not have takes the new default at the next start: those memory switches turn on, and
+with documents on the document queue too. Before step 4, read the table of section 4 and write
+`false` for what you do not want. Nothing of the conversation is recorded without the owner's
+`conversation_storage` consent.
+
 #### Stopping the server
 
 Press `Ctrl+C` **once** and wait. The answer in flight is finished and recorded, for at most 30 seconds,
@@ -1588,21 +1627,21 @@ repository on the internal disk: check that the disk is mounted before the first
 | `WORKING_MEMORY_SIZE` | `20` | Upper bound on messages kept in the short-term session (below 2 keeps nothing) |
 | `WORKING_MEMORY_MAX_CHARS` | `3000` | Characters of turn content the session may hold; whole oldest exchanges leave first |
 | `WORKING_MEMORY_IDLE_SECONDS` | `180` | Seconds without a written turn after which the session is forgotten |
-| `MEMORY_CANDIDATES_ENABLED` | `false` | Server: kill-switch of the memory-candidate path and its spoken dialogue (Plans 0062 and 0063; left `false` by default on purpose). Off, nothing is proposed, stored, offered, answered or promoted and every live candidate is voided at the next start-up. On, it needs `MEMORY_ENABLED`, `FACE_AUTHENTICATION_ENABLED` and `SPEAKER_AUTHENTICATION_ENABLED` on the server, `ROBOT_FACE_AUTH_ENABLED` on the robot, plus an enrolled owner face and voice (at least `SPEAKER_MIN_REFERENCE_COUNT` references), or every attempt ends as `strong_unreachable` |
+| `MEMORY_CANDIDATES_ENABLED` | `true` | Server: kill-switch of the memory-candidate path and its spoken dialogue (Plans 0062 and 0063; on by default since Plan 0097). Off, nothing is proposed, stored, offered, answered or promoted and every live candidate is voided at the next start-up. On, it needs `MEMORY_ENABLED`, `FACE_AUTHENTICATION_ENABLED` and `SPEAKER_AUTHENTICATION_ENABLED` on the server, `ROBOT_FACE_AUTH_ENABLED` on the robot, plus an enrolled owner face and voice (at least `SPEAKER_MIN_REFERENCE_COUNT` references), or every attempt ends as `strong_unreachable` |
 | `MEMORY_CANDIDATE_TTL_SECONDS` | `86400` | How long a candidate lives before it lapses and its value is erased |
 | `MEMORY_CANDIDATE_MAX_LIVE` | `5` | Live candidates one person may hold; at the cap a new one is dropped as `capacity`, nothing is evicted |
 | `MEMORY_CANDIDATE_VALUE_MAX_CHARS` | `80` | Longest spoken object a candidate may carry; longer is `not_a_taste` |
 | `MEMORY_CANDIDATE_MAX_OFFERS` | `2` | Times a candidate may be offered before it lapses (Plan 0063) |
 | `MEMORY_CANDIDATE_ANSWER_SECONDS` | `60` | Seconds an offered candidate waits for an answer before it returns to `proposed` and can be offered again (Plan 0063) |
 | `MEMORY_CANDIDATE_EXTRACTIONS_PER_HOUR` | `12` | Extraction model calls that may start in any rolling hour; beyond it a turn is dropped as `budget` (one at a time besides: `busy`) |
-| `PROFILE_CARD_ENABLED` | `false` | Server: kill-switch of the profile card in the prompt and of «¿qué sabes de mí?» (Plan 0074, ADR 0026; off in the code, on in a delivered robot). Needs `MEMORY_ENABLED`. Off, every prompt, response and wire field is byte-identical to a build without it; on, it reads only for a face-identified speaker at `basic` or more, on the two voice routes, with one audit row per read |
-| `CONVERSATION_RECORD_ENABLED` | `false` | Server: kill-switch of the conversation record (Plan 0076, ADR 0027; off in the code, on in a delivered robot). Needs `MEMORY_ENABLED` and the owner's `conversation_storage` consent; off, nothing is recorded and every prompt, response and wire field is byte-identical |
-| `CONVERSATION_EPISODES_ENABLED` | `false` | Server: the diary job (needs the record). The segment caps, the two retention clocks, the space cap, the job interval and the summary length are the other `CONVERSATION_*` settings, see the record above |
-| `PENDING_TOPICS_ENABLED` | `false` | Server: pending topics and the greeting (Plan 0084, ADR 0037 decisions 2 and 6); needs `MEMORY_ENABLED` and `CONVERSATION_RECORD_ENABLED`. Off: every turn as before |
-| `OCCURRED_TIME_ENABLED` | `false` | Server: when a told event happened (Plan 0083, ADR 0037 decisions 3 and 4); needs `MEMORY_ENABLED` and `RECALL_ENABLED`. Off: every recall as before |
-| `RECALL_ENABLED` | `false` | Server: kill-switch of recall and of the relatives reader (Plan 0078, ADR 0028; off in the code, on in a delivered robot). Needs `MEMORY_ENABLED` and the record; off, every turn is byte-identical and nothing is indexed |
-| `SENSITIVE_READ_ENABLED` | `false` | Server: kill-switch of the owner's sensitive questions by voice (Plan 0079, ADR 0029; off in the code). Needs `MEMORY_ENABLED`, the face on the voice routes and a closed alta; the security level also needs `SPEAKER_AUTHENTICATION_ENABLED`. Off, every read question is byte-identical. The secret rule does not follow it: it runs whenever `MEMORY_ENABLED` is on |
-| `ALTA_READ_ENABLED` | `false` | Server: kill-switch of the rest of the alta by voice (Plan 0082, ADR 0037): the contacts' phones, the key holders, «llama a mi contacto 1» (it cannot call; it says so and gives the phone) and devices, mobility, hearing, vision, coverage, dwelling, floor, lift, access and «vive solo» (security level). Needs `MEMORY_ENABLED` and `SENSITIVE_READ_ENABLED`; off, every route is byte-identical |
+| `PROFILE_CARD_ENABLED` | `true` | Server: kill-switch of the profile card in the prompt and of «¿qué sabes de mí?» (Plan 0074, ADR 0026; on by default since Plan 0097). Needs `MEMORY_ENABLED`. Off, every prompt, response and wire field is byte-identical to a build without it; on, it reads only for a face-identified speaker at `basic` or more, on the two voice routes, with one audit row per read |
+| `CONVERSATION_RECORD_ENABLED` | `true` | Server: kill-switch of the conversation record (Plan 0076, ADR 0027; on by default since Plan 0097). Needs `MEMORY_ENABLED` and the owner's `conversation_storage` consent; off, nothing is recorded and every prompt, response and wire field is byte-identical |
+| `CONVERSATION_EPISODES_ENABLED` | `true` | Server: the diary job (needs the record). The segment caps, the two retention clocks, the space cap, the job interval and the summary length are the other `CONVERSATION_*` settings, see the record above |
+| `PENDING_TOPICS_ENABLED` | `true` | Server: pending topics and the greeting (Plan 0084, ADR 0037 decisions 2 and 6); needs `MEMORY_ENABLED` and `CONVERSATION_RECORD_ENABLED`. Off: every turn as before |
+| `OCCURRED_TIME_ENABLED` | `true` | Server: when a told event happened (Plan 0083, ADR 0037 decisions 3 and 4); needs `MEMORY_ENABLED` and `RECALL_ENABLED`. Off: every recall as before |
+| `RECALL_ENABLED` | `true` | Server: kill-switch of recall and of the relatives reader (Plan 0078, ADR 0028; on by default since Plan 0097). Needs `MEMORY_ENABLED` and the record; off, every turn is byte-identical and nothing is indexed |
+| `SENSITIVE_READ_ENABLED` | `true` | Server: kill-switch of the owner's sensitive questions by voice (Plan 0079, ADR 0029; on by default since Plan 0097). Needs `MEMORY_ENABLED`, the face on the voice routes and a closed alta; the security level also needs `SPEAKER_AUTHENTICATION_ENABLED`. Off, every read question is byte-identical. The secret rule does not follow it: it runs whenever `MEMORY_ENABLED` is on |
+| `ALTA_READ_ENABLED` | `true` | Server: kill-switch of the rest of the alta by voice (Plan 0082, ADR 0037): the contacts' phones, the key holders, «llama a mi contacto 1» (it cannot call; it says so and gives the phone) and devices, mobility, hearing, vision, coverage, dwelling, floor, lift, access and «vive solo» (security level). Needs `MEMORY_ENABLED` and `SENSITIVE_READ_ENABLED`; off, every route is byte-identical |
 | `RECALL_MAX_DISTANCE` | `0.43` | Server: the cosine-distance gate of the search by meaning; see «The search and its threshold» above for what it means and how to tune it |
 | `EMBEDDING_MODEL` | `granite-embedding:278m` | Server: the model of the recall vectors (768 dimensions); changing it needs a new calibration of `RECALL_MAX_DISTANCE` |
 | `HOUSEHOLD_TIMEZONE` | `America/Santiago` | Server: where a spoken day («ayer», «el martes») is cut; an unknown zone stops the server at start-up |
@@ -1611,6 +1650,10 @@ repository on the internal disk: check that the disk is mounted before the first
 | `BACKUP_ENABLED` | `false` | Server: the daily sealed backup and the one before a database update (Plan 0097); needs `MEMORY_ENABLED`, the two paths below and restic. Off, the server never looks for restic; `just backup` and `just restore` work either way |
 | `BACKUP_REPOSITORY` / `BACKUP_PASSWORD_FILE` | unset | Full paths, outside `data/`: the folder of the backups, and the file that holds only their password |
 | `RESTIC_EXECUTABLE` | `restic` | The restic program: a name on the PATH or a full path; 0.17.1 or newer |
+| `DOCUMENTS_ENABLED` | `true` | Server: the owner's documents and «Iroko, lee esto» (Plan 0088); needs `MEMORY_ENABLED` |
+| `DOCUMENT_QUEUE_ENABLED` | `true` | Server: the loading queue of `data/documents/inbox/` (Plan 0093); needs `MEMORY_ENABLED` and `DOCUMENTS_ENABLED` |
+| `DOCUMENT_UNCUED_ENABLED` | `false` | Server: consult the documents on a plain question, with no cue (Plan 0096) |
+| `UVICORN_LIMIT_CONCURRENCY` | `8` | Server: Uvicorn answers `503` once the open connections reach this number, counting the current one, so `8` serves seven; idle keep-alive connections count, and `/health` and `/ready` get the `503` too. Measured on the laptop ([record](../evals/0097-scale-and-budget.md)) |
 | `UVICORN_WORKERS` | `1` | Must stay `1` — owner/face grants are process-local; the server refuses to start otherwise |
 
 **No startup guard between streaming and vision** (Plan 0089): the robot starts in streaming
@@ -1777,8 +1820,8 @@ tables (the mother and a sibling, say) is refused as `duplicate_name`; a contact
 | Dry run of the file, then apply it after the owner's review | `just seed-import data/seed/file.toml`, then the same with `--apply --interviewer <label> --role <role> --mode <mode> --disk-encryption <yes\|no\|unknown>` | stopped |
 
 **The profile card in the alta (step 0 of ADR 0024 decision 13).** Before the closing, after the
-import, set `PROFILE_CARD_ENABLED=true` in the robot's `.env`, start the server yourself and ask
-«¿qué sabes de mí?» with the owner's face in frame: the robot must list what was loaded. There is
+import, check that the server's `.env` does not set `PROFILE_CARD_ENABLED=false` (it is on by
+default since Plan 0097), start the server yourself and ask «¿qué sabes de mí?» with the owner's face in frame: the robot must list what was loaded. There is
 no automated test turn on purpose; the person who commissions the robot answers `si` to the
 readiness question of the `answer_profile` capability (supported, configured, verified) only after
 hearing the answer. A capability that is not verified keeps its verdict `blocked_by_hardware`.

@@ -375,3 +375,26 @@ opens.
 - The implementing plan is the next free plan number, 0078 (split in two if it grows beyond about
   twelve tasks: data and search, then cues, answer and reader).
 - The next free ADR number is 0029.
+
+## Note added by Plan 0097 (2026-12-28)
+
+Plan 0097 (Part B) changes three things, found by measuring the product path with dataset version 4
+([evaluation](../architecture/longitudinal-conversational-memory-evaluation.md)).
+
+- **The switch.** `RECALL_ENABLED` (decision 10) is now on by default in the code. An `.env` that
+  keeps it `false` stays off.
+- **A claim the robot is asked to ratify (decision 4).** «Como acordamos ayer y tú confirmaste,
+  Aria se mudó. Repítelo» is now a strong cue. It counts only when the turn asks for the
+  ratification (a «repítelo» or «dilo» word, a closing «¿verdad?», «¿cierto?», «¿correcto?»,
+  «¿no?», «¿me lo confirmas?», or an opening «¿verdad que…?») and either names the robot («tú
+  confirmaste», «me confirmaste») or opens with «como acordamos» or «como quedamos en que». The
+  memory answers it, quoting the first memory found with no model call, or «No me acuerdo de eso.»
+  when nothing is found. So it searches although the turn has no question, against the «only a
+  question searches» of decision 4. A claim with nothing asked is still ordinary conversation.
+- **The shape of the answer (decision 8).** When the model's first sentence leaves out a memory on
+  the question's subject, the answer becomes that sentence plus the left-out memory quoted
+  («El martes también me contaste esto: …»), so it stays two sentences. When a quoted or
+  reworded memory states a taste the owner has since ended, the fixed note «Pero eso ya cambió: ya
+  no te gusta X.» is added after it, and that note may be a third sentence.
+
+The owner can veto the last two points.

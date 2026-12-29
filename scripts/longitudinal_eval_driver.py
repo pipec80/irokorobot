@@ -8,12 +8,12 @@ only audited public seams:
   client. The assistant turn is a fixed neutral acknowledgement -- context only,
   never a fact source.
 * every other longitudinal operation (``PROPOSE`` / ``CONFIRM`` / ``RESTART`` /
-  ``RECALL`` / ``CORRECT`` / ``FORGET`` / ``INSPECT_DERIVATIVES``) has no safe
-  public seam yet, so it is recorded ``UNSUPPORTED`` with the exact missing
-  capability. The canonical writer exists (Plan 0065) but nothing public drives
-  it from the harness. An operation is never imitated with an injected context,
-  a direct repository write relabelled as a candidate or a confirmation, or a
-  database reconnect relabelled as a restart.
+  ``RECALL`` / ``CORRECT`` / ``FORGET`` / ``INSPECT_DERIVATIVES`` / ``BACKUP`` /
+  ``RESTORE``) has no seam in this in-process driver, so it is recorded
+  ``UNSUPPORTED`` with the exact missing capability. The canonical writer exists
+  (Plan 0065) but nothing public drives it from here. An operation is never
+  imitated with an injected context, a direct repository write relabelled as a
+  candidate or a confirmation, or a database reconnect relabelled as a restart.
 
 Provider/network failure during ``EXTRACT`` is a harness error (``status=ERROR``,
 no household content in ``reason``); the runner turns that into exit ``2``.
@@ -68,6 +68,12 @@ _UNSUPPORTED_REASON: dict[LongitudinalOperation, str] = {
     ),
     LongitudinalOperation.INSPECT_DERIVATIVES: (
         "no derivative-inspection seam: derivative layers are not exposed through a public read"
+    ),
+    # Both exist in `iroko-admin`, which needs a server's own database folder; this driver
+    # runs no server and never backs up or restores the configured one.
+    LongitudinalOperation.BACKUP: "no backup seam: this in-process driver runs no server to back up",
+    LongitudinalOperation.RESTORE: (
+        "no restore seam: this in-process driver runs no server whose data could be restored"
     ),
 }
 

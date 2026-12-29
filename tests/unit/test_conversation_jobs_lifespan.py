@@ -71,24 +71,32 @@ async def test_the_lifespan_warms_the_embedding_model_only_with_recall_on(
 
 
 @pytest.mark.parametrize(
-    "memory_on, queue_on, started",
-    [(True, True, True), (True, False, False), (False, True, False), (False, False, False)],
+    "memory_on, documents_on, queue_on, started",
+    [
+        (True, True, True, True),
+        (True, True, False, False),
+        (True, False, True, False),
+        (False, True, True, False),
+        (False, False, False, False),
+    ],
 )
-async def test_the_lifespan_starts_the_document_queue_only_with_memory_and_its_switch_on(
+async def test_the_lifespan_starts_the_document_queue_only_with_memory_documents_and_its_switch(
     stubbed: Mock,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     memory_on: bool,
+    documents_on: bool,
     queue_on: bool,
     started: bool,
 ) -> None:
-    """Plan 0093 Task 5: off by default, never without the memory it writes to."""
+    """Plan 0093 Task 5: never without the memory it writes to, nor for documents that are off."""
     start, stop = Mock(), AsyncMock()
     monkeypatch.setattr(main.document_queue, "start_queue", start)
     monkeypatch.setattr(main.document_queue, "stop_queue", stop)
     app = create_app(
         Settings(
             memory_enabled=memory_on,
+            documents_enabled=documents_on,
             document_queue_enabled=queue_on,
             brain_db_path=tmp_path / "lifespan.db",
         )
@@ -115,6 +123,7 @@ async def test_the_lifespan_starts_the_document_queue_after_the_register_replay(
     app = create_app(
         Settings(
             memory_enabled=True,
+            documents_enabled=True,
             document_queue_enabled=True,
             brain_db_path=tmp_path / "lifespan.db",
         )
@@ -140,6 +149,7 @@ async def test_the_lifespan_hands_the_queue_the_server_s_own_whisper_and_its_htt
     app = create_app(
         Settings(
             memory_enabled=True,
+            documents_enabled=True,
             document_queue_enabled=True,
             brain_db_path=tmp_path / "lifespan.db",
         )

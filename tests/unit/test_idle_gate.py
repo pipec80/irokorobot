@@ -31,7 +31,9 @@ _LIFESPAN_SETTINGS = Settings(
     memory_enabled=False,
     face_authentication_enabled=False,
     speaker_authentication_enabled=False,
+    conversation_record_enabled=False,
     recall_enabled=False,
+    document_queue_enabled=False,
 )
 _T0 = datetime(2026, 12, 8, 10, 0, tzinfo=UTC)
 

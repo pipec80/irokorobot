@@ -12,7 +12,10 @@ import hashlib
 import json
 import math
 import random
-from typing import Any, Final, Self
+from typing import TYPE_CHECKING, Any, Final, Self
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _EMBEDDING_DIM: Final = 768
 _FIRST_REQUEST_TIMEOUT_S: Final = 30.0
@@ -31,18 +34,32 @@ class FakeOllama:
 
     Attributes:
         requests: ``(path, decoded body)`` of every request, in arrival order.
+        failing: While ``True`` every chat answers HTTP 500, as a model that cannot run.
     """
 
-    def __init__(self, reply: str, delay_s: float = 0.0) -> None:
+    def __init__(
+        self,
+        reply: str,
+        delay_s: float = 0.0,
+        *,
+        # Any: decoded JSON bodies.
+        answer: Callable[[dict[str, Any]], str | None] | None = None,
+        embed: Callable[[str], list[float]] | None = None,
+    ) -> None:
         """Keep the reply.
 
         Args:
             reply: What the model "says": in the JSON the classic turn and the diary ask for,
                 or as plain text.
             delay_s: How long each chat takes; embeddings and tags answer at once.
+            answer: The words for one chat request, or ``None`` for the usual reply.
+            embed: The vector of one text, for a test that needs some texts to be near.
         """
         self._reply = reply
         self._delay_s = delay_s
+        self._answer_for = answer
+        self._embed = embed or _embedding
+        self.failing = False
         self._chat_seen = asyncio.Event()
         self._handlers: set[asyncio.Task[None]] = set()
         self._server: asyncio.Server | None = None
@@ -93,10 +110,12 @@ class FakeOllama:
         if path == "/api/chat":
             self._chat_seen.set()
             await asyncio.sleep(self._delay_s)
-        lines = self._lines(path, body)
+        status = "500 Internal Server Error" if self.failing and path == "/api/chat" else "200 OK"
+        lines = self._lines(path, body) if status == "200 OK" else [{"error": "no model"}]
         payload = "".join(f"{json.dumps(line)}\n" for line in lines).encode()
         writer.write(
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+            f"HTTP/1.1 {status}\r\n".encode()
+            + b"Content-Type: application/json\r\nConnection: close\r\n"
             + f"Content-Length: {len(payload)}\r\n\r\n".encode()
             + payload
         )
@@ -104,16 +123,18 @@ class FakeOllama:
 
     def _lines(self, path: str, body: dict[str, Any]) -> list[dict[str, Any]]:  # Any: JSON
         match path:
-            case "/api/chat" if body.get("stream"):
-                delta = {"message": {"role": "assistant", "content": self._reply}, "done": False}
-                return [delta, {"done": True}]
             case "/api/chat":
-                content = self._content(body.get("format"))
+                given = self._answer_for(body) if self._answer_for else None
+                if body.get("stream"):
+                    words = self._reply if given is None else given
+                    delta = {"message": {"role": "assistant", "content": words}, "done": False}
+                    return [delta, {"done": True}]
+                content = self._content(body.get("format")) if given is None else given
                 return [{"message": {"role": "assistant", "content": content}, "done": True}]
             case "/api/embed":
                 text = str(body.get("input", ""))
                 return [
-                    {"embeddings": [_embedding(text)], "prompt_eval_count": len(text.split()) + 2}
+                    {"embeddings": [self._embed(text)], "prompt_eval_count": len(text.split()) + 2}
                 ]
             case _:
                 return [{"models": []}]

@@ -263,8 +263,8 @@ logged as `backend_unavailable` and a failed identity store as `error`, both deg
 unknown speaker. Evidence whose `expires_at` has passed never participates.
 
 Since Plans 0062 and 0063 (CM-3a, [ADR 0021](../adr/0021-memory-candidates-and-the-canonical-writer.md))
-three of the ADR 0019 capabilities have a spoken caller, behind the default-off
-`MEMORY_CANDIDATES_ENABLED`: `propose` (a stored taste), `read` (the first one: it asks the
+three of the ADR 0019 capabilities have a spoken caller, behind `MEMORY_CANDIDATES_ENABLED`
+(on by default since Plan 0097): `propose` (a stored taste), `read` (the first one: it asks the
 policy before an offer is spoken, through `candidate_dialogue`) and `confirm` (the explicit
 answer; the same step also runs inside `memory_writer.promote`). The policy minimums stay
 `basic`, `basic` and `strong`, but every one of these callers demands the face and the voice
@@ -274,7 +274,8 @@ one, byte for byte, so nothing reveals that a candidate exists. `correct` and `f
 still not connected (CM-6).
 
 **The profile card (Plan 0074, CM-5a, [ADR 0026](../adr/0026-owner-profile-card-and-the-read-side-of-memory.md)).**
-`read` has a second caller, `profile_card_access`, behind the default-off `PROFILE_CARD_ENABLED`:
+`read` has a second caller, `profile_card_access`, behind `PROFILE_CARD_ENABLED` (on by default
+since Plan 0097):
 it is the one place that reads the owner's **own** `personal` / `normal` data for the prompt and for
 «¿qué sabes de mí?». Its minimum is `basic` (ADR 0019 §3; ADR 0026 decision 4 settles it for
 `normal` data): the face alone, no voice and no grant, on classic and streaming `/transcribe` only.

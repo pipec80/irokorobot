@@ -25,6 +25,7 @@ __all__ = [
     "gate_and_fuse",
     "gate_near_or_named",
     "match_expression",
+    "named_distances_sql",
     "rrf",
 ]
 
@@ -137,6 +138,28 @@ def capped[T](
             kept.append(item)
             per[key(item)] += 1
     return kept
+
+
+def named_distances_sql(table: str, count: int) -> str:
+    """Return the statement that reads the cosine distance of *count* named vectors of one owner.
+
+    A join and not ``rowid IN (...)``: with two or more ids ``sqlite-vec`` answers the ``IN`` by
+    reading the owner's whole partition, which grows with the years; the join reads each named row
+    by its id. ``CROSS JOIN`` keeps the names on the outside.
+
+    Args:
+        table: The ``vec0`` table, a constant of the calling store, never a value from outside.
+        count: How many ids are named, at least one.
+
+    Returns:
+        The SQL. Its parameters, in order: the ids, the question's vector, the owner.
+    """
+    names = ", ".join("(?)" for _ in range(count))
+    return (
+        f"WITH named(id) AS (VALUES {names}) "  # noqa: S608 (constant table, bound values)
+        f"SELECT v.rowid, vec_distance_cosine(v.embedding, ?) FROM named CROSS JOIN {table} AS v "
+        "WHERE v.rowid = named.id AND v.owner_entity_id = ?"
+    )
 
 
 def match_expression(terms: Sequence[str]) -> str:

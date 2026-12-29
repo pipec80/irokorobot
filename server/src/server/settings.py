@@ -159,10 +159,10 @@ class Settings(BaseSettings):
     # model_construct() and skips validation).
     uvicorn_workers: Literal[1] = 1
     uvicorn_proxy_headers: bool = False
-    # Uncalibrated (Plan 0038): preserves the pre-existing value rather than
-    # guessing a new one. Measure on real target hardware before changing it —
-    # see server/README.md's capacity policy.
-    uvicorn_limit_concurrency: int = 100
+    # Measured on the laptop (Plan 0097 Task 14): two turns at a time all got an
+    # answer, four did not; the rule is twice that, never under 8. Measure again on
+    # another server before changing it — docs/evals/0097-scale-and-budget.md.
+    uvicorn_limit_concurrency: int = 8
     # Unset by default: recycling the process on a fixed request count only
     # helps with a supervisor that restarts it — none exists yet, so the old
     # default of 1000 made the server self-terminate with nothing to bring it
@@ -198,10 +198,18 @@ class Settings(BaseSettings):
     working_memory_idle_seconds: PositiveInt = 180
 
     memory_enabled: bool = True
+    # The switches of the memory are on in a new installation (Plan 0097): what guards a
+    # household's data is consent and identity, not the switch. Each stays a kill-switch of its
+    # own. Identity does not gate everything: under the owner's conversation consent the record
+    # keeps what anybody nearby says, verified or not, for a limited time (ADR 0027 decisions 2
+    # and 7; the notice says it). Only the verified owner's words become an episode, a recall
+    # unit, a pending topic or a candidate.
+    #
     # Memory candidates (ADR 0021, CM-3a): what the identified owner says about their own
-    # tastes is kept as a short-lived candidate and promoted only by the one writer. Off by
-    # default and a kill-switch for every path (proposal, offer, answer, promotion).
-    memory_candidates_enabled: bool = False
+    # tastes is kept as a short-lived candidate and promoted only by the one writer. It needs
+    # the owner's face and voice, and it is a kill-switch for every path (proposal, offer,
+    # answer, promotion).
+    memory_candidates_enabled: bool = True
     memory_candidate_ttl_seconds: PositiveInt = 86_400
     memory_candidate_max_live: PositiveInt = 5
     memory_candidate_value_max_chars: PositiveInt = 80
@@ -213,15 +221,15 @@ class Settings(BaseSettings):
     # Where the profile card sits in the system prompt (Plan 0074, ADR 0026): next to the
     # memory block, or just before the language rule (the last block of every prompt).
     profile_card_position: ProfileCardPosition = "with_memory"
-    # Kill-switch of the profile card and of «¿qué sabes de mí?» (Plan 0074, ADR 0026): off in
-    # the code, on in a delivered robot (the commissioning turns it on). Needs MEMORY_ENABLED.
-    profile_card_enabled: bool = False
-    # The conversation record and the diary (ADR 0027, Plan 0076). Kill-switches, off in the code
-    # and on in a delivered robot; the record also needs MEMORY_ENABLED and the owner's consent,
-    # and the diary needs the record. A conversation ends after WORKING_MEMORY_IDLE_SECONDS of
-    # silence; a segment holds at most this many exchanges and bytes.
-    conversation_record_enabled: bool = False
-    conversation_episodes_enabled: bool = False
+    # Kill-switch of the profile card and of «¿qué sabes de mí?» (Plan 0074, ADR 0026). Needs
+    # MEMORY_ENABLED.
+    profile_card_enabled: bool = True
+    # The conversation record and the diary (ADR 0027, Plan 0076). Kill-switches; the record also
+    # needs MEMORY_ENABLED and the owner's consent, and the diary needs the record. A conversation
+    # ends after WORKING_MEMORY_IDLE_SECONDS of silence; a segment holds at most this many
+    # exchanges and bytes.
+    conversation_record_enabled: bool = True
+    conversation_episodes_enabled: bool = True
     conversation_segment_max_turns: PositiveInt = 60
     conversation_segment_max_bytes: PositiveInt = 65_536
     # How long a closed record is kept: with at least one turn of the owner's verified voice,
@@ -233,33 +241,33 @@ class Settings(BaseSettings):
     conversation_job_interval_s: PositiveInt = 120
     conversation_episode_max_chars: PositiveInt = 600
     # Recall (ADR 0028, Plan 0078): the owner's verified words and the diary are indexed and a
-    # recall question is answered from them. Kill-switch, off in the code and on in a delivered
-    # robot; it also needs MEMORY_ENABLED and the conversation record. Off: every turn as before.
-    recall_enabled: bool = False
+    # recall question is answered from them. Kill-switch; it also needs MEMORY_ENABLED and the
+    # conversation record. Off: every turn as before.
+    recall_enabled: bool = True
     # When a told event happened (ADR 0037 decisions 3 and 4, Plan 0083): a verified turn that
     # tells a past event with a spoken time («el sábado fui a la playa») keeps its occurred days,
-    # «¿cuándo fui…?» says them and a recall window matches by them. Kill-switch, off in the code;
-    # it also needs MEMORY_ENABLED and RECALL_ENABLED. Off: every recall as before.
-    occurred_time_enabled: bool = False
+    # «¿cuándo fui…?» says them and a recall window matches by them. Kill-switch; it also needs
+    # MEMORY_ENABLED and RECALL_ENABLED. Off: every recall as before.
+    occurred_time_enabled: bool = True
     # The owner's documents (ADR 0034, Plan 0088): a document cue («¿qué dice el manual de la
     # lavadora sobre el filtro?») is answered from the owner's loaded documents, naming them, and
-    # the conversation job embeds their sections. Kill-switch, off in the code; it also needs
-    # MEMORY_ENABLED. Off: every turn as before.
-    documents_enabled: bool = False
+    # the conversation job embeds their sections. Kill-switch; it also needs MEMORY_ENABLED.
+    # Off: every turn as before.
+    documents_enabled: bool = True
     # Pending topics (ADR 0037 decisions 2 and 6, Plan 0084): what the verified owner says they
     # will do on one day («mañana voy al banco») is kept, named by the local model, and the first
-    # greeting of a later day asks about it once. Kill-switch, off in the code; it also needs
-    # MEMORY_ENABLED and CONVERSATION_RECORD_ENABLED. Off: every turn as before.
-    pending_topics_enabled: bool = False
+    # greeting of a later day asks about it once. Kill-switch; it also needs MEMORY_ENABLED and
+    # CONVERSATION_RECORD_ENABLED. Off: every turn as before.
+    pending_topics_enabled: bool = True
     # Reading the owner's sensitive data by voice (ADR 0029, Plan 0079): medications, conditions,
-    # allergies, address, birthdays and the security references. Kill-switch, off in the code; it
-    # also needs MEMORY_ENABLED. Off: every read question as before.
-    sensitive_read_enabled: bool = False
+    # allergies, address, birthdays and the security references. Kill-switch; it also needs
+    # MEMORY_ENABLED. Off: every read question as before.
+    sensitive_read_enabled: bool = True
     # The rest of the alta by voice (ADR 0037 decisions 1 and 5, Plan 0082): the contacts' phones,
     # the key holders, devices, mobility, hearing, vision, coverage, dwelling and «vive solo».
-    # Kill-switch, off in the code; it extends the sensitive read, so it also needs MEMORY_ENABLED
-    # and SENSITIVE_READ_ENABLED. Off: every alta question as before.
-    alta_read_enabled: bool = False
+    # Kill-switch; it extends the sensitive read, so it also needs MEMORY_ENABLED and
+    # SENSITIVE_READ_ENABLED. Off: every alta question as before.
+    alta_read_enabled: bool = True
     # The absolute gate of a recall search (ADR 0028 decision 6): a unit found only by its vector
     # qualifies when its cosine distance is under this. Calibrated on Pipec's hardware run of
     # 2026-11-03 (Plan 0078): his memories at 0.395 and 0.414, questions with no memory at 0.469
@@ -312,10 +320,11 @@ class Settings(BaseSettings):
     # (a taken file, under a fixed name). One volume, so taking a file is one atomic rename.
     documents_dir: Path = Path("data/documents")
     # ADR 0043 decision 8 (Plan 0093 Task 5): the worker that takes the inbox's files and reads the
-    # queued jobs in batches inside the running server. Kill-switch, off in the code: with it off the
-    # worker is never started and the intake never runs. It also needs MEMORY_ENABLED. Every number
-    # below is a starting value, measured in Task 14 on Pipec's laptop.
-    document_queue_enabled: bool = False
+    # queued jobs in batches inside the running server. Kill-switch: with it off the worker is never
+    # started and the intake never runs. It also needs MEMORY_ENABLED and DOCUMENTS_ENABLED (with
+    # either off, the same). Every number below is a starting value, measured in Task 14 on
+    # Pipec's laptop.
+    document_queue_enabled: bool = True
     # Seconds between two ticks of the worker when it had no batch to run; the inbox's stability
     # rule (the same size and time on two ticks) means a dropped file is taken two ticks later.
     document_queue_poll_s: float = Field(default=10.0, gt=0.0)

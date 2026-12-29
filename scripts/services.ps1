@@ -37,7 +37,7 @@ function Get-ConfiguredValue {
 $OLLAMA_URL = Get-ConfiguredValue "OLLAMA_URL" "http://localhost:11434"
 $RequiredModels = @(
     @{ Name = (Get-ConfiguredValue "OLLAMA_MODEL" "qwen2.5:3b"); Desc = "chat" },
-    @{ Name = (Get-ConfiguredValue "EMBEDDING_MODEL" "nomic-embed-text"); Desc = "embeddings (memory)" },
+    @{ Name = (Get-ConfiguredValue "EMBEDDING_MODEL" "granite-embedding:278m"); Desc = "embeddings (memory)" },
     @{ Name = (Get-ConfiguredValue "CONSOLIDATION_MODEL" "qwen2.5:3b"); Desc = "consolidation (extract facts)" }
 )
 if ((Get-ConfiguredValue "VISION_ENABLED" "false").ToLowerInvariant() -eq "true") {

@@ -85,8 +85,8 @@ class CapabilityReadiness:
 
 # The seven capabilities that exist today, with the pool sections each needs (decision 14).
 # ``answer_profile`` (Plan 0074, ADR 0026) reads back what the import loaded, so it needs no section
-# of its own; the person who commissions turns ``PROFILE_CARD_ENABLED`` on and verifies it by asking
-# «¿qué sabes de mí?».
+# of its own; ``PROFILE_CARD_ENABLED`` is on by default and the person who commissions verifies it
+# by asking «¿qué sabes de mí?».
 CATALOGUE: tuple[CatalogueEntry, ...] = (
     CatalogueEntry(Capability.SPEAK_REPLY, frozenset()),
     CatalogueEntry(Capability.UNDERSTAND_SPEECH, frozenset()),
